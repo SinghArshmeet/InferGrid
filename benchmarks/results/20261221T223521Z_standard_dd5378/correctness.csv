@@ -1,0 +1,5 @@
+model,batch_size,reference_label,candidate_label,max_abs_error,mean_abs_error,max_rel_error,mean_rel_error,cosine_similarity,top1_agreement,top5_overlap,has_nan,has_inf,passed,failure_reasons
+resnet50,16,cpu_fp32,cuda_fp32,4.291534423828125e-06,3.5041847468164633e-07,0.07370184361934662,7.916451977507677e-06,1.0,1.0,1.0,False,False,False,max_rel_error 7.370e-02 > tol 1.000e-02
+resnet50,16,cpu_fp32,cuda_fp16,0.013062715530395508,0.0011604923056438565,46.59798812866211,0.0150414127856493,0.9999986886978149,1.0,1.0,False,False,False,max_rel_error 4.660e+01 > tol 1.000e-01
+resnet50,32,cpu_fp32,cuda_fp32,4.470348358154297e-06,3.853860164326761e-07,0.08040200918912888,5.851150490343571e-06,1.0,1.0,1.0,False,False,False,max_rel_error 8.040e-02 > tol 1.000e-02
+resnet50,32,cpu_fp32,cuda_fp16,0.01590251922607422,0.0011486629955470562,40.680274963378906,0.012328136712312698,0.9999986290931702,1.0,1.0,False,False,False,max_rel_error 4.068e+01 > tol 1.000e-01

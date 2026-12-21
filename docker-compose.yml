@@ -1,0 +1,30 @@
+# Local development infrastructure for InferGrid (PostgreSQL 16 only in Phase 4).
+# Usage:
+#   cp .env.example .env   # then set a local POSTGRES_PASSWORD in .env
+#   docker compose up -d postgres
+
+services:
+  postgres:
+    image: postgres:16.16-alpine
+    container_name: infergrid-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-infergrid}
+      POSTGRES_USER: ${POSTGRES_USER:-infergrid}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in your local .env file}
+    ports:
+      - "${POSTGRES_BIND_HOST:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - infergrid_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-infergrid} -d ${POSTGRES_DB:-infergrid}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  infergrid_pgdata:
+    name: infergrid_pgdata

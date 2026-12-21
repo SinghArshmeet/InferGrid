@@ -1,0 +1,1 @@
+model,batch_size,reference_label,candidate_label,max_abs_error,mean_abs_error,max_rel_error,mean_rel_error,cosine_similarity,top1_agreement,top5_overlap,has_nan,has_inf,passed,failure_reasons

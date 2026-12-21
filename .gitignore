@@ -1,0 +1,73 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Testing & quality caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Build / native artifacts (future phases)
+CMakeFiles/
+CMakeCache.txt
+cmake-build-*/
+*.o
+*.a
+
+# Models, engines, and runtime artifacts (future phases)
+*.pt
+*.pth
+*.onnx
+*.engine
+*.plan
+*.trt
+artifacts/
+artifact_store/
+data/
+benchmarks/cache/
+benchmarks/weights/
+benchmarks/results/**/raw_*.json
+
+# Local database files & Docker volumes
+*.db
+*.sqlite
+*.sqlite3
+pgdata/
+
+# Temporary files
+tmp/
+*.tmp
+
+# Node / frontend (future phases)
+node_modules/
+
+# Logs
+*.log
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

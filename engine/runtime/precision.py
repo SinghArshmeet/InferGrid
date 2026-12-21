@@ -1,0 +1,265 @@
+"""Precision eligibility policy backed by Phase 2.5 numerical validation records.
+
+Deliberately contains zero hardcoded throughput or latency numbers — stores
+only validation status records suitable for future persistence in the model
+registry.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import StrEnum
+
+from engine.contracts.configuration import DeviceKind, ExecutionMode, PrecisionKind
+from engine.runtime.exceptions import EngineError, EngineErrorCode
+
+
+class ValidationStatus(StrEnum):
+    """Numerical validation outcome for a (model, device, precision, batch) tuple."""
+
+    VALIDATED_PASS = "validated_pass"  # noqa: S105
+    VALIDATED_FAIL = "validated_fail"
+    UNVALIDATED = "unvalidated"
+    UNSUPPORTED = "unsupported"
+
+
+@dataclass(frozen=True)
+class PrecisionValidationRecord:
+    """Registry-friendly numerical eligibility record for a model configuration."""
+
+    architecture: str
+    device: DeviceKind
+    precision: PrecisionKind
+    min_batch_size: int
+    max_batch_size: int
+    diagnostic_policy_version: str
+    diagnostic_status: ValidationStatus
+    strict_policy_status: ValidationStatus
+    notes: str
+
+    def covers_batch(self, batch_size: int) -> bool:
+        return self.min_batch_size <= batch_size <= self.max_batch_size
+
+
+# Authoritative Phase 2.5 numerical validation outcomes (reference: cpu_fp32, seed=42,
+# strict allow_tf32=False, combined_v1: fp32 atol=1e-5 rtol=1.3e-6, fp16 atol=1e-2 rtol=1e-2).
+PHASE25_VALIDATION_RECORDS: tuple[PrecisionValidationRecord, ...] = (
+    # Reference CPU FP32 configurations
+    PrecisionValidationRecord(
+        architecture="tiny_conv",
+        device=DeviceKind.CPU,
+        precision=PrecisionKind.FP32,
+        min_batch_size=1,
+        max_batch_size=32,
+        diagnostic_policy_version="combined_v1",
+        diagnostic_status=ValidationStatus.VALIDATED_PASS,
+        strict_policy_status=ValidationStatus.VALIDATED_PASS,
+        notes="Reference CPU FP32 execution.",
+    ),
+    PrecisionValidationRecord(
+        architecture="resnet18",
+        device=DeviceKind.CPU,
+        precision=PrecisionKind.FP32,
+        min_batch_size=1,
+        max_batch_size=32,
+        diagnostic_policy_version="combined_v1",
+        diagnostic_status=ValidationStatus.VALIDATED_PASS,
+        strict_policy_status=ValidationStatus.VALIDATED_PASS,
+        notes="Reference CPU FP32 execution (ResNet18_Weights.IMAGENET1K_V1).",
+    ),
+    PrecisionValidationRecord(
+        architecture="resnet50",
+        device=DeviceKind.CPU,
+        precision=PrecisionKind.FP32,
+        min_batch_size=1,
+        max_batch_size=32,
+        diagnostic_policy_version="combined_v1",
+        diagnostic_status=ValidationStatus.VALIDATED_PASS,
+        strict_policy_status=ValidationStatus.VALIDATED_PASS,
+        notes="Reference CPU FP32 execution (ResNet50_Weights.IMAGENET1K_V2).",
+    ),
+    # Tiny conv CUDA test network
+    PrecisionValidationRecord(
+        architecture="tiny_conv",
+        device=DeviceKind.CUDA,
+        precision=PrecisionKind.FP32,
+        min_batch_size=1,
+        max_batch_size=32,
+        diagnostic_policy_version="combined_v1",
+        diagnostic_status=ValidationStatus.VALIDATED_PASS,
+        strict_policy_status=ValidationStatus.VALIDATED_PASS,
+        notes="Verified in Phase 2/3 unit and GPU integration tests.",
+    ),
+    PrecisionValidationRecord(
+        architecture="tiny_conv",
+        device=DeviceKind.CUDA,
+        precision=PrecisionKind.FP16,
+        min_batch_size=1,
+        max_batch_size=32,
+        diagnostic_policy_version="combined_v1",
+        diagnostic_status=ValidationStatus.VALIDATED_PASS,
+        strict_policy_status=ValidationStatus.VALIDATED_PASS,
+        notes="Verified in Phase 2/3 GPU integration tests.",
+    ),
+    # ResNet-18 CUDA
+    PrecisionValidationRecord(
+        architecture="resnet18",
+        device=DeviceKind.CUDA,
+        precision=PrecisionKind.FP32,
+        min_batch_size=1,
+        max_batch_size=16,
+        diagnostic_policy_version="combined_v1",
+        diagnostic_status=ValidationStatus.VALIDATED_PASS,
+        strict_policy_status=ValidationStatus.VALIDATED_PASS,
+        notes="Phase 2.5 audit: 0 failing elements; exact Top-1/Top-5 agreement.",
+    ),
+    PrecisionValidationRecord(
+        architecture="resnet18",
+        device=DeviceKind.CUDA,
+        precision=PrecisionKind.FP32,
+        min_batch_size=32,
+        max_batch_size=32,
+        diagnostic_policy_version="combined_v1",
+        diagnostic_status=ValidationStatus.VALIDATED_PASS,
+        strict_policy_status=ValidationStatus.VALIDATED_FAIL,
+        notes=(
+            "Phase 2.5 audit: 0/32000 combined_v1 failures. Strict policy failed on "
+            "Top-5=0.994 due to exact 0.0 CPU tie on sample #18 (class 65 vs 4, +1.907e-6)."
+        ),
+    ),
+    PrecisionValidationRecord(
+        architecture="resnet18",
+        device=DeviceKind.CUDA,
+        precision=PrecisionKind.FP16,
+        min_batch_size=1,
+        max_batch_size=32,
+        diagnostic_policy_version="combined_v1",
+        diagnostic_status=ValidationStatus.VALIDATED_PASS,
+        strict_policy_status=ValidationStatus.VALIDATED_FAIL,
+        notes=(
+            "Phase 2.5 audit: 0 failing elements under combined_v1 (atol=1e-2, rtol=1e-2). "
+            "Strict policy failed on near-zero max_rel_error (6.49-29.54)."
+        ),
+    ),
+    # ResNet-50 CUDA
+    PrecisionValidationRecord(
+        architecture="resnet50",
+        device=DeviceKind.CUDA,
+        precision=PrecisionKind.FP32,
+        min_batch_size=1,
+        max_batch_size=8,
+        diagnostic_policy_version="combined_v1",
+        diagnostic_status=ValidationStatus.VALIDATED_PASS,
+        strict_policy_status=ValidationStatus.VALIDATED_PASS,
+        notes="Phase 2.5 audit: 0 failing elements; exact Top-1/Top-5 agreement.",
+    ),
+    PrecisionValidationRecord(
+        architecture="resnet50",
+        device=DeviceKind.CUDA,
+        precision=PrecisionKind.FP32,
+        min_batch_size=16,
+        max_batch_size=32,
+        diagnostic_policy_version="combined_v1",
+        diagnostic_status=ValidationStatus.VALIDATED_PASS,
+        strict_policy_status=ValidationStatus.VALIDATED_FAIL,
+        notes=(
+            "Phase 2.5 audit: 0 failing elements under combined_v1. Strict policy failed "
+            "on single near-zero logit max_rel_error (7.37e-2 / 8.04e-2, s=9 c=967)."
+        ),
+    ),
+    PrecisionValidationRecord(
+        architecture="resnet50",
+        device=DeviceKind.CUDA,
+        precision=PrecisionKind.FP16,
+        min_batch_size=1,
+        max_batch_size=16,
+        diagnostic_policy_version="combined_v1",
+        diagnostic_status=ValidationStatus.VALIDATED_PASS,
+        strict_policy_status=ValidationStatus.VALIDATED_FAIL,
+        notes=(
+            "Phase 2.5 audit: 0 failing elements under combined_v1 (bs=1..16). "
+            "Strict policy failed on near-zero max_rel_error (9.78-46.60)."
+        ),
+    ),
+    # Explicitly preserved Phase 2.5 combined_v1 FAILURE:
+    PrecisionValidationRecord(
+        architecture="resnet50",
+        device=DeviceKind.CUDA,
+        precision=PrecisionKind.FP16,
+        min_batch_size=32,
+        max_batch_size=32,
+        diagnostic_policy_version="combined_v1",
+        diagnostic_status=ValidationStatus.VALIDATED_FAIL,
+        strict_policy_status=ValidationStatus.VALIDATED_FAIL,
+        notes=(
+            "Phase 2.5 audit FAILURE preserved: 1/32000 elements (0.003125%) exceeded "
+            "combined_v1 (s=13 c=591: ref=-0.030818, cand=-0.020447, abs_err=0.010372 > "
+            "allowed=0.010308, excess_ratio=1.00615). Rejected in STANDARD mode."
+        ),
+    ),
+)
+
+
+def lookup_validation_record(
+    architecture: str,
+    device: DeviceKind,
+    precision: PrecisionKind,
+    batch_size: int,
+    records: tuple[PrecisionValidationRecord, ...] = PHASE25_VALIDATION_RECORDS,
+) -> PrecisionValidationRecord | None:
+    """Find the validation record covering ``(architecture, device, precision, batch_size)``."""
+    arch = architecture.lower()
+    for rec in records:
+        if (
+            rec.architecture == arch
+            and rec.device is device
+            and rec.precision is precision
+            and rec.covers_batch(batch_size)
+        ):
+            return rec
+    return None
+
+
+def enforce_precision_eligibility(
+    *,
+    architecture: str,
+    device: DeviceKind,
+    precision: PrecisionKind,
+    batch_size: int,
+    execution_mode: ExecutionMode,
+    records: tuple[PrecisionValidationRecord, ...] = PHASE25_VALIDATION_RECORDS,
+) -> PrecisionValidationRecord | None:
+    """Validate precision eligibility without ever silently changing precision.
+
+    Raises:
+        EngineError(UNSUPPORTED_PRECISION) for unsupported pairs (e.g. CPU FP16).
+        EngineError(PRECISION_NOT_VALIDATED) in STANDARD mode when a tuple is
+        either unvalidated or recorded as ``VALIDATED_FAIL``.
+    """
+    if device is DeviceKind.CPU and precision is PrecisionKind.FP16:
+        raise EngineError(
+            EngineErrorCode.UNSUPPORTED_PRECISION,
+            f"Precision 'fp16' is unsupported on CPU for model '{architecture}'.",
+        )
+
+    rec = lookup_validation_record(architecture, device, precision, batch_size, records)
+    if execution_mode is ExecutionMode.EXPERIMENTAL:
+        return rec
+
+    if rec is None:
+        raise EngineError(
+            EngineErrorCode.PRECISION_NOT_VALIDATED,
+            f"Configuration ({architecture}, {device.value}, {precision.value}, "
+            f"batch_size={batch_size}) is unvalidated under STANDARD mode. "
+            "Use FP32 or opt into EXPERIMENTAL mode explicitly.",
+        )
+
+    if rec.diagnostic_status is ValidationStatus.VALIDATED_FAIL:
+        raise EngineError(
+            EngineErrorCode.PRECISION_NOT_VALIDATED,
+            f"Configuration ({architecture}, {device.value}, {precision.value}, "
+            f"batch_size={batch_size}) failed validation ({rec.diagnostic_policy_version}). "
+            "Rejected in STANDARD mode; use smaller batch size, FP32, or EXPERIMENTAL mode.",
+        )
+
+    return rec
