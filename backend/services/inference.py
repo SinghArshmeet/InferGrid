@@ -20,6 +20,7 @@ class LoadedModelProvenance:
     normalized_name: str
     version_id: UUID
     version: str
+    artifact_id: UUID
     artifact_sha256: str
     device: str
     precision: str

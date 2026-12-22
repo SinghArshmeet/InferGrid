@@ -79,8 +79,12 @@ class AuthRepository:
         await self._session.flush()
         return row
 
-    async def get_session_by_digest(self, digest: str) -> AuthSessionORM | None:
+    async def get_session_by_digest(
+        self, digest: str, *, for_update: bool = False
+    ) -> AuthSessionORM | None:
         stmt = select(AuthSessionORM).where(AuthSessionORM.refresh_token_digest == digest)
+        if for_update:
+            stmt = stmt.with_for_update()
         return (await self._session.execute(stmt)).scalar_one_or_none()
 
     async def revoke_session(
@@ -156,10 +160,6 @@ class AuthRepository:
     async def touch_api_key_used(self, row: ApiKeyORM) -> None:
         row.last_used_at = datetime.now(tz=UTC)
         await self._session.flush()
-
-    async def commit(self) -> None:
-        """Persist security state changes (revocations/audits) before raising 401/403."""
-        await self._session.commit()
 
     async def append_security_event(
         self,

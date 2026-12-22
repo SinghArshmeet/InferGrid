@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import StrEnum
 from functools import lru_cache
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -33,6 +33,34 @@ class LogFormat(StrEnum):
 
     CONSOLE = "console"
     JSON = "json"
+
+
+class StartupModelConfig(BaseModel):
+    """Explicit development startup model configuration (disabled by default)."""
+
+    model_name: str = Field(..., min_length=1, max_length=128)
+    version: str = Field(..., min_length=1, max_length=32)
+    artifact_id: str | None = Field(default=None, description="Explicit artifact UUID selector.")
+    artifact_sha256: str | None = Field(
+        default=None, description="Explicit 64-hex SHA-256 artifact digest selector."
+    )
+    device: str = Field(default="cpu", pattern="^(cpu|cuda)$")
+    precision: str = Field(default="fp32", pattern="^(fp32|fp16)$")
+    max_batch_size: int = Field(default=32, ge=1, le=256)
+    warmup_iterations: int = Field(default=1, ge=0, le=50)
+    validation_batch_size: int = Field(default=1, ge=1, le=256)
+    device_hardware_identity: str | None = Field(default=None, max_length=128)
+    require_validation_evidence: bool = Field(default=True)
+
+    @field_validator("artifact_sha256")
+    @classmethod
+    def _validate_sha256(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().lower()
+        if len(cleaned) != 64 or any(ch not in "0123456789abcdef" for ch in cleaned):
+            raise ValueError("artifact_sha256 must be a 64-character hex string")
+        return cleaned
 
 
 class Settings(BaseSettings):
@@ -107,6 +135,8 @@ class Settings(BaseSettings):
     artifact_store_root: str = Field(default="artifact_store")
     max_upload_bytes: int = Field(default=512 * 1024 * 1024, ge=1)
     max_inference_bytes: int = Field(default=16 * 1024 * 1024, ge=1)
+    max_http_request_bytes: int = Field(default=2 * 1024 * 1024, ge=1024)
+    max_http_inference_bytes: int = Field(default=32 * 1024 * 1024, ge=1024)
     cors_allowed_origins: list[str] = Field(
         default_factory=lambda: ["http://localhost:5173", "http://127.0.0.1:5173"]
     )
@@ -117,6 +147,10 @@ class Settings(BaseSettings):
     inference_enabled: bool = Field(
         default=False,
         description="When True, API lifespan starts the isolated inference worker.",
+    )
+    startup_models: list[StartupModelConfig] = Field(
+        default_factory=list,
+        description="Explicitly configured trusted registered models to load on startup.",
     )
     trusted_proxy_ips: list[str] = Field(default_factory=list)
 

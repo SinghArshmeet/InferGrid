@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 # --- Auth & User Schemas ---
 
@@ -159,6 +159,8 @@ class ValidationRecordResponse(BaseModel):
 
 
 class InferenceHttpRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     version: str = Field(..., min_length=1, max_length=32)
     request_id: str | None = Field(default=None, max_length=128)
     tensor_name: str = Field(default="input", min_length=1, max_length=64)
@@ -166,6 +168,8 @@ class InferenceHttpRequest(BaseModel):
     dtype: Literal["float32", "float16"] = "float32"
     data: list[float] = Field(..., min_length=1)
     precision: Literal["fp32", "fp16"] | None = None
+    artifact_id: UUID | None = None
+    artifact_sha256: str | None = Field(default=None, min_length=64, max_length=64)
     timeout_ms: int | None = Field(default=None, ge=10, le=60000)
 
 
@@ -182,6 +186,7 @@ class InferenceHttpResponse(BaseModel):
     request_id: str
     model_id: str
     version: str
+    artifact_id: str | None = None
     artifact_sha256: str | None
     device: str
     precision: str

@@ -1,4 +1,9 @@
-"""Authenticated HTTP inference endpoint backed by RuntimeManager.async_infer()."""
+"""Authenticated HTTP inference endpoint with authoritative admission checks.
+
+Enforces model/version/artifact/precision eligibility inside a short-lived DB
+session closed *before* dispatching to the isolated inference worker, so no
+database transaction is ever held open during GPU execution.
+"""
 
 from __future__ import annotations
 
@@ -7,15 +12,16 @@ import struct
 from typing import Annotated
 from uuid import UUID, uuid4
 
-from engine.contracts.configuration import PrecisionKind, TensorDType
+from engine.contracts.configuration import DeviceKind, ExecutionMode, PrecisionKind, TensorDType
 from engine.runtime.exceptions import EngineError, EngineErrorCode
+from engine.runtime.precision import enforce_precision_eligibility
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
 from backend.api.dependencies import (
     enforce_rate_limit,
     get_app_settings,
+    get_artifact_store,
     get_inference_gateway,
-    get_registry_service,
     raise_for_registry_error,
     require_permission,
 )
@@ -27,9 +33,14 @@ from backend.api.v1_schemas import (
 from backend.auth.permissions import AuthenticatedPrincipal, Permission
 from backend.core.config import Settings
 from backend.core.logging import get_request_id
+from backend.database.repositories.registry_repo import SqlAlchemyRegistryRepository
+from backend.database.session import session_scope
+from backend.registry.contracts import ArtifactFormat, VersionStatus
 from backend.registry.exceptions import RegistryError
 from backend.registry.service import ModelRegistryService
 from backend.services.inference import InferenceGatewayService
+from backend.services.registry_adapter import select_deterministic_artifact
+from backend.storage.local import LocalArtifactStore
 
 router = APIRouter(prefix="/inference", tags=["inference"])
 
@@ -63,21 +74,20 @@ async def run_inference(
     principal: Annotated[
         AuthenticatedPrincipal, Depends(require_permission(Permission.INFERENCE_EXECUTE))
     ],
-    registry: Annotated[ModelRegistryService, Depends(get_registry_service)],
+    store: Annotated[LocalArtifactStore, Depends(get_artifact_store)],
     gateway: Annotated[InferenceGatewayService, Depends(get_inference_gateway)],
     settings: Annotated[Settings, Depends(get_app_settings)],
 ) -> InferenceHttpResponse:
     await enforce_rate_limit(request, response, "inference", principal.actor_label)
 
-    try:
-        model = await registry.get_model_by_id(model_id)
-    except RegistryError as exc:
-        raise_for_registry_error(exc)
+    factory = getattr(request.app.state, "db_session_factory", None)
+    if factory is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database is not configured or unavailable.",
+        )
 
-    if not principal.can_read_model(model):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
-
-    # Pre-validate element count and byte size before packing tensors.
+    # Pre-validate element count and byte size before DB work or tensor packing.
     shape_tuple = tuple(int(d) for d in payload.shape)
     if any(d <= 0 for d in shape_tuple):
         raise HTTPException(
@@ -101,6 +111,97 @@ async def run_inference(
             detail="Inference tensor payload exceeds maximum allowed size.",
         )
 
+    # Short-lived read-only DB check: closed BEFORE GPU/worker inference executes.
+    async with session_scope(factory) as session:
+        registry = ModelRegistryService(SqlAlchemyRegistryRepository(session), store)
+        try:
+            model = await registry.get_model_by_id(model_id)
+        except RegistryError as exc:
+            raise_for_registry_error(exc)
+
+        if not principal.can_read_model(model):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
+
+        if model.archived_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Model is archived and cannot accept new inference requests.",
+            )
+
+        versions = await registry.list_versions(model.id, include_archived=True, limit=1000)
+        version = next((v for v in versions if v.version == payload.version), None)
+        if version is None or version.model_id != model.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Model version '{payload.version}' not found for this model.",
+            )
+        if version.archived_at is not None or version.status is VersionStatus.ARCHIVED:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Model version is archived and cannot accept new inference requests.",
+            )
+        if version.status is not VersionStatus.READY:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Model version '{version.version}' is not READY "
+                f"(status={version.status.value}).",
+            )
+
+        artifacts = await registry.list_artifacts_for_version(version.id)
+        try:
+            selected_artifact = select_deterministic_artifact(
+                artifacts,
+                model=model,
+                version=version,
+                artifact_format=ArtifactFormat.PYTORCH_STATE_DICT,
+                artifact_id=payload.artifact_id,
+                artifact_sha256=payload.artifact_sha256,
+            )
+        except RegistryError as exc:
+            raise_for_registry_error(exc)
+
+    # DB session is now closed; validate loaded runtime provenance & precision eligibility.
+    prov = gateway.get_provenance(model.normalized_name, version.version)
+    if prov is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Model version '{model.normalized_name}:{version.version}' is not loaded.",
+        )
+    if (
+        prov.artifact_id != selected_artifact.id
+        or prov.artifact_sha256.lower() != selected_artifact.sha256_digest.lower()
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Loaded model artifact does not match the expected registered artifact.",
+        )
+
+    requested_precision = (
+        PrecisionKind(payload.precision) if payload.precision is not None else None
+    )
+    effective_precision = (
+        requested_precision if requested_precision is not None else PrecisionKind(prov.precision)
+    )
+    if effective_precision.value != prov.precision:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Requested precision '{effective_precision.value}' does not match "
+                f"loaded precision '{prov.precision}'."
+            ),
+        )
+    try:
+        enforce_precision_eligibility(
+            architecture=model.architecture,
+            device=DeviceKind(prov.device),
+            precision=effective_precision,
+            batch_size=shape_tuple[0],
+            execution_mode=ExecutionMode.STANDARD,
+        )
+    except EngineError as exc:
+        http_status = _ENGINE_ERROR_HTTP_MAP.get(exc.code, status.HTTP_409_CONFLICT)
+        raise HTTPException(status_code=http_status, detail=exc.message) from exc
+
     try:
         raw_bytes = struct.pack(f"<{elem_count}{dtype.struct_format}", *payload.data)
     except (OverflowError, struct.error) as exc:
@@ -110,19 +211,18 @@ async def run_inference(
         ) from exc
 
     req_id = payload.request_id or get_request_id() or str(uuid4())
-    precision = PrecisionKind(payload.precision) if payload.precision is not None else None
     timeout_s = (payload.timeout_ms / 1000.0) if payload.timeout_ms is not None else None
 
     try:
-        infer_resp, prov = await gateway.execute_inference(
+        infer_resp, used_prov = await gateway.execute_inference(
             normalized_name=model.normalized_name,
-            version=payload.version,
+            version=version.version,
             request_id=req_id,
             tensor_name=payload.tensor_name,
             shape=shape_tuple,
             dtype=dtype,
             raw_bytes=raw_bytes,
-            precision=precision,
+            precision=requested_precision,
             timeout_s=timeout_s,
         )
     except EngineError as exc:
@@ -145,7 +245,8 @@ async def run_inference(
         request_id=infer_resp.request_id,
         model_id=str(model.id),
         version=infer_resp.model.version,
-        artifact_sha256=prov.artifact_sha256 if prov is not None else None,
+        artifact_id=str(used_prov.artifact_id) if used_prov is not None else None,
+        artifact_sha256=used_prov.artifact_sha256 if used_prov is not None else None,
         device=infer_resp.device,
         precision=infer_resp.precision.value,
         output_shape=list(infer_resp.output.shape),

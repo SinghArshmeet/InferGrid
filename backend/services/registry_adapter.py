@@ -1,6 +1,8 @@
-"""Verified adapter linking persisted registry artifacts to engine ModelSpec."""
+"""Deterministic artifact selection and verified adapter to engine ModelSpec."""
 
 from __future__ import annotations
+
+from uuid import UUID
 
 from engine.contracts.configuration import (
     BackendType,
@@ -10,11 +12,93 @@ from engine.contracts.configuration import (
     PrecisionKind,
 )
 
-from backend.registry.contracts import ArtifactFormat, ModelRecord, ModelVersionRecord
+from backend.registry.contracts import (
+    ArtifactFormat,
+    ArtifactRecord,
+    ModelRecord,
+    ModelVersionRecord,
+)
 from backend.registry.exceptions import RegistryError, RegistryErrorCode
 from backend.registry.provenance import build_engine_model_spec, match_validation_evidence
 from backend.registry.service import ModelRegistryService
 from backend.storage.base import ArtifactStore
+
+
+def select_deterministic_artifact(
+    artifacts: list[ArtifactRecord],
+    *,
+    model: ModelRecord,
+    version: ModelVersionRecord,
+    artifact_format: ArtifactFormat = ArtifactFormat.PYTORCH_STATE_DICT,
+    artifact_id: UUID | None = None,
+    artifact_sha256: str | None = None,
+) -> ArtifactRecord:
+    """Select exactly one compatible artifact deterministically or reject ambiguity.
+
+    Rules:
+    - Only artifacts belonging to ``version.id`` with matching ``artifact_format`` qualify.
+    - If ``artifact_id`` is provided, match strictly by immutable UUID (and digest if given).
+    - Else if ``artifact_sha256`` is provided, match strictly by digest; reject 0 or >1 matches.
+    - Else allow automatic selection strictly when exactly ONE compatible artifact exists.
+      Reject multiple compatible artifacts as ambiguous rather than picking the first row.
+    """
+    candidates = [
+        a
+        for a in artifacts
+        if a.model_version_id == version.id and a.artifact_format is artifact_format
+    ]
+    if not candidates:
+        raise RegistryError(
+            RegistryErrorCode.ARTIFACT_MISSING,
+            f"No {artifact_format.value} artifact registered for "
+            f"'{model.normalized_name}:{version.version}'.",
+        )
+
+    expected_sha = artifact_sha256.strip().lower() if artifact_sha256 is not None else None
+
+    if artifact_id is not None:
+        matched = [a for a in candidates if a.id == artifact_id]
+        if not matched:
+            raise RegistryError(
+                RegistryErrorCode.ARTIFACT_MISSING,
+                f"Artifact '{artifact_id}' not found for "
+                f"'{model.normalized_name}:{version.version}'.",
+            )
+        chosen = matched[0]
+        if expected_sha is not None and chosen.sha256_digest.lower() != expected_sha:
+            raise RegistryError(
+                RegistryErrorCode.CHECKSUM_MISMATCH,
+                f"Selected artifact '{chosen.id}' digest does not match expected SHA-256.",
+            )
+        return chosen
+
+    if expected_sha is not None:
+        matched = [a for a in candidates if a.sha256_digest.lower() == expected_sha]
+        if not matched:
+            raise RegistryError(
+                RegistryErrorCode.ARTIFACT_MISSING,
+                f"No artifact matching digest '{expected_sha[:12]}...' for "
+                f"'{model.normalized_name}:{version.version}'.",
+            )
+        if len(matched) > 1:
+            raise RegistryError(
+                RegistryErrorCode.INVALID_INPUT,
+                f"Multiple artifacts match digest '{expected_sha[:12]}...'; "
+                "specify explicit artifact_id.",
+            )
+        return matched[0]
+
+    if len(candidates) > 1:
+        ids = ", ".join(str(a.id) for a in sorted(candidates, key=lambda x: str(x.id)))
+        raise RegistryError(
+            RegistryErrorCode.INVALID_INPUT,
+            f"Ambiguous artifact selection: {len(candidates)} compatible "
+            f"{artifact_format.value} artifacts exist for "
+            f"'{model.normalized_name}:{version.version}' ({ids}). "
+            "Specify explicit artifact_id or artifact_sha256.",
+        )
+
+    return candidates[0]
 
 
 async def resolve_verified_model_spec(
@@ -31,19 +115,23 @@ async def resolve_verified_model_spec(
     require_validation_evidence: bool = True,
     max_batch_size: int = 32,
     warmup_iterations: int = 1,
-) -> tuple[ModelSpec, str]:
-    """Resolve artifact path, verify SHA-256 integrity, and build an engine ``ModelSpec``.
+    artifact_id: UUID | None = None,
+    artifact_sha256: str | None = None,
+) -> tuple[ModelSpec, ArtifactRecord]:
+    """Deterministically resolve, verify, and translate a registered artifact into ``ModelSpec``.
 
-    Returns ``(model_spec, artifact_sha256_digest)``.
+    Returns ``(model_spec, selected_artifact_record)``.
     """
     artifacts = await registry.list_artifacts_for_version(version.id)
-    pt_artifacts = [a for a in artifacts if a.artifact_format is ArtifactFormat.PYTORCH_STATE_DICT]
-    if not pt_artifacts:
-        raise RegistryError(
-            RegistryErrorCode.ARTIFACT_MISSING,
-            f"No PyTorch artifact registered for '{model.normalized_name}:{version.version}'.",
-        )
-    artifact = pt_artifacts[0]
+    artifact = select_deterministic_artifact(
+        artifacts,
+        model=model,
+        version=version,
+        artifact_format=ArtifactFormat.PYTORCH_STATE_DICT,
+        artifact_id=artifact_id,
+        artifact_sha256=artifact_sha256,
+    )
+
     if not store.exists(artifact.storage_key):
         raise RegistryError(
             RegistryErrorCode.ARTIFACT_MISSING,
@@ -89,4 +177,4 @@ async def resolve_verified_model_spec(
         warmup_iterations=warmup_iterations,
         artifact_path=str(resolved_path),
     )
-    return spec, artifact.sha256_digest
+    return spec, artifact

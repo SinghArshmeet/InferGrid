@@ -119,6 +119,11 @@ async def test_phase5_auth_rbac_registry_ratelimit_and_two_version_inference(
 
     try:
         async with app.router.lifespan_context(app):
+            from backend.rate_limiting.limiter import RedisRateLimiter
+
+            app.state.rate_limiter = RedisRateLimiter(
+                app.state.redis_manager, key_prefix=f"infergrid:rl:e2e1:{suffix}"
+            )
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(
                 transport=transport, base_url="http://testserver"
@@ -420,7 +425,7 @@ async def test_phase5_auth_rbac_registry_ratelimit_and_two_version_inference(
                         await reg.transition_version_status(
                             version_id=ver_uuid, target=VersionStatus.READY
                         )
-                        spec, verified_sha = await resolve_verified_model_spec(
+                        spec, selected_art = await resolve_verified_model_spec(
                             registry=reg,
                             store=store,
                             model=model_rec,
@@ -439,7 +444,8 @@ async def test_phase5_auth_rbac_registry_ratelimit_and_two_version_inference(
                                 normalized_name=model_rec.normalized_name,
                                 version_id=ver_rec.id,
                                 version=ver_rec.version,
-                                artifact_sha256=verified_sha,
+                                artifact_id=selected_art.id,
+                                artifact_sha256=selected_art.sha256_digest,
                                 device="cpu",
                                 precision="fp32",
                             )
@@ -605,7 +611,7 @@ async def test_phase5_auth_rbac_registry_ratelimit_and_two_version_inference(
                         await reg.transition_version_status(
                             version_id=v3_id, target=VersionStatus.READY
                         )
-                        gpu_spec, gpu_sha = await resolve_verified_model_spec(
+                        gpu_spec, gpu_art = await resolve_verified_model_spec(
                             registry=reg,
                             store=store,
                             model=model_rec,
@@ -624,7 +630,8 @@ async def test_phase5_auth_rbac_registry_ratelimit_and_two_version_inference(
                                 normalized_name=model_rec.normalized_name,
                                 version_id=ver3.id,
                                 version=ver3.version,
-                                artifact_sha256=gpu_sha,
+                                artifact_id=gpu_art.id,
+                                artifact_sha256=gpu_art.sha256_digest,
                                 device="cuda",
                                 precision="fp32",
                             )
@@ -736,6 +743,11 @@ async def test_phase5_disabled_user_expired_key_and_edge_errors(tmp_path: Path) 
     )
     app = create_app(settings=settings)
     async with app.router.lifespan_context(app):
+        from backend.rate_limiting.limiter import RedisRateLimiter
+
+        app.state.rate_limiter = RedisRateLimiter(
+            app.state.redis_manager, key_prefix=f"infergrid:rl:e2e2:{suffix}"
+        )
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
             # Disabled account returns 403

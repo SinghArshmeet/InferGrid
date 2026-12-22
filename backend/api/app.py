@@ -9,7 +9,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.api.errors import register_exception_handlers
-from backend.api.middleware import RequestCorrelationMiddleware
+from backend.api.middleware import RequestCorrelationMiddleware, RequestSizeLimitMiddleware
 from backend.api.routes import api_router, system_router
 from backend.api.routes_v1 import api_keys, auth, inference, models, runtime, versions
 from backend.api.schemas import ComponentStatus
@@ -21,6 +21,7 @@ from backend.rate_limiting.limiter import RedisRateLimiter
 from backend.rate_limiting.policies import build_default_policies
 from backend.rate_limiting.redis_client import RedisManager
 from backend.services.inference import InferenceGatewayService
+from backend.services.startup import load_startup_models
 from backend.storage.local import LocalArtifactStore
 
 logger = get_logger(__name__)
@@ -47,50 +48,86 @@ def _build_lifespan(
             ),
         }
 
-        # Initialize optional PostgreSQL pool when explicitly configured.
+        # Initialize optional PostgreSQL, Redis, storage, worker, and startup models
+        # with guaranteed cleanup of any partial resources on failure.
         db_engine = None
-        if settings.database_url is not None:
-            db_settings = DatabaseSettings(
-                database_url=settings.database_url,
-            )
-            db_engine = create_engine_from_settings(db_settings)
-            app.state.db_engine = db_engine
-            app.state.db_session_factory = create_session_factory(db_engine)
-            readiness["database"] = ComponentStatus(
-                status="ready",
-                detail="PostgreSQL async pool initialized.",
-            )
-
-        # Initialize optional Redis rate-limiter pool when explicitly configured.
         redis_mgr: RedisManager | None = None
-        if settings.redis_url is not None:
-            redis_mgr = RedisManager(settings.redis_url)
-            redis_mgr.start()
-            app.state.redis_manager = redis_mgr
-            app.state.rate_limiter = RedisRateLimiter(redis_mgr)
-            ok, msg = await redis_mgr.ping()
-            readiness["redis"] = ComponentStatus(
-                status="ready" if ok else "not_ready",
-                detail=msg,
+        owned_runtime = None
+        try:
+            if settings.database_url is not None:
+                db_settings = DatabaseSettings(database_url=settings.database_url)
+                db_engine = create_engine_from_settings(db_settings)
+                app.state.db_engine = db_engine
+                app.state.db_session_factory = create_session_factory(db_engine)
+                readiness["database"] = ComponentStatus(
+                    status="ready",
+                    detail="PostgreSQL async pool initialized.",
+                )
+
+            if settings.redis_url is not None:
+                redis_mgr = RedisManager(settings.redis_url)
+                redis_mgr.start()
+                app.state.redis_manager = redis_mgr
+                app.state.rate_limiter = RedisRateLimiter(redis_mgr)
+                ok, msg = await redis_mgr.ping()
+                readiness["redis"] = ComponentStatus(
+                    status="ready" if ok else "not_ready",
+                    detail=msg,
+                )
+
+            app.state.artifact_store = LocalArtifactStore(
+                settings.artifact_store_root,
+                max_artifact_bytes=settings.max_upload_bytes,
             )
 
-        # Local artifact storage (pure filesystem root, safe lazy init).
-        app.state.artifact_store = LocalArtifactStore(
-            settings.artifact_store_root,
-            max_artifact_bytes=settings.max_upload_bytes,
-        )
+            if settings.startup_models and not settings.inference_enabled:
+                raise RuntimeError(
+                    "startup_models configured while inference_enabled is False. "
+                    "Set INFERGRID_INFERENCE_ENABLED=true explicitly."
+                )
 
-        # Optional isolated inference worker (disabled by default to avoid GPU init).
-        if settings.inference_enabled and app.state.inference_gateway.runtime is None:
-            from engine.runtime.manager import RuntimeManager
+            if settings.inference_enabled and app.state.inference_gateway.runtime is None:
+                from engine.runtime.manager import RuntimeManager
 
-            rt = RuntimeManager()
-            rt.start()
-            app.state.inference_gateway = InferenceGatewayService(rt)
-            readiness["inference_worker"] = ComponentStatus(
-                status="ready",
-                detail="Isolated inference worker started.",
-            )
+                rt = RuntimeManager()
+                rt.start()
+                owned_runtime = rt
+                app.state.inference_gateway = InferenceGatewayService(rt)
+                readiness["inference_worker"] = ComponentStatus(
+                    status="ready",
+                    detail="Isolated inference worker started.",
+                )
+
+            if settings.startup_models:
+                if app.state.db_session_factory is None:
+                    raise RuntimeError("startup_models requires database_url to be configured.")
+                gw: InferenceGatewayService = app.state.inference_gateway
+                if gw.runtime is None:
+                    raise RuntimeError("startup_models requires an active inference runtime.")
+                loaded = await load_startup_models(
+                    configs=settings.startup_models,
+                    session_factory=app.state.db_session_factory,
+                    store=app.state.artifact_store,
+                    runtime=gw.runtime,
+                    gateway=gw,
+                )
+                readiness["models"] = ComponentStatus(
+                    status="ready",
+                    detail=f"Loaded and warmed {len(loaded)} configured model version(s).",
+                )
+        except Exception:
+            if owned_runtime is not None:
+                owned_runtime.shutdown()
+            app.state.inference_gateway.clear_provenance()
+            if redis_mgr is not None:
+                await redis_mgr.close()
+                app.state.redis_manager = None
+                app.state.rate_limiter = None
+            if db_engine is not None:
+                await db_engine.dispose()
+                app.state.db_engine = None
+                app.state.db_session_factory = None
+            raise
 
         app.state.readiness = readiness
         logger.info(
@@ -180,6 +217,13 @@ def create_app(
     }
 
     register_exception_handlers(app)
+    app.add_middleware(
+        RequestSizeLimitMiddleware,
+        default_max_bytes=resolved_settings.max_http_request_bytes,
+        inference_max_bytes=resolved_settings.max_http_inference_bytes,
+        upload_max_bytes=resolved_settings.max_upload_bytes,
+        api_prefix=resolved_settings.api_prefix,
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=resolved_settings.cors_allowed_origins,

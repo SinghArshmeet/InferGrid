@@ -7,6 +7,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
 from backend.auth.api_keys import (
     generate_api_key,
     parse_api_key_public_id,
@@ -28,6 +30,7 @@ from backend.auth.tokens import (
 )
 from backend.database.models.auth import ApiKeyORM, UserORM
 from backend.database.repositories.auth_repo import AuthConflictError, AuthRepository
+from backend.database.session import session_scope
 
 
 class AuthError(Exception):
@@ -73,9 +76,64 @@ class CreatedApiKey:
 class AuthService:
     """Coordinates user login, session rotation, API keys, and security audits."""
 
-    def __init__(self, repo: AuthRepository, config: AuthConfig) -> None:
+    def __init__(
+        self,
+        repo: AuthRepository,
+        config: AuthConfig,
+        *,
+        security_session_factory: async_sessionmaker[AsyncSession] | None = None,
+    ) -> None:
         self._repo = repo
         self._cfg = config
+        self._security_session_factory = security_session_factory
+
+    async def _persist_isolated_security_event(
+        self,
+        *,
+        actor: str,
+        event_type: str,
+        correlation_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        revoke_all_for_user: UUID | None = None,
+        revoke_session_digest: str | None = None,
+    ) -> None:
+        """Persist security audits/revocations in a dedicated DB transaction.
+
+        Never commits the caller's request session, preventing unrelated pending
+        writes from being committed when an auth check subsequently raises 401/403.
+        """
+        if self._security_session_factory is not None:
+            async with session_scope(self._security_session_factory) as sec_session:
+                sec_repo = AuthRepository(sec_session)
+                if revoke_all_for_user is not None:
+                    await sec_repo.revoke_all_user_sessions(revoke_all_for_user)
+                if revoke_session_digest is not None:
+                    srow = await sec_repo.get_session_by_digest(
+                        revoke_session_digest, for_update=True
+                    )
+                    if srow is not None:
+                        await sec_repo.revoke_session(srow)
+                await sec_repo.append_security_event(
+                    actor=actor,
+                    event_type=event_type,
+                    correlation_id=correlation_id,
+                    metadata=metadata,
+                )
+            return
+
+        # Fallback when invoked standalone without a dedicated session factory
+        if revoke_all_for_user is not None:
+            await self._repo.revoke_all_user_sessions(revoke_all_for_user)
+        if revoke_session_digest is not None:
+            srow = await self._repo.get_session_by_digest(revoke_session_digest, for_update=True)
+            if srow is not None:
+                await self._repo.revoke_session(srow)
+        await self._repo.append_security_event(
+            actor=actor,
+            event_type=event_type,
+            correlation_id=correlation_id,
+            metadata=metadata,
+        )
 
     async def bootstrap_user(
         self,
@@ -118,32 +176,29 @@ class AuthService:
         user = await self._repo.get_user_by_email(email)
         if user is None:
             verify_dummy_password(password)
-            await self._repo.append_security_event(
+            await self._persist_isolated_security_event(
                 actor="anonymous",
                 event_type="auth.login_failed",
                 correlation_id=correlation_id,
                 metadata={"reason": "invalid_credentials"},
             )
-            await self._repo.commit()
             raise AuthError("invalid_credentials", "Invalid email or password.", 401)
 
         if not verify_password(password, user.password_hash):
-            await self._repo.append_security_event(
+            await self._persist_isolated_security_event(
                 actor=f"user:{user.id}",
                 event_type="auth.login_failed",
                 correlation_id=correlation_id,
                 metadata={"reason": "invalid_credentials"},
             )
-            await self._repo.commit()
             raise AuthError("invalid_credentials", "Invalid email or password.", 401)
 
         if not user.is_active:
-            await self._repo.append_security_event(
+            await self._persist_isolated_security_event(
                 actor=f"user:{user.id}",
                 event_type="auth.login_blocked_disabled",
                 correlation_id=correlation_id,
             )
-            await self._repo.commit()
             raise AuthError("account_disabled", "Account is disabled.", 403)
 
         await self._repo.touch_user_login(user)
@@ -164,32 +219,42 @@ class AuthService:
     ) -> tuple[UserORM, TokenPair]:
         """Rotate a refresh token; reuse of a revoked token revokes ALL user sessions."""
         digest = hash_opaque_token(refresh_token)
-        session_row = await self._repo.get_session_by_digest(digest)
+        # Lock row FOR UPDATE so concurrent refresh requests serialize deterministically.
+        session_row = await self._repo.get_session_by_digest(digest, for_update=True)
         if session_row is None:
             raise AuthError("invalid_refresh_token", "Invalid or expired refresh token.", 401)
 
         if session_row.revoked_at is not None:
-            # Refresh token replay detected -> revoke entire active session family.
-            await self._repo.revoke_all_user_sessions(session_row.user_id)
-            await self._repo.append_security_event(
+            # Refresh token replay detected -> revoke entire active session family in isolated tx.
+            await self._persist_isolated_security_event(
                 actor=f"user:{session_row.user_id}",
                 event_type="auth.refresh_reuse_detected",
                 correlation_id=correlation_id,
                 metadata={"session_id": str(session_row.id)},
+                revoke_all_for_user=session_row.user_id,
             )
-            await self._repo.commit()
             raise AuthError("invalid_refresh_token", "Invalid or expired refresh token.", 401)
 
         now = datetime.now(tz=UTC)
         if session_row.expires_at <= now:
-            await self._repo.revoke_session(session_row)
-            await self._repo.commit()
+            await self._persist_isolated_security_event(
+                actor=f"user:{session_row.user_id}",
+                event_type="auth.refresh_expired",
+                correlation_id=correlation_id,
+                metadata={"session_id": str(session_row.id)},
+                revoke_session_digest=digest,
+            )
             raise AuthError("invalid_refresh_token", "Invalid or expired refresh token.", 401)
 
         user = await self._repo.get_user_by_id(session_row.user_id)
         if user is None or not user.is_active:
-            await self._repo.revoke_session(session_row)
-            await self._repo.commit()
+            await self._persist_isolated_security_event(
+                actor=f"user:{session_row.user_id}",
+                event_type="auth.refresh_blocked_disabled",
+                correlation_id=correlation_id,
+                metadata={"session_id": str(session_row.id)},
+                revoke_session_digest=digest,
+            )
             raise AuthError("account_disabled", "Account is disabled.", 403)
 
         new_pair, new_session_id = await self._issue_session_tokens_with_id(user)

@@ -67,10 +67,12 @@ def get_auth_config(settings: Annotated[Settings, Depends(get_app_settings)]) ->
 
 
 def get_auth_service(
+    request: Request,
     session: Annotated[AsyncSession, Depends(get_db_session)],
     cfg: Annotated[AuthConfig, Depends(get_auth_config)],
 ) -> AuthService:
-    return AuthService(AuthRepository(session), cfg)
+    factory = getattr(request.app.state, "db_session_factory", None)
+    return AuthService(AuthRepository(session), cfg, security_session_factory=factory)
 
 
 def get_artifact_store(request: Request) -> LocalArtifactStore:
