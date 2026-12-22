@@ -6,6 +6,12 @@ from backend.database.models.auth import (
     SecurityAuditEventORM,
     UserORM,
 )
+from backend.database.models.deployments import (
+    DeploymentEventORM,
+    DeploymentOperationORM,
+    DeploymentORM,
+    ModelRoutingORM,
+)
 from backend.database.models.registry import (
     ModelArtifactORM,
     ModelORM,
@@ -18,8 +24,12 @@ from backend.database.models.registry import (
 __all__ = [
     "ApiKeyORM",
     "AuthSessionORM",
+    "DeploymentEventORM",
+    "DeploymentORM",
+    "DeploymentOperationORM",
     "ModelArtifactORM",
     "ModelORM",
+    "ModelRoutingORM",
     "ModelVersionORM",
     "RegistryEventORM",
     "SecurityAuditEventORM",
