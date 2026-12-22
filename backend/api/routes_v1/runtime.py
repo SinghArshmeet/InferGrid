@@ -53,6 +53,7 @@ async def runtime_status(
 
     if gateway.runtime is not None:
         rh = gateway.runtime.health_check()
+        bs_metrics = gateway.runtime.get_batch_scheduler_metrics()
         return RuntimeStatusResponse(
             application_status="ok",
             database_ready=db_ready,
@@ -67,6 +68,7 @@ async def runtime_status(
             queue_capacity=rh.queue_capacity,
             counters=asdict(rh.counters),
             memory=asdict(rh.memory) if rh.memory is not None else None,
+            batch_scheduler=asdict(bs_metrics) if bs_metrics is not None else None,
         )
 
     return RuntimeStatusResponse(

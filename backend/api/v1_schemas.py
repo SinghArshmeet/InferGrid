@@ -181,6 +181,11 @@ class InferenceTimingResponse(BaseModel):
     d2h_transfer_ms: float
     worker_total_ms: float
     runtime_total_ms: float
+    batch_id: str | None = None
+    batch_size: int = 1
+    batch_queue_wait_ms: float | None = None
+    batch_exec_ms: float | None = None
+    is_batched: bool = False
 
 
 class InferenceHttpResponse(BaseModel):
@@ -213,6 +218,7 @@ class RuntimeStatusResponse(BaseModel):
     queue_capacity: int
     counters: dict[str, Any]
     memory: dict[str, Any] | None = None
+    batch_scheduler: dict[str, Any] | None = None
 
 
 # --- Phase 6: Deployment Management Schemas ---

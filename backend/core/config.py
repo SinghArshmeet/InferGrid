@@ -167,6 +167,17 @@ class Settings(BaseSettings):
     deployment_gpu_headroom_mib: float = Field(default=512.0, ge=0.0)
     deployment_cpu_headroom_mib: float = Field(default=512.0, ge=0.0)
     trusted_proxy_ips: list[str] = Field(default_factory=list)
+    # --- Phase 7: Dynamic Batching Scheduler ---
+    batching_enabled: bool = Field(
+        default=False,
+        description="Enable asynchronous dynamic batching scheduler (disabled by default).",
+    )
+    batching_max_batch_size: int = Field(default=32, ge=1, le=256)
+    batching_preferred_batch_sizes: list[int] = Field(default_factory=lambda: [4, 8, 16, 32])
+    batching_max_queue_delay_ms: float = Field(default=2.0, ge=0.0, le=5000.0)
+    batching_max_queue_requests: int = Field(default=256, ge=1)
+    batching_max_queue_tensor_bytes: int = Field(default=268_435_456, ge=1)
+    batching_max_in_flight_batches: int = Field(default=4, ge=1)
 
     @field_validator("app_name", "app_version", "api_host")
     @classmethod

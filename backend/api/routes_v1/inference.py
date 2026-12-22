@@ -67,6 +67,9 @@ _ENGINE_ERROR_HTTP_MAP: dict[EngineErrorCode, int] = {
     EngineErrorCode.UNSUPPORTED_PRECISION: status.HTTP_400_BAD_REQUEST,
     EngineErrorCode.PRECISION_NOT_VALIDATED: status.HTTP_409_CONFLICT,
     EngineErrorCode.QUEUE_FULL: status.HTTP_429_TOO_MANY_REQUESTS,
+    EngineErrorCode.QUEUE_MEMORY_EXCEEDED: status.HTTP_429_TOO_MANY_REQUESTS,
+    EngineErrorCode.INVALID_BATCHING_CONFIG: status.HTTP_400_BAD_REQUEST,
+    EngineErrorCode.SCHEDULER_UNAVAILABLE: status.HTTP_503_SERVICE_UNAVAILABLE,
     EngineErrorCode.REQUEST_TIMEOUT: status.HTTP_504_GATEWAY_TIMEOUT,
     EngineErrorCode.WORKER_UNAVAILABLE: status.HTTP_503_SERVICE_UNAVAILABLE,
     EngineErrorCode.OUT_OF_MEMORY: status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -391,9 +394,12 @@ async def run_inference(
     except EngineError as exc:
         if exc.code in {
             EngineErrorCode.WORKER_UNAVAILABLE,
+            EngineErrorCode.SCHEDULER_UNAVAILABLE,
             EngineErrorCode.MODEL_NOT_FOUND,
             EngineErrorCode.MODEL_NOT_READY,
             EngineErrorCode.QUEUE_FULL,
+            EngineErrorCode.QUEUE_MEMORY_EXCEEDED,
+            EngineErrorCode.INVALID_BATCHING_CONFIG,
             EngineErrorCode.DUPLICATE_REQUEST_ID,
             EngineErrorCode.INVALID_INPUT,
             EngineErrorCode.INVALID_SHAPE,
@@ -445,5 +451,10 @@ async def run_inference(
             d2h_transfer_ms=t.d2h_transfer_ms,
             worker_total_ms=t.worker_total_ms,
             runtime_total_ms=t.total_ms,
+            batch_id=infer_resp.batch_id,
+            batch_size=infer_resp.batch_size,
+            batch_queue_wait_ms=infer_resp.batch_queue_wait_ms,
+            batch_exec_ms=infer_resp.batch_exec_ms,
+            is_batched=infer_resp.is_batched,
         ),
     )

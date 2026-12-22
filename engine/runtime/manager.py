@@ -6,12 +6,17 @@ import asyncio
 import threading
 from collections.abc import Callable
 
+from engine.batching.contracts import BatchingConfig, BatchSchedulerMetrics
+from engine.batching.scheduler import DynamicBatchScheduler
 from engine.contracts.configuration import ModelIdentity, ModelSpec
 from engine.contracts.metadata import HardwareCapabilities, ModelStatus, RuntimeHealth
 from engine.contracts.requests import InferenceRequest
 from engine.contracts.responses import InferenceResponse, InferenceTiming
 from engine.runtime.exceptions import EngineError, EngineErrorCode
-from engine.runtime.precision import enforce_artifact_batch_eligibility
+from engine.runtime.precision import (
+    ArtifactBatchValidationSnapshot,
+    enforce_artifact_batch_eligibility,
+)
 from engine.runtime.validation import validate_input_payload
 from engine.telemetry.statistics import RuntimeCounters
 from engine.telemetry.timing import elapsed_ms, now_ns
@@ -60,6 +65,7 @@ class RuntimeManager:
         max_queue_size: int = 32,
         default_timeout_s: float = 30.0,
         startup_timeout_s: float = 15.0,
+        batching_config: BatchingConfig | None = None,
     ) -> None:
         self._supervisor = WorkerSupervisor(
             max_queue_size=max_queue_size,
@@ -72,6 +78,63 @@ class RuntimeManager:
         self._in_flight_by_key: dict[str, int] = {}
         self._loaded_specs: dict[str, ModelSpec] = {}
         self._started = False
+        self._batching_config = batching_config if batching_config is not None else BatchingConfig()
+        self._batch_scheduler: DynamicBatchScheduler | None = (
+            DynamicBatchScheduler(
+                self._batching_config,
+                self._execute_scheduled_batch,
+                snapshot_provider=self._get_live_validation_snapshot,
+                worker_slot_available=self._has_worker_queue_slot,
+            )
+            if self._batching_config.enabled
+            else None
+        )
+
+    @property
+    def batch_scheduler(self) -> DynamicBatchScheduler | None:
+        """Return the active ``DynamicBatchScheduler`` when enabled, else ``None``."""
+        return self._batch_scheduler
+
+    def get_batch_scheduler_metrics(self) -> BatchSchedulerMetrics | None:
+        """Return a bounded snapshot of batch scheduler metrics when enabled."""
+        if self._batch_scheduler is None:
+            return None
+        return self._batch_scheduler.metrics()
+
+    def _get_live_validation_snapshot(
+        self, runtime_key: str
+    ) -> ArtifactBatchValidationSnapshot | None:
+        with self._lock:
+            spec = self._loaded_specs.get(runtime_key)
+            return spec.validation_snapshot if spec is not None else None
+
+    def _has_worker_queue_slot(self) -> bool:
+        client = self._supervisor.client
+        if not self._supervisor.is_alive() or client is None:
+            return False
+        outstanding = max(client.pending_count, client.active_execution_count)
+        return outstanding < client.max_outstanding
+
+    async def _execute_scheduled_batch(
+        self,
+        batch_request: InferenceRequest,
+        _spec: ModelSpec,
+        timeout_s: float | None,
+    ) -> InferenceResponse:
+        return await self._async_infer_direct(batch_request, timeout_s=timeout_s)
+
+    def update_validation_snapshot(
+        self,
+        identity: ModelIdentity,
+        snapshot: ArtifactBatchValidationSnapshot,
+    ) -> None:
+        """Update the live validation snapshot for a loaded model instance."""
+        from dataclasses import replace
+
+        with self._lock:
+            spec = self._loaded_specs.get(identity.key)
+            if spec is not None:
+                self._loaded_specs[identity.key] = replace(spec, validation_snapshot=snapshot)
 
     def _require_client(self) -> WorkerClient:
         client = self._supervisor.client
@@ -93,6 +156,14 @@ class RuntimeManager:
 
     def restart_worker(self) -> None:
         """Explicitly restart the worker process and clear cached loaded specs."""
+        if self._batch_scheduler is not None:
+            self._batch_scheduler.fail_all_queued(
+                EngineError(
+                    EngineErrorCode.WORKER_UNAVAILABLE,
+                    "Inference worker restarted while request was queued.",
+                    retryable=True,
+                )
+            )
         with self._lock:
             self._loaded_specs.clear()
             self._active_request_ids.clear()
@@ -102,6 +173,14 @@ class RuntimeManager:
 
     def shutdown(self, graceful_timeout_s: float = 5.0) -> None:
         """Gracefully shut down the worker and ensure clean process exit."""
+        if self._batch_scheduler is not None:
+            self._batch_scheduler.fail_all_queued(
+                EngineError(
+                    EngineErrorCode.SCHEDULER_UNAVAILABLE,
+                    "Inference runtime shut down while request was queued.",
+                    retryable=True,
+                )
+            )
         with self._lock:
             self._started = False
             self._loaded_specs.clear()
@@ -124,6 +203,15 @@ class RuntimeManager:
 
     def unload_model(self, identity: ModelIdentity, timeout_s: float | None = None) -> bool:
         """Safely unload a model from the isolated worker (idempotent)."""
+        if self._batch_scheduler is not None:
+            active_batched = self._batch_scheduler.active_requests_for_key(identity.key)
+            if active_batched > 0:
+                raise EngineError(
+                    EngineErrorCode.INVALID_STATE_TRANSITION,
+                    f"Cannot unload model '{identity.key}': {active_batched} "
+                    "queued/in-flight batched request(s) still own it.",
+                    retryable=True,
+                )
         client = self._require_client()
         msg = client.call_sync(
             IPCCommand.UNLOAD_MODEL,
@@ -169,9 +257,21 @@ class RuntimeManager:
             return list(self._loaded_specs.keys())
 
     def get_in_flight_count(self, identity: ModelIdentity) -> int:
-        """Return active parent-side in-flight request count for ``identity``."""
+        """Return active parent-side queued + in-flight request count for ``identity``."""
         with self._lock:
-            return self._in_flight_by_key.get(identity.key, 0)
+            direct = self._in_flight_by_key.get(identity.key, 0)
+        queued = (
+            self._batch_scheduler.queued_requests_for_key(identity.key)
+            if self._batch_scheduler is not None
+            else 0
+        )
+        return direct + queued
+
+    def get_queued_count(self, identity: ModelIdentity) -> int:
+        """Return queued batch-scheduler request count for ``identity``."""
+        if self._batch_scheduler is None:
+            return 0
+        return self._batch_scheduler.queued_requests_for_key(identity.key)
 
     def get_hardware_capabilities(
         self,
@@ -323,6 +423,8 @@ class RuntimeManager:
                     return
                 fired = True
             self._finalize_request_id(request_id, model_key)
+            if self._batch_scheduler is not None:
+                self._batch_scheduler.notify()
             if external_cb is not None:
                 external_cb()
 
@@ -394,7 +496,50 @@ class RuntimeManager:
         *,
         on_execution_complete: Callable[[], None] | None = None,
     ) -> InferenceResponse:
-        """Non-blocking inference API suitable for FastAPI async routes."""
+        """Non-blocking inference API suitable for FastAPI async routes.
+
+        Routes through ``DynamicBatchScheduler`` when enabled, otherwise
+        dispatches directly to the isolated worker preserving Phase 1-6 behavior.
+        """
+        if self._batch_scheduler is not None:
+            self._require_client()
+            with self._lock:
+                spec = self._loaded_specs.get(request.model.key)
+            if spec is None:
+                self._counters.inc_rejected()
+                raise EngineError(
+                    EngineErrorCode.MODEL_NOT_FOUND,
+                    f"Model '{request.model.key}' is not loaded.",
+                )
+            cfg = spec.backend_config
+            if request.precision is not None and request.precision is not cfg.precision.requested:
+                self._counters.inc_rejected()
+                raise EngineError(
+                    EngineErrorCode.UNSUPPORTED_PRECISION,
+                    f"Requested precision '{request.precision.value}' does not match loaded "
+                    f"model precision '{cfg.precision.requested.value}'.",
+                )
+            return await self._batch_scheduler.submit(
+                request,
+                spec,
+                admission_ns=now_ns(),
+                timeout_s=timeout_s if timeout_s is not None else self._default_timeout_s,
+                on_execution_complete=on_execution_complete,
+            )
+        return await self._async_infer_direct(
+            request,
+            timeout_s=timeout_s,
+            on_execution_complete=on_execution_complete,
+        )
+
+    async def _async_infer_direct(
+        self,
+        request: InferenceRequest,
+        timeout_s: float | None = None,
+        *,
+        on_execution_complete: Callable[[], None] | None = None,
+    ) -> InferenceResponse:
+        """Direct non-blocking single-request/pre-assembled-batch IPC dispatch."""
         client = self._require_client()
         admission_ns, payload = self._prepare_infer(request)
         effective_timeout = (
