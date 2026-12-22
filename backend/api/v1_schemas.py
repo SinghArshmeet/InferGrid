@@ -1,0 +1,207 @@
+"""Typed Pydantic v2 request/response schemas for Phase 5 REST APIs."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, Field
+
+# --- Auth & User Schemas ---
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=255)
+    password: str = Field(..., min_length=1, max_length=256)
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: str = Field(..., min_length=16, max_length=512)
+
+
+class LogoutRequest(BaseModel):
+    refresh_token: str = Field(..., min_length=16, max_length=512)
+
+
+class UserResponse(BaseModel):
+    id: UUID
+    email: str
+    display_name: str
+    role: str
+    auth_method: str
+    scopes: list[str] = Field(default_factory=list)
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    access_expires_at: datetime
+    refresh_token: str
+    refresh_expires_at: datetime
+    token_type: Literal["bearer"] = "bearer"  # noqa: S105
+    user: UserResponse
+
+
+# --- API Key Schemas ---
+
+
+class ApiKeyCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=128)
+    scopes: list[str] = Field(..., min_length=1)
+    expires_in_days: int | None = Field(default=90, ge=1, le=3650)
+
+
+class ApiKeySummaryResponse(BaseModel):
+    id: UUID
+    name: str
+    public_id: str
+    scopes: list[str]
+    created_at: datetime
+    expires_at: datetime | None
+    revoked_at: datetime | None
+    last_used_at: datetime | None
+
+
+class ApiKeyCreatedResponse(ApiKeySummaryResponse):
+    secret_key: str = Field(
+        ...,
+        description="Plaintext API key returned strictly once at creation time.",
+    )
+
+
+# --- Model Registry Schemas ---
+
+
+class ModelCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=128)
+    description: str = Field(default="", max_length=2000)
+    task_type: str = Field(..., min_length=1, max_length=64)
+    architecture: str = Field(..., min_length=1, max_length=64)
+    visibility: Literal["private", "shared"] = "private"
+
+
+class ModelResponse(BaseModel):
+    id: UUID
+    name: str
+    normalized_name: str
+    description: str
+    task_type: str
+    architecture: str
+    owner_user_id: UUID | None
+    visibility: str
+    created_at: datetime
+    updated_at: datetime
+    archived_at: datetime | None
+
+
+class ModelListResponse(BaseModel):
+    items: list[ModelResponse]
+    limit: int
+    offset: int
+
+
+class VersionCreateRequest(BaseModel):
+    version: str = Field(..., min_length=5, max_length=32)
+    framework: str = Field(default="pytorch", min_length=1, max_length=32)
+    input_schema: dict[str, Any]
+    output_schema: dict[str, Any]
+    model_metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class VersionResponse(BaseModel):
+    id: UUID
+    model_id: UUID
+    version: str
+    framework: str
+    input_schema: dict[str, Any]
+    output_schema: dict[str, Any]
+    model_metadata: dict[str, Any]
+    status: str
+    created_at: datetime
+    archived_at: datetime | None
+
+
+class VersionListResponse(BaseModel):
+    items: list[VersionResponse]
+    limit: int
+    offset: int
+
+
+class ArtifactResponse(BaseModel):
+    id: UUID
+    model_version_id: UUID
+    artifact_format: str
+    storage_backend: str
+    sha256_digest: str
+    size_bytes: int
+    metadata: dict[str, Any]
+    created_at: datetime
+
+
+class ValidationRecordResponse(BaseModel):
+    id: UUID
+    artifact_id: UUID
+    artifact_digest: str
+    backend: str
+    backend_version: str
+    device_type: str
+    device_hardware_identity: str
+    precision: str
+    batch_size: int
+    input_signature: str
+    validation_policy_version: str
+    numerical_metrics: dict[str, Any]
+    validation_status: str
+    created_at: datetime
+
+
+# --- Inference & Runtime Schemas ---
+
+
+class InferenceHttpRequest(BaseModel):
+    version: str = Field(..., min_length=1, max_length=32)
+    request_id: str | None = Field(default=None, max_length=128)
+    tensor_name: str = Field(default="input", min_length=1, max_length=64)
+    shape: list[int] = Field(..., min_length=1, max_length=8)
+    dtype: Literal["float32", "float16"] = "float32"
+    data: list[float] = Field(..., min_length=1)
+    precision: Literal["fp32", "fp16"] | None = None
+    timeout_ms: int | None = Field(default=None, ge=10, le=60000)
+
+
+class InferenceTimingResponse(BaseModel):
+    queue_wait_ms: float
+    h2d_transfer_ms: float
+    model_exec_ms: float
+    d2h_transfer_ms: float
+    worker_total_ms: float
+    runtime_total_ms: float
+
+
+class InferenceHttpResponse(BaseModel):
+    request_id: str
+    model_id: str
+    version: str
+    artifact_sha256: str | None
+    device: str
+    precision: str
+    output_shape: list[int]
+    output_dtype: str
+    output_data: list[float]
+    timing: InferenceTimingResponse
+
+
+class RuntimeStatusResponse(BaseModel):
+    application_status: str
+    database_ready: bool
+    redis_ready: bool
+    inference_enabled: bool
+    worker_status: str
+    worker_alive: bool
+    worker_pid: int | None
+    loaded_models: int
+    ready_models: int
+    queue_depth: int
+    queue_capacity: int
+    counters: dict[str, Any]
+    memory: dict[str, Any] | None = None

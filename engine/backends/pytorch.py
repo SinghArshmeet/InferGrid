@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import gc
+import hashlib
+import hmac
 import logging
+from pathlib import Path
 from typing import Any, Protocol
 
 from engine.backends.base import read_process_rss_mib
@@ -100,6 +103,100 @@ def _instantiate_architecture(
     return model, f"random_init_seed_{seed}", False
 
 
+def _compute_file_sha256(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def _load_verified_artifact_weights(
+    architecture: str,
+    artifact_path: str,
+    expected_sha256: str | None,
+    seed: int,
+) -> tuple[Any, str, bool]:
+    """Load and strictly validate a registered ``weights_only=True`` state dict.
+
+    Never falls back to torchvision DEFAULT weights when loading a registered
+    artifact. Rejects missing files, checksum mismatches, unknown keys, missing
+    keys, shape mismatches, and dtype mismatches before execution.
+    """
+    import torch
+
+    resolved = Path(artifact_path)
+    if not resolved.is_file():
+        raise EngineError(
+            EngineErrorCode.BACKEND_ERROR,
+            "Registered model artifact file is missing or not a regular file.",
+        )
+
+    actual_sha = _compute_file_sha256(resolved)
+    if expected_sha256 is not None and not hmac.compare_digest(
+        actual_sha.lower(), expected_sha256.strip().lower()
+    ):
+        raise EngineError(
+            EngineErrorCode.BACKEND_ERROR,
+            "Registered model artifact failed SHA-256 integrity verification.",
+        )
+
+    # Always instantiate clean architecture skeleton (weights=None) — never defaults.
+    model, _unused_id, _ = _instantiate_architecture(architecture, use_pretrained=False, seed=seed)
+
+    try:
+        raw_state = torch.load(str(resolved), map_location="cpu", weights_only=True)
+    except Exception as exc:
+        raise EngineError(
+            EngineErrorCode.BACKEND_ERROR,
+            f"Restricted weights_only load failed for registered artifact: {exc}",
+        ) from exc
+
+    if not isinstance(raw_state, dict):
+        raise EngineError(
+            EngineErrorCode.BACKEND_ERROR,
+            "Artifact payload must be a state_dict mapping tensor names to tensors.",
+        )
+
+    expected_state = model.state_dict()
+    expected_keys = set(expected_state.keys())
+    actual_keys = set(raw_state.keys())
+    missing = sorted(expected_keys - actual_keys)
+    unexpected = sorted(actual_keys - expected_keys)
+    if missing or unexpected:
+        raise EngineError(
+            EngineErrorCode.BACKEND_ERROR,
+            f"State dict key mismatch (missing={len(missing)}, unexpected={len(unexpected)}).",
+        )
+
+    for key, exp_tensor in expected_state.items():
+        got_tensor = raw_state[key]
+        if not isinstance(got_tensor, torch.Tensor):
+            raise EngineError(
+                EngineErrorCode.BACKEND_ERROR,
+                f"State dict entry '{key}' is not a tensor.",
+            )
+        if tuple(got_tensor.shape) != tuple(exp_tensor.shape):
+            raise EngineError(
+                EngineErrorCode.BACKEND_ERROR,
+                f"State dict shape mismatch for '{key}': "
+                f"expected {tuple(exp_tensor.shape)}, got {tuple(got_tensor.shape)}.",
+            )
+        if got_tensor.dtype != exp_tensor.dtype:
+            raise EngineError(
+                EngineErrorCode.BACKEND_ERROR,
+                f"State dict dtype mismatch for '{key}': "
+                f"expected {exp_tensor.dtype}, got {got_tensor.dtype}.",
+            )
+
+    model.load_state_dict(raw_state, strict=True)
+    model.eval()
+    return model, f"artifact_sha256:{actual_sha}", False
+
+
 class PyTorchBackend(InferenceBackend):
     """Single-model PyTorch execution backend owned by one worker process.
 
@@ -175,11 +272,19 @@ class PyTorchBackend(InferenceBackend):
         dtype = torch.float16 if cfg.precision.requested is PrecisionKind.FP16 else torch.float32
 
         try:
-            model, weights_id, pretrained_loaded = _instantiate_architecture(
-                spec.architecture,
-                use_pretrained=cfg.use_pretrained,
-                seed=cfg.seed,
-            )
+            if cfg.artifact_path is not None:
+                model, weights_id, pretrained_loaded = _load_verified_artifact_weights(
+                    spec.architecture,
+                    artifact_path=cfg.artifact_path,
+                    expected_sha256=cfg.artifact_sha256,
+                    seed=cfg.seed,
+                )
+            else:
+                model, weights_id, pretrained_loaded = _instantiate_architecture(
+                    spec.architecture,
+                    use_pretrained=cfg.use_pretrained,
+                    seed=cfg.seed,
+                )
             model = model.to(device=device, dtype=dtype)
             model.eval()
             if cfg.device is DeviceKind.CUDA:

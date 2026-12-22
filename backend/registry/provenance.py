@@ -144,6 +144,7 @@ def build_engine_model_spec(
     execution_mode: ExecutionMode = ExecutionMode.STANDARD,
     max_batch_size: int = 32,
     warmup_iterations: int = 2,
+    artifact_path: str | None = None,
 ) -> ModelSpec:
     """Validate ownership + provenance and construct an engine ``ModelSpec``."""
     if version.model_id != model.id:
@@ -184,5 +185,7 @@ def build_engine_model_spec(
             ),
             warmup_iterations=warmup_iterations,
             use_pretrained=False,
+            artifact_path=artifact_path,
+            artifact_sha256=artifact.sha256_digest if artifact_path is not None else None,
         ),
     )

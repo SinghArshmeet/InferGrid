@@ -164,6 +164,8 @@ def model_spec_to_dict(spec: ModelSpec) -> dict[str, Any]:
             "cpu_threads": cfg.cpu_threads,
             "use_pretrained": cfg.use_pretrained,
             "seed": cfg.seed,
+            "artifact_path": cfg.artifact_path,
+            "artifact_sha256": cfg.artifact_sha256,
         },
     }
 
@@ -196,6 +198,12 @@ def model_spec_from_dict(data: dict[str, Any]) -> ModelSpec:
             cpu_threads=int(cfg["cpu_threads"]) if cfg["cpu_threads"] is not None else None,
             use_pretrained=bool(cfg["use_pretrained"]),
             seed=int(cfg["seed"]),
+            artifact_path=(
+                str(cfg["artifact_path"]) if cfg.get("artifact_path") is not None else None
+            ),
+            artifact_sha256=(
+                str(cfg["artifact_sha256"]) if cfg.get("artifact_sha256") is not None else None
+            ),
         ),
     )
 

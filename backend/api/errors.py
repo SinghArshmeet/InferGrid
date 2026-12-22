@@ -19,10 +19,12 @@ _STATUS_CODE_NAMES: dict[int, str] = {
     status.HTTP_404_NOT_FOUND: "not_found",
     status.HTTP_405_METHOD_NOT_ALLOWED: "method_not_allowed",
     status.HTTP_409_CONFLICT: "conflict",
+    status.HTTP_413_CONTENT_TOO_LARGE: "payload_too_large",
     status.HTTP_422_UNPROCESSABLE_CONTENT: "validation_error",
     status.HTTP_429_TOO_MANY_REQUESTS: "rate_limited",
     status.HTTP_500_INTERNAL_SERVER_ERROR: "internal_server_error",
     status.HTTP_503_SERVICE_UNAVAILABLE: "service_unavailable",
+    status.HTTP_504_GATEWAY_TIMEOUT: "gateway_timeout",
 }
 
 
@@ -39,12 +41,17 @@ def _build_error_response(
     status_code: int,
     code: str,
     message: str,
+    extra_headers: dict[str, str] | None = None,
 ) -> JSONResponse:
     request_id = _resolve_request_id(request)
     payload = ErrorResponse(
         error=ErrorDetail(code=code, message=message, request_id=request_id),
     )
-    headers = {"X-Request-ID": request_id} if request_id is not None else {}
+    headers: dict[str, str] = {}
+    if extra_headers:
+        headers.update(extra_headers)
+    if request_id is not None:
+        headers["X-Request-ID"] = request_id
     return JSONResponse(
         status_code=status_code,
         content=payload.model_dump(mode="json"),
@@ -56,7 +63,8 @@ async def _handle_http_exception(request: Request, exc: Exception) -> JSONRespon
     if isinstance(exc, StarletteHTTPException):
         code = _STATUS_CODE_NAMES.get(exc.status_code, f"http_{exc.status_code}")
         message = exc.detail if isinstance(exc.detail, str) else "Request failed."
-        return _build_error_response(request, exc.status_code, code, message)
+        extra = dict(exc.headers) if exc.headers else None
+        return _build_error_response(request, exc.status_code, code, message, extra_headers=extra)
     return await _handle_unhandled_exception(request, exc)
 
 

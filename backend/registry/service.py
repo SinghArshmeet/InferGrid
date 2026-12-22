@@ -39,11 +39,25 @@ class RegistryRepositoryProtocol(Protocol):
         description: str,
         task_type: str,
         architecture: str,
+        owner_user_id: UUID | None = None,
+        visibility: str = "private",
     ) -> ModelRecord: ...
 
     async def get_model_by_id(self, model_id: UUID) -> ModelRecord | None: ...
 
     async def get_model_by_normalized_name(self, normalized_name: str) -> ModelRecord | None: ...
+
+    async def list_models(
+        self,
+        *,
+        include_archived: bool = False,
+        architecture: str | None = None,
+        task_type: str | None = None,
+        owner_user_id: UUID | None = None,
+        include_shared: bool = False,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[ModelRecord]: ...
 
     async def archive_model(self, model_id: UUID) -> ModelRecord: ...
 
@@ -151,9 +165,16 @@ class ModelRegistryService:
         description: str,
         task_type: str,
         architecture: str,
+        owner_user_id: UUID | None = None,
+        visibility: str = "private",
         actor: str = "system",
         correlation_id: str | None = None,
     ) -> ModelRecord:
+        if visibility not in {"private", "shared"}:
+            raise RegistryError(
+                RegistryErrorCode.INVALID_INPUT,
+                f"Invalid model visibility '{visibility}'. Allowed: private, shared.",
+            )
         normalized = normalize_model_name(name)
         model = await self._repo.create_model(
             name=name.strip(),
@@ -161,6 +182,8 @@ class ModelRegistryService:
             description=description,
             task_type=task_type.strip(),
             architecture=architecture.strip().lower(),
+            owner_user_id=owner_user_id,
+            visibility=visibility,
         )
         await self._repo.append_event(
             event_type="model.registered",
@@ -177,6 +200,50 @@ class ModelRegistryService:
         if model is None:
             raise RegistryError(RegistryErrorCode.MODEL_NOT_FOUND, f"Model '{model_id}' not found.")
         return model
+
+    async def list_models(
+        self,
+        *,
+        include_archived: bool = False,
+        architecture: str | None = None,
+        task_type: str | None = None,
+        owner_user_id: UUID | None = None,
+        include_shared: bool = False,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[ModelRecord]:
+        return await self._repo.list_models(
+            include_archived=include_archived,
+            architecture=architecture,
+            task_type=task_type,
+            owner_user_id=owner_user_id,
+            include_shared=include_shared,
+            limit=limit,
+            offset=offset,
+        )
+
+    async def get_version_by_id(self, version_id: UUID) -> ModelVersionRecord:
+        ver = await self._repo.get_version_by_id(version_id)
+        if ver is None:
+            raise RegistryError(
+                RegistryErrorCode.VERSION_NOT_FOUND,
+                f"Model version '{version_id}' not found.",
+            )
+        return ver
+
+    async def list_artifacts_for_version(self, version_id: UUID) -> list[ArtifactRecord]:
+        await self.get_version_by_id(version_id)
+        return await self._repo.list_artifacts_for_version(version_id)
+
+    async def list_validation_records_for_version(
+        self, version_id: UUID
+    ) -> list[ValidationEvidenceRecord]:
+        await self.get_version_by_id(version_id)
+        artifacts = await self._repo.list_artifacts_for_version(version_id)
+        records: list[ValidationEvidenceRecord] = []
+        for art in artifacts:
+            records.extend(await self._repo.list_validation_records(art.id))
+        return records
 
     async def get_model_by_name(self, name: str) -> ModelRecord:
         normalized = normalize_model_name(name)
