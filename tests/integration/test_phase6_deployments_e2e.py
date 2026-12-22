@@ -131,6 +131,7 @@ async def test_phase6_full_lifecycle_upgrade_rollback_isolation_and_restart() ->
             reg = ModelRegistryService(SqlAlchemyRegistryRepository(session), store)
             model = await reg.register_model(
                 name=f"p6-tiny-{suffix}",
+                description="Phase 6 E2E test model",
                 task_type="classification",
                 architecture="tiny_conv",
                 owner_user_id=admin_u.id,
@@ -150,34 +151,35 @@ async def test_phase6_full_lifecycle_upgrade_rollback_isolation_and_restart() ->
                 input_schema={"name": "input", "shape": [1, 3, 8, 8], "dtype": "float32"},
                 output_schema={"name": "logits", "shape": [1, 10], "dtype": "float32"},
             )
-            v1_bytes = _make_state_dict_bytes(11)
-            v2_bytes = _make_state_dict_bytes(22)
+            p1 = Path(tmpdir) / "v1.pt"
+            p2 = Path(tmpdir) / "v2.pt"
+            p1_alt = Path(tmpdir) / "v1_alt.pt"
+            p1.write_bytes(_make_state_dict_bytes(11))
+            p2.write_bytes(_make_state_dict_bytes(22))
+            p1_alt.write_bytes(_make_state_dict_bytes(33))
             a1 = await reg.register_artifact(
-                model_version_id=v1.id,
+                version_id=v1.id,
+                source_path=p1,
                 artifact_format=ArtifactFormat.PYTORCH_STATE_DICT,
-                source_stream=io.BytesIO(v1_bytes),
-                extension=".pt",
             )
             a2 = await reg.register_artifact(
-                model_version_id=v2.id,
+                version_id=v2.id,
+                source_path=p2,
                 artifact_format=ArtifactFormat.PYTORCH_STATE_DICT,
-                source_stream=io.BytesIO(v2_bytes),
-                extension=".pt",
             )
             a1_alt = await reg.register_artifact(
-                model_version_id=v1.id,
+                version_id=v1.id,
+                source_path=p1_alt,
                 artifact_format=ArtifactFormat.PYTORCH_STATE_DICT,
-                source_stream=io.BytesIO(_make_state_dict_bytes(33)),
-                extension=".pt",
             )
-            await reg.transition_version_status(v1.id, VersionStatus.VALIDATING)
-            await reg.transition_version_status(v1.id, VersionStatus.READY)
-            await reg.transition_version_status(v2.id, VersionStatus.VALIDATING)
-            await reg.transition_version_status(v2.id, VersionStatus.READY)
+            await reg.transition_version_status(version_id=v1.id, target=VersionStatus.VALIDATING)
+            await reg.transition_version_status(version_id=v1.id, target=VersionStatus.READY)
+            await reg.transition_version_status(version_id=v2.id, target=VersionStatus.VALIDATING)
+            await reg.transition_version_status(version_id=v2.id, target=VersionStatus.READY)
 
             for art in (a1, a2, a1_alt):
                 await reg.record_validation_evidence(
-                    artifact_id=art.id,
+                    artifact=art,
                     backend="pytorch",
                     backend_version=torch_ver,
                     device_type="cpu",
@@ -500,11 +502,17 @@ async def test_phase6_concurrent_reconciliation_and_cas_activation() -> None:
         sf = create_session_factory(eng)
         rt = RuntimeManager()
         rt.start()
+        model = None
+        ver = None
+        art = None
         try:
             async with session_scope(sf) as session:
                 reg = ModelRegistryService(SqlAlchemyRegistryRepository(session), store)
                 model = await reg.register_model(
-                    name=f"p6-cas-{suffix}", task_type="classification", architecture="tiny_conv"
+                    name=f"p6-cas-{suffix}",
+                    description="Phase 6 CAS & reconciler test model",
+                    task_type="classification",
+                    architecture="tiny_conv",
                 )
                 ver = await reg.create_version(
                     model_id=model.id,
@@ -513,16 +521,19 @@ async def test_phase6_concurrent_reconciliation_and_cas_activation() -> None:
                     input_schema={"name": "input", "shape": [1, 3, 8, 8], "dtype": "float32"},
                     output_schema={"name": "logits", "shape": [1, 10], "dtype": "float32"},
                 )
+                p_cas = Path(tmpdir) / "cas.pt"
+                p_cas.write_bytes(_make_state_dict_bytes(5))
                 art = await reg.register_artifact(
-                    model_version_id=ver.id,
+                    version_id=ver.id,
+                    source_path=p_cas,
                     artifact_format=ArtifactFormat.PYTORCH_STATE_DICT,
-                    source_stream=io.BytesIO(_make_state_dict_bytes(5)),
-                    extension=".pt",
                 )
-                await reg.transition_version_status(ver.id, VersionStatus.VALIDATING)
-                await reg.transition_version_status(ver.id, VersionStatus.READY)
+                await reg.transition_version_status(
+                    version_id=ver.id, target=VersionStatus.VALIDATING
+                )
+                await reg.transition_version_status(version_id=ver.id, target=VersionStatus.READY)
                 await reg.record_validation_evidence(
-                    artifact_id=art.id,
+                    artifact=art,
                     backend="pytorch",
                     backend_version=torch_ver,
                     device_type="cpu",
@@ -589,22 +600,28 @@ async def test_phase6_concurrent_reconciliation_and_cas_activation() -> None:
         finally:
             rt.shutdown()
             async with eng.begin() as conn:
-                await conn.execute(
-                    text("DELETE FROM model_routing WHERE model_id = :mid"), {"mid": model.id}
-                )
-                await conn.execute(
-                    text("DELETE FROM deployments WHERE model_id = :mid"), {"mid": model.id}
-                )
-                await conn.execute(
-                    text("DELETE FROM validation_records WHERE artifact_id = :aid"),
-                    {"aid": art.id},
-                )
-                await conn.execute(
-                    text("DELETE FROM model_artifacts WHERE model_version_id = :vid"),
-                    {"vid": ver.id},
-                )
-                await conn.execute(
-                    text("DELETE FROM model_versions WHERE model_id = :mid"), {"mid": model.id}
-                )
-                await conn.execute(text("DELETE FROM models WHERE id = :mid"), {"mid": model.id})
+                if model is not None:
+                    await conn.execute(
+                        text("DELETE FROM model_routing WHERE model_id = :mid"), {"mid": model.id}
+                    )
+                    await conn.execute(
+                        text("DELETE FROM deployments WHERE model_id = :mid"), {"mid": model.id}
+                    )
+                if art is not None:
+                    await conn.execute(
+                        text("DELETE FROM validation_records WHERE artifact_id = :aid"),
+                        {"aid": art.id},
+                    )
+                if ver is not None:
+                    await conn.execute(
+                        text("DELETE FROM model_artifacts WHERE model_version_id = :vid"),
+                        {"vid": ver.id},
+                    )
+                if model is not None:
+                    await conn.execute(
+                        text("DELETE FROM model_versions WHERE model_id = :mid"), {"mid": model.id}
+                    )
+                    await conn.execute(
+                        text("DELETE FROM models WHERE id = :mid"), {"mid": model.id}
+                    )
             await eng.dispose()

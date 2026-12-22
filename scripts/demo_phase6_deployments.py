@@ -97,6 +97,7 @@ async def run_demo(device: str) -> None:
             reg = ModelRegistryService(SqlAlchemyRegistryRepository(session), store)
             model = await reg.register_model(
                 name=f"demo-tiny-{device}-{suffix}",
+                description="Phase 6 live deployment demonstration model",
                 task_type="classification",
                 architecture="tiny_conv",
                 owner_user_id=user.id,
@@ -115,24 +116,28 @@ async def run_demo(device: str) -> None:
                 input_schema={"name": "input", "shape": [1, 3, 8, 8], "dtype": "float32"},
                 output_schema={"name": "logits", "shape": [1, 10], "dtype": "float32"},
             )
+            p1 = Path(tmpdir) / "v1.pt"
+            p2 = Path(tmpdir) / "v2.pt"
+            p1.write_bytes(_make_weights(101))
+            p2.write_bytes(_make_weights(202))
             a1 = await reg.register_artifact(
-                model_version_id=v1.id,
+                version_id=v1.id,
+                source_path=p1,
                 artifact_format=ArtifactFormat.PYTORCH_STATE_DICT,
-                source_stream=io.BytesIO(_make_weights(101)),
-                extension=".pt",
             )
             a2 = await reg.register_artifact(
-                model_version_id=v2.id,
+                version_id=v2.id,
+                source_path=p2,
                 artifact_format=ArtifactFormat.PYTORCH_STATE_DICT,
-                source_stream=io.BytesIO(_make_weights(202)),
-                extension=".pt",
             )
             for ver in (v1, v2):
-                await reg.transition_version_status(ver.id, VersionStatus.VALIDATING)
-                await reg.transition_version_status(ver.id, VersionStatus.READY)
+                await reg.transition_version_status(
+                    version_id=ver.id, target=VersionStatus.VALIDATING
+                )
+                await reg.transition_version_status(version_id=ver.id, target=VersionStatus.READY)
             for art in (a1, a2):
                 await reg.record_validation_evidence(
-                    artifact_id=art.id,
+                    artifact=art,
                     backend="pytorch",
                     backend_version=torch_ver,
                     device_type=device,
@@ -155,6 +160,9 @@ async def run_demo(device: str) -> None:
             inference_enabled=True,
             deployment_manager_enabled=True,
             deployment_reconcile_on_startup=True,
+            rate_limit_login_per_min=100,
+            rate_limit_api_per_min=500,
+            rate_limit_inference_per_min=500,
         )
         sample = [0.2] * (3 * 8 * 8)
 
@@ -165,9 +173,9 @@ async def run_demo(device: str) -> None:
                 transport=httpx.ASGITransport(app=app), base_url="http://demo"
             ) as client,
         ):
-            tok = (
-                await client.post("/api/v1/auth/login", json={"email": email, "password": pw})
-            ).json()["access_token"]
+            r_tok = await client.post("/api/v1/auth/login", json={"email": email, "password": pw})
+            r_tok.raise_for_status()
+            tok = r_tok.json()["access_token"]
             hdr = {"Authorization": f"Bearer {tok}"}
 
             r1 = await client.post(
@@ -183,15 +191,18 @@ async def run_demo(device: str) -> None:
                     "auto_activate": True,
                 },
             )
+            r1.raise_for_status()
             dep1 = r1.json()["deployment_id"]
             op1, ms_deploy_v1 = await _wait_op(client, hdr, r1.json()["operation_id"])
-            out1 = (
-                await client.post(
-                    f"/api/v1/inference/{model.id}",
-                    headers=hdr,
-                    json={"shape": [1, 3, 8, 8], "dtype": "float32", "data": sample},
-                )
-            ).json()
+            evs1 = (await client.get(f"/api/v1/deployments/{dep1}/events", headers=hdr)).json()
+            ready_ev = next((e for e in evs1 if e["event_type"] == "deployment.ready"), None)
+            out1_r = await client.post(
+                f"/api/v1/inference/{model.id}",
+                headers=hdr,
+                json={"shape": [1, 3, 8, 8], "dtype": "float32", "data": sample},
+            )
+            out1_r.raise_for_status()
+            out1 = out1_r.json()
 
             r2 = await client.post(
                 "/api/v1/deployments",
@@ -206,6 +217,7 @@ async def run_demo(device: str) -> None:
                     "auto_activate": True,
                 },
             )
+            r2.raise_for_status()
             dep2 = r2.json()["deployment_id"]
             op2, ms_switch_v2 = await _wait_op(client, hdr, r2.json()["operation_id"])
             out2 = (
@@ -216,11 +228,16 @@ async def run_demo(device: str) -> None:
                 )
             ).json()
 
+            dep1_after_switch = (
+                await client.get(f"/api/v1/deployments/{dep1}", headers=hdr)
+            ).json()["observed_state"]
+
             rb = await client.post(
                 f"/api/v1/deployments/{dep2}/rollback",
                 headers=hdr,
                 json={"target_deployment_id": dep1, "reason": "demo rollback"},
             )
+            rb.raise_for_status()
             op_rb, ms_rb = await _wait_op(client, hdr, rb.json()["operation_id"])
             out_rb = (
                 await client.post(
@@ -230,26 +247,87 @@ async def run_demo(device: str) -> None:
                 )
             ).json()
 
-            st = await client.post(f"/api/v1/deployments/{dep1}/stop", headers=hdr)
-            _, ms_stop = await _wait_op(client, hdr, st.json()["operation_id"])
-            after_stop = await client.post(
+        # Measure real restart recovery of desired ACTIVE dep1 across fresh app + worker
+        t_rec0 = time.perf_counter()
+        app2 = create_app(settings)
+        async with (
+            app2.router.lifespan_context(app2),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app2), base_url="http://demo"
+            ) as client2,
+        ):
+            ms_rec = round((time.perf_counter() - t_rec0) * 1000.0, 2)
+            tok2 = (
+                await client2.post("/api/v1/auth/login", json={"email": email, "password": pw})
+            ).json()["access_token"]
+            hdr2 = {"Authorization": f"Bearer {tok2}"}
+            out_rec = (
+                await client2.post(
+                    f"/api/v1/inference/{model.id}",
+                    headers=hdr2,
+                    json={"shape": [1, 3, 8, 8], "dtype": "float32", "data": sample},
+                )
+            ).json()
+
+            st = await client2.post(f"/api/v1/deployments/{dep1}/stop", headers=hdr2)
+            st.raise_for_status()
+            _, ms_stop = await _wait_op(client2, hdr2, st.json()["operation_id"])
+            after_stop = await client2.post(
                 f"/api/v1/inference/{model.id}",
-                headers=hdr,
+                headers=hdr2,
                 json={"shape": [1, 3, 8, 8], "dtype": "float32", "data": sample},
             )
 
-            print(f"device={device} hw={hw_id}")
-            print(
-                f"deploy_v1={op1['status']} elapsed_ms={ms_deploy_v1} out_v1={out1['output_data']}"
+        # Clean up disposable demo DB rows
+        from sqlalchemy import text
+
+        eng_clean = create_engine_from_settings(DatabaseSettings(database_url=db_url))
+        async with eng_clean.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM model_routing WHERE model_id = :mid"), {"mid": model.id}
             )
-            print(
-                f"switch_v2={op2['status']} elapsed_ms={ms_switch_v2} out_v2={out2['output_data']}"
+            await conn.execute(
+                text("DELETE FROM deployments WHERE model_id = :mid"), {"mid": model.id}
             )
-            print(
-                f"rollback={op_rb['status']} elapsed_ms={ms_rb} "
-                f"restored_match={out_rb['output_data'] == out1['output_data']}"
+            await conn.execute(
+                text("DELETE FROM validation_records WHERE artifact_id IN (:a1, :a2)"),
+                {"a1": a1.id, "a2": a2.id},
             )
-            print(f"stop_ms={ms_stop} post_stop_http={after_stop.status_code}")
+            await conn.execute(
+                text("DELETE FROM model_artifacts WHERE model_version_id IN (:v1, :v2)"),
+                {"v1": v1.id, "v2": v2.id},
+            )
+            await conn.execute(
+                text("DELETE FROM model_versions WHERE model_id = :mid"), {"mid": model.id}
+            )
+            await conn.execute(text("DELETE FROM models WHERE id = :mid"), {"mid": model.id})
+            await conn.execute(text("DELETE FROM users WHERE email = :e"), {"e": email})
+        await eng_clean.dispose()
+
+        ready_meta = ready_ev["metadata"] if ready_ev else {}
+        print(f"=== DEMO SUMMARY ({device}) ===")
+        print(f"device={device} hw={hw_id} torch={torch_ver}")
+        print(
+            f"deploy_v1={op1['status']} elapsed_ms={ms_deploy_v1} "
+            f"load_ms={ready_meta.get('load_duration_ms')} "
+            f"warmup_ms={ready_meta.get('warmup_duration_ms')} "
+            f"infer_ms={out1['timing']['runtime_total_ms']}"
+        )
+        print(
+            f"switch_v2={op2['status']} elapsed_ms={ms_switch_v2} "
+            f"v1_state_after={dep1_after_switch} "
+            f"output_changed={out2['output_data'] != out1['output_data']} "
+            f"infer_v2_ms={out2['timing']['runtime_total_ms']}"
+        )
+        print(
+            f"rollback={op_rb['status']} elapsed_ms={ms_rb} "
+            f"restored_match={out_rb['output_data'] == out1['output_data']}"
+        )
+        print(
+            f"restart_recovery_ms={ms_rec} "
+            f"recovered_match={out_rec['output_data'] == out1['output_data']}"
+        )
+        print(f"stop_ms={ms_stop} post_stop_http={after_stop.status_code}")
 
 
 def main() -> None:
