@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 
 from engine.contracts.configuration import BackendType, DeviceKind, ModelIdentity, PrecisionKind
 from engine.contracts.metadata import HardwareCapabilities, ModelLifecycleState
-from engine.runtime.exceptions import EngineError
+from engine.runtime.exceptions import EngineError, EngineErrorCode
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from backend.core.logging import get_logger
@@ -67,6 +67,62 @@ def _runtime_identity_from_key(runtime_key: str) -> ModelIdentity:
     return ModelIdentity(model_id=model_name, version=version)
 
 
+async def verify_unload_model(
+    rt: Any,
+    ident: ModelIdentity,
+) -> tuple[str, tuple[str, str] | None]:
+    """Unload ``ident`` and verify absence without silently suppressing failures.
+
+    Returns ``(outcome, error_info)`` where ``outcome`` is one of:
+    - ``"unloaded"``: worker returned ``True`` and instance is no longer resident.
+    - ``"already_absent"``: instance was already absent from runtime/worker.
+    - ``"failed"``: unload raised, timed out, or returned ``False`` while still resident;
+      ``error_info`` holds ``(sanitized_code, sanitized_message)``.
+    """
+    try:
+        was_loaded = bool(rt.is_loaded(ident))
+    except Exception as exc:
+        return (
+            "failed",
+            ("unload_failed", f"Unable to inspect runtime state: {type(exc).__name__}"),
+        )
+
+    if not was_loaded:
+        return ("already_absent", None)
+
+    try:
+        unloaded = await asyncio.to_thread(rt.unload_model, ident)
+    except EngineError as exc:
+        if exc.code is EngineErrorCode.WORKER_UNAVAILABLE:
+            return ("failed", ("worker_unavailable", "Inference worker unavailable during unload."))
+        if exc.code is EngineErrorCode.REQUEST_TIMEOUT:
+            return ("failed", ("unload_timeout", "Model unload timed out."))
+        return ("failed", (exc.code.value, exc.message))
+    except Exception as exc:
+        return ("failed", ("unload_failed", f"Unexpected unload error: {type(exc).__name__}."))
+
+    try:
+        still_loaded = bool(rt.is_loaded(ident))
+    except Exception as exc:
+        return (
+            "failed",
+            ("unload_failed", f"Could not verify unload completion: {type(exc).__name__}."),
+        )
+
+    if unloaded is True and not still_loaded:
+        return ("unloaded", None)
+    if unloaded is False and not still_loaded:
+        return ("already_absent", None)
+    return (
+        "failed",
+        (
+            "unload_failed",
+            f"Worker did not confirm unload completion (returned={unloaded!r}, "
+            f"still_loaded={still_loaded}).",
+        ),
+    )
+
+
 class DeploymentController:
     """Single-runtime deployment orchestrator with tracked async operations.
 
@@ -98,7 +154,18 @@ class DeploymentController:
         self._op_semaphore = asyncio.Semaphore(max_concurrent_operations)
         self._activation_lock = asyncio.Lock()
         self._tasks: dict[UUID, asyncio.Task[None]] = {}
+        self._task_deployments: dict[UUID, UUID] = {}
         self._shutting_down = False
+
+    @property
+    def active_operation_ids(self) -> frozenset[UUID]:
+        """Snapshot of currently tracked in-flight operation IDs."""
+        return frozenset(self._tasks.keys())
+
+    @property
+    def active_deployment_ids(self) -> frozenset[UUID]:
+        """Snapshot of deployment IDs with live in-flight controller operations."""
+        return frozenset(self._task_deployments.values())
 
     @property
     def admission(self) -> ResourceAdmissionController:
@@ -185,9 +252,11 @@ class DeploymentController:
             name=f"infergrid-op-{operation_type.value}-{op.id}",
         )
         self._tasks[op.id] = task
+        self._task_deployments[op.id] = deployment_id
 
         def _on_done(_t: asyncio.Task[None], oid: UUID = op.id) -> None:
             self._tasks.pop(oid, None)
+            self._task_deployments.pop(oid, None)
 
         task.add_done_callback(_on_done)
         return op, True
@@ -489,15 +558,25 @@ class DeploymentController:
                 "warmup_duration_ms": status.warmup_duration_ms,
             }
         except Exception as exc:
-            # Release partial worker resources on failure before activation.
+            # Release partial worker resources on failure before activation (verified).
+            partial_cleanup_failed = False
             if loaded_into_worker and loaded_identity is not None:
                 rt_opt = self._gateway.runtime
                 if rt_opt is not None:
-                    with contextlib.suppress(Exception):
-                        await asyncio.to_thread(rt_opt.unload_model, loaded_identity)
-            if prov_registered and model_name and version_str:
-                self._gateway.remove_provenance(model_name, version_str, instance_id=instance_id)
-            await self._router.unregister(deployment_id)
+                    outcome, err_info = await verify_unload_model(rt_opt, loaded_identity)
+                    if outcome == "failed":
+                        partial_cleanup_failed = True
+                        logger.warning(
+                            "deployment_partial_cleanup_failed",
+                            deployment_id=str(deployment_id),
+                            error_info=err_info,
+                        )
+            if not partial_cleanup_failed:
+                if prov_registered and model_name and version_str:
+                    self._gateway.remove_provenance(
+                        model_name, version_str, instance_id=instance_id
+                    )
+                await self._router.unregister(deployment_id)
 
             code = (
                 exc.code.value
@@ -505,6 +584,10 @@ class DeploymentController:
                 else DeploymentErrorCode.LOAD_FAILED.value
             )
             reason_msg = exc.message if isinstance(exc, DeploymentError) else str(exc)
+            if partial_cleanup_failed:
+                reason_msg = (
+                    f"{reason_msg} (partial worker unload also failed; retained for recovery)"
+                )
             with contextlib.suppress(Exception):
                 async with session_scope(self._session_factory) as session:
                     await DeploymentRepository(session).transition_state(
@@ -688,14 +771,50 @@ class DeploymentController:
         if dep is not None:
             ident = _runtime_identity_from_key(dep.runtime_instance_key)
             rt = self._gateway.runtime
-            if rt is not None:
-                with contextlib.suppress(Exception):
-                    await asyncio.to_thread(rt.unload_model, ident)
+            outcome: str
+            err_info: tuple[str, str] | None
+            if rt is None:
+                outcome, err_info = (
+                    "failed",
+                    ("worker_unavailable", "Inference runtime is unavailable during unload."),
+                )
+            else:
+                outcome, err_info = await verify_unload_model(rt, ident)
+
+            if outcome == "failed":
+                err_code, err_msg = err_info or ("unload_failed", "Verified model unload failed.")
+                logger.warning(
+                    "deployment_unload_failed",
+                    deployment_id=str(deployment_id),
+                    error_code=err_code,
+                    error_reason=err_msg,
+                )
+                # Preserve provenance & router slot (draining=True, accepting=False)
+                # so no new requests are admitted and reconciliation can safely retry.
+                async with session_scope(self._session_factory) as session:
+                    await DeploymentRepository(session).transition_state(
+                        deployment_id,
+                        new_observed_state=DeploymentState.DEGRADED,
+                        desired_state=DeploymentState.STOPPED if mark_stopped_desired else None,
+                        event_type="deployment.unload_failed",
+                        actor=actor,
+                        correlation_id=correlation_id,
+                        failure_code=err_code,
+                        failure_reason=err_msg,
+                    )
+                return False
+
             self._gateway.remove_provenance(
                 ident.model_id,
                 ident.version,
                 instance_id=ident.instance_id,
             )
+            if outcome == "already_absent":
+                logger.info(
+                    "deployment_unload_already_absent",
+                    deployment_id=str(deployment_id),
+                    runtime_key=dep.runtime_instance_key,
+                )
         await self._router.unregister(deployment_id)
 
         async with session_scope(self._session_factory) as session:

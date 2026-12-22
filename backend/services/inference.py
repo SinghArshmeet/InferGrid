@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from uuid import UUID
 
@@ -110,6 +111,7 @@ class InferenceGatewayService:
         precision: PrecisionKind | None = None,
         timeout_s: float | None = None,
         instance_id: str | None = None,
+        on_execution_complete: Callable[[], None] | None = None,
     ) -> tuple[InferenceResponse, LoadedModelProvenance | None]:
         """Submit validated request asynchronously via ``RuntimeManager.async_infer``."""
         if self._runtime is None:
@@ -130,5 +132,9 @@ class InferenceGatewayService:
             tensor=payload,
             precision=precision,
         )
-        response = await self._runtime.async_infer(req, timeout_s=timeout_s)
+        response = await self._runtime.async_infer(
+            req,
+            timeout_s=timeout_s,
+            on_execution_complete=on_execution_complete,
+        )
         return response, self.get_provenance(normalized_name, version, instance_id=instance_id)

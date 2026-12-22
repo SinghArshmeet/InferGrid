@@ -493,7 +493,9 @@ async def test_phase61_router_sync_failure_compensation_and_concurrent_cas() -> 
                     deployment_id=other_id,
                     actor="crash_sim",
                 )
-            rec = await DeploymentReconciler(session_factory=sf, controller=ctrl).reconcile()
+            rec = await DeploymentReconciler(session_factory=sf, controller=ctrl).reconcile(
+                startup=True
+            )
             assert rec["interrupted_operations_failed"] >= 1
             async with session_scope(sf) as session:
                 op_after = await DeploymentRepository(session).get_operation(op.id)

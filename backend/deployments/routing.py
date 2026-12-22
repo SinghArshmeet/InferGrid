@@ -1,8 +1,9 @@
-"""In-memory deployment routing table and per-deployment request draining."""
+"""In-memory deployment routing table and worker-completion-aware request draining."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from uuid import UUID
@@ -18,7 +19,9 @@ class _DeploymentSlot:
     runtime_instance_id: str
     accepting: bool = False
     draining: bool = False
-    in_flight: int = 0
+    # Separate HTTP caller wait accounting from actual worker execution accounting.
+    caller_in_flight: int = 0
+    exec_in_flight: int = 0
     drain_event: asyncio.Event = field(default_factory=asyncio.Event)
     last_successful_inference_at: datetime | None = None
     activation_generation: int = 0
@@ -27,14 +30,57 @@ class _DeploymentSlot:
         self.drain_event.set()
 
 
+class ExecutionLease:
+    """Exactly-once execution ownership token for a single admitted inference request.
+
+    Separates HTTP caller completion from worker execution completion: a caller
+    timing out or cancelling releases its *caller* wait immediately, while this
+    lease stays held until worker completion, confirmed pre-dispatch cancellation,
+    or worker termination.
+    """
+
+    def __init__(
+        self,
+        router: DeploymentRouter,
+        deployment_id: UUID,
+        runtime_instance_id: str,
+    ) -> None:
+        self._router = router
+        self.deployment_id = deployment_id
+        self.runtime_instance_id = runtime_instance_id
+        self._caller_released = False
+        self._exec_released = False
+
+    async def release_caller(self, *, succeeded: bool = False) -> None:
+        if self._caller_released:
+            return
+        self._caller_released = True
+        await self._router._decrement_caller(self.deployment_id, succeeded=succeeded)
+
+    async def release_execution(self) -> None:
+        if self._exec_released:
+            return
+        self._exec_released = True
+        await self._router._decrement_execution(self.deployment_id)
+
+    def release_execution_nowait_from_thread(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Schedule exactly-once execution release safely from a worker IPC thread."""
+        if self._exec_released:
+            return
+        if loop.is_closed():
+            return
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(lambda: asyncio.create_task(self.release_execution()))
+
+
 class DeploymentRouter:
-    """Coherent in-memory routing and per-deployment drain accounting.
+    """Coherent in-memory routing and worker-completion-aware drain accounting.
 
     Linearization point for atomic version switching: ``swap_active_route()``
     executes synchronously under an internal lock *after* PostgreSQL commits
-    the authoritative ``model_routing`` row update. New admissions immediately
-    resolve the new deployment while previously admitted requests continue
-    holding their slot on the draining old deployment until completion.
+    the authoritative ``model_routing`` row update. Draining waits strictly for
+    ``exec_in_flight == 0`` (actual worker execution completion), never merely
+    for HTTP callers to finish waiting.
     """
 
     def __init__(self) -> None:
@@ -91,6 +137,8 @@ class DeploymentRouter:
                 if old_slot is not None:
                     old_slot.accepting = False
                     old_slot.draining = True
+                    if old_slot.exec_in_flight > 0:
+                        old_slot.drain_event.clear()
             new_slot.accepting = True
             new_slot.draining = False
             new_slot.activation_generation = activation_generation
@@ -113,7 +161,7 @@ class DeploymentRouter:
             return self._active_by_model.get(model_id)
 
     async def begin_drain(self, deployment_id: UUID) -> int:
-        """Stop admitting new requests to ``deployment_id`` and return current in-flight count."""
+        """Stop admitting new requests to ``deployment_id`` and return active worker exec count."""
         async with self._lock:
             slot = self._slots.get(deployment_id)
             if slot is None:
@@ -122,22 +170,20 @@ class DeploymentRouter:
             slot.draining = True
             if self._active_by_model.get(slot.model_id) == deployment_id:
                 self._active_by_model.pop(slot.model_id, None)
-            if slot.in_flight == 0:
+            if slot.exec_in_flight == 0:
                 slot.drain_event.set()
             else:
                 slot.drain_event.clear()
-            return slot.in_flight
+            return slot.exec_in_flight
 
     async def wait_for_drain(self, deployment_id: UUID, timeout_s: float) -> bool:
-        """Wait up to ``timeout_s`` for admitted in-flight requests to finish.
+        """Wait up to ``timeout_s`` for actual worker executions to complete.
 
-        Returns ``True`` if drained cleanly, ``False`` if requests remain active
-        when ``timeout_s`` expires (caller MUST NOT unload resources while
-        worker execution still depends on them!).
+        Returns ``True`` only when ``exec_in_flight == 0``.
         """
         async with self._lock:
             slot = self._slots.get(deployment_id)
-            if slot is None or slot.in_flight == 0:
+            if slot is None or slot.exec_in_flight == 0:
                 return True
             ev = slot.drain_event
         try:
@@ -152,8 +198,8 @@ class DeploymentRouter:
             if slot is not None and self._active_by_model.get(slot.model_id) == deployment_id:
                 self._active_by_model.pop(slot.model_id, None)
 
-    async def acquire_slot(self, deployment_id: UUID) -> str:
-        """Admit one inference request onto ``deployment_id`` and return its instance_id."""
+    async def acquire_lease(self, deployment_id: UUID) -> ExecutionLease:
+        """Admit one request and return an exactly-once ``ExecutionLease``."""
         async with self._lock:
             slot = self._slots.get(deployment_id)
             if slot is None:
@@ -171,27 +217,44 @@ class DeploymentRouter:
                     DeploymentErrorCode.DEPLOYMENT_NOT_ACTIVE,
                     f"Deployment '{deployment_id}' is not accepting requests.",
                 )
-            slot.in_flight += 1
+            slot.caller_in_flight += 1
+            slot.exec_in_flight += 1
             slot.drain_event.clear()
-            return slot.runtime_instance_id
+            return ExecutionLease(self, deployment_id, slot.runtime_instance_id)
+
+    async def acquire_slot(self, deployment_id: UUID) -> str:
+        """Backward-compatible helper acquiring a lease and returning ``runtime_instance_id``."""
+        lease = await self.acquire_lease(deployment_id)
+        return lease.runtime_instance_id
 
     async def release_slot(self, deployment_id: UUID, *, succeeded: bool = False) -> None:
-        """Release one previously admitted inference request slot (idempotent guard)."""
+        """Backward-compatible helper releasing both caller and execution counts once."""
+        await self._decrement_caller(deployment_id, succeeded=succeeded)
+        await self._decrement_execution(deployment_id)
+
+    async def _decrement_caller(self, deployment_id: UUID, *, succeeded: bool = False) -> None:
         async with self._lock:
             slot = self._slots.get(deployment_id)
             if slot is None:
                 return
-            slot.in_flight = max(0, slot.in_flight - 1)
+            slot.caller_in_flight = max(0, slot.caller_in_flight - 1)
             if succeeded:
                 slot.last_successful_inference_at = datetime.now(tz=UTC)
-            if slot.in_flight == 0:
+
+    async def _decrement_execution(self, deployment_id: UUID) -> None:
+        async with self._lock:
+            slot = self._slots.get(deployment_id)
+            if slot is None:
+                return
+            slot.exec_in_flight = max(0, slot.exec_in_flight - 1)
+            if slot.exec_in_flight == 0:
                 slot.drain_event.set()
 
     async def get_slot_stats(
         self,
         deployment_id: UUID,
     ) -> tuple[bool, bool, bool, int, datetime | None, int]:
-        """Return ``(registered, accepting, draining, in_flight, last_ok_at, gen)``."""
+        """Return ``(registered, accepting, draining, exec_in_flight, last_ok_at, gen)``."""
         async with self._lock:
             slot = self._slots.get(deployment_id)
             if slot is None:
@@ -200,10 +263,18 @@ class DeploymentRouter:
                 True,
                 slot.accepting,
                 slot.draining,
-                slot.in_flight,
+                slot.exec_in_flight,
                 slot.last_successful_inference_at,
                 slot.activation_generation,
             )
+
+    async def get_detailed_counts(self, deployment_id: UUID) -> tuple[int, int]:
+        """Return ``(caller_in_flight, exec_in_flight)`` for tests and diagnostics."""
+        async with self._lock:
+            slot = self._slots.get(deployment_id)
+            if slot is None:
+                return (0, 0)
+            return (slot.caller_in_flight, slot.exec_in_flight)
 
     async def clear(self) -> None:
         async with self._lock:

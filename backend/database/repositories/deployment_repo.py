@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import desc, select
+from sqlalchemy import and_, desc, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -215,7 +215,13 @@ class DeploymentRepository:
         limit: int = 50,
         offset: int = 0,
     ) -> list[DeploymentRecord]:
-        stmt = select(DeploymentORM)
+        stmt = (
+            select(DeploymentORM).where(
+                DeploymentORM.desired_state.in_([s.value for s in desired_states])
+            )
+            if desired_states is not None
+            else select(DeploymentORM)
+        )
         if model_id is not None:
             stmt = stmt.where(DeploymentORM.model_id == model_id)
         if model_ids is not None:
@@ -224,11 +230,59 @@ class DeploymentRepository:
             stmt = stmt.where(DeploymentORM.model_id.in_(model_ids))
         if observed_state is not None:
             stmt = stmt.where(DeploymentORM.observed_state == observed_state.value)
-        if desired_states is not None:
-            stmt = stmt.where(DeploymentORM.desired_state.in_([s.value for s in desired_states]))
-        stmt = stmt.order_by(DeploymentORM.created_at.asc()).limit(limit).offset(offset)
+        stmt = (
+            stmt.order_by(DeploymentORM.created_at.asc(), DeploymentORM.id.asc())
+            .limit(limit)
+            .offset(offset)
+        )
         rows = (await self._session.execute(stmt)).scalars().all()
         return [_to_deployment_record(r) for r in rows]
+
+    async def list_all_desired_deployments(
+        self,
+        *,
+        desired_states: list[DeploymentState],
+        page_size: int = 100,
+    ) -> list[DeploymentRecord]:
+        """Retrieve complete desired-state inventory via deterministic keyset pagination.
+
+        Uses cursor ``(created_at, id)`` so no deployment beyond a fixed page
+        limit (e.g., 200) is ever omitted or misclassified as stale. Raises
+        immediately on database errors so callers never act on partial results.
+        """
+        if page_size <= 0:
+            raise ValueError("page_size must be positive")
+        results: list[DeploymentRecord] = []
+        state_vals = [s.value for s in desired_states]
+        cursor_created: datetime | None = None
+        cursor_id: UUID | None = None
+
+        while True:
+            stmt = select(DeploymentORM).where(DeploymentORM.desired_state.in_(state_vals))
+            if cursor_created is not None and cursor_id is not None:
+                stmt = stmt.where(
+                    or_(
+                        DeploymentORM.created_at > cursor_created,
+                        and_(
+                            DeploymentORM.created_at == cursor_created,
+                            DeploymentORM.id > cursor_id,
+                        ),
+                    )
+                )
+            stmt = stmt.order_by(DeploymentORM.created_at.asc(), DeploymentORM.id.asc()).limit(
+                page_size
+            )
+            rows = (await self._session.execute(stmt)).scalars().all()
+            if not rows:
+                break
+            results.extend(_to_deployment_record(r) for r in rows)
+            if len(rows) < page_size:
+                break
+            last = rows[-1]
+            cursor_created = last.created_at
+            cursor_id = last.id
+
+        return results
 
     async def transition_state(
         self,

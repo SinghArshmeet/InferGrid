@@ -167,7 +167,10 @@ def _build_lifespan(
                 if settings.deployment_reconcile_on_startup and (
                     app.state.inference_gateway.runtime is not None
                 ):
-                    rec = await dep_reconciler.reconcile(actor="startup_reconciler")
+                    rec = await dep_reconciler.reconcile(
+                        actor="startup_reconciler",
+                        startup=True,
+                    )
                     logger.info("deployment_startup_reconciled", **rec)
         except Exception:
             if dep_controller is not None:

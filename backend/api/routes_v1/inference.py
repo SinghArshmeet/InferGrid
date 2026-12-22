@@ -13,6 +13,7 @@ Routing modes (Phase 6):
 
 from __future__ import annotations
 
+import asyncio
 import math
 import struct
 from typing import Annotated
@@ -44,7 +45,7 @@ from backend.database.repositories.registry_repo import SqlAlchemyRegistryReposi
 from backend.database.session import session_scope
 from backend.deployments.contracts import DeploymentState
 from backend.deployments.exceptions import DeploymentError, DeploymentErrorCode
-from backend.deployments.routing import DeploymentRouter
+from backend.deployments.routing import DeploymentRouter, ExecutionLease
 from backend.registry.contracts import ArtifactFormat, VersionStatus
 from backend.registry.exceptions import RegistryError
 from backend.registry.service import ModelRegistryService
@@ -343,11 +344,20 @@ async def run_inference(
     req_id = payload.request_id or get_request_id() or str(uuid4())
     timeout_s = (payload.timeout_ms / 1000.0) if payload.timeout_ms is not None else None
 
-    acquired_slot_dep: UUID | None = None
+    lease: ExecutionLease | None = None
+    on_exec_done = None
     if resolved_deployment_id is not None and dep_router is not None:
         try:
-            resolved_instance_id = await dep_router.acquire_slot(resolved_deployment_id)
-            acquired_slot_dep = resolved_deployment_id
+            lease = await dep_router.acquire_lease(resolved_deployment_id)
+            resolved_instance_id = lease.runtime_instance_id
+            loop = asyncio.get_running_loop()
+
+            acquired_lease = lease
+
+            def _release_exec_from_worker() -> None:
+                acquired_lease.release_execution_nowait_from_thread(loop)
+
+            on_exec_done = _release_exec_from_worker
         except DeploymentError as exc:
             code_status = (
                 status.HTTP_503_SERVICE_UNAVAILABLE
@@ -361,7 +371,9 @@ async def run_inference(
             raise HTTPException(status_code=code_status, detail=exc.message) from exc
 
     succeeded = False
+    submitted_to_runtime = False
     try:
+        submitted_to_runtime = True
         infer_resp, used_prov = await gateway.execute_inference(
             normalized_name=model.normalized_name,
             version=version.version,
@@ -373,9 +385,24 @@ async def run_inference(
             precision=requested_precision,
             timeout_s=timeout_s,
             instance_id=resolved_instance_id,
+            on_execution_complete=on_exec_done,
         )
         succeeded = True
     except EngineError as exc:
+        if exc.code in {
+            EngineErrorCode.WORKER_UNAVAILABLE,
+            EngineErrorCode.MODEL_NOT_FOUND,
+            EngineErrorCode.MODEL_NOT_READY,
+            EngineErrorCode.QUEUE_FULL,
+            EngineErrorCode.DUPLICATE_REQUEST_ID,
+            EngineErrorCode.INVALID_INPUT,
+            EngineErrorCode.INVALID_SHAPE,
+            EngineErrorCode.UNSUPPORTED_DTYPE,
+            EngineErrorCode.UNSUPPORTED_PRECISION,
+            EngineErrorCode.PRECISION_NOT_VALIDATED,
+        }:
+            # Request was never dispatched into worker execution -> release immediately.
+            submitted_to_runtime = False
         http_status = _ENGINE_ERROR_HTTP_MAP.get(exc.code, status.HTTP_500_INTERNAL_SERVER_ERROR)
         safe_msg = (
             "Inference execution failed."
@@ -384,8 +411,12 @@ async def run_inference(
         )
         raise HTTPException(status_code=http_status, detail=safe_msg) from exc
     finally:
-        if acquired_slot_dep is not None and dep_router is not None:
-            await dep_router.release_slot(acquired_slot_dep, succeeded=succeeded)
+        if lease is not None:
+            # Caller wait ended: release caller slot now. Execution lease stays owned
+            # by WorkerClient completion hook if request was dispatched to the worker.
+            await lease.release_caller(succeeded=succeeded)
+            if not submitted_to_runtime:
+                await lease.release_execution()
 
     out_vals = list(
         struct.unpack(

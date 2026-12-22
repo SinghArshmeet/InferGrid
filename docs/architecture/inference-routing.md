@@ -42,6 +42,14 @@ sequenceDiagram
 
 If active work does not finish before `drain_timeout_s`, `wait_for_drain()` returns `False`, the deployment transitions to `DEGRADED`, and **worker resources are retained safely** rather than torn down underneath running inference.
 
+## Caller Cancellation vs. Execution Completion (Phase 6.2)
+
+- **Separate accounting:** `DeploymentRouter` tracks `caller_in_flight` (HTTP waiters) separately from `exec_in_flight` (actual worker execution). Draining waits strictly for `exec_in_flight == 0`.
+- **Exactly-once execution lease (`ExecutionLease`):** Each admitted request acquires a lease whose execution hook is owned by `WorkerClient`.
+  - Cancelled *before* pipe dispatch: `WorkerClient.cancel_pending()` removes the queued command, skips transmission, and fires the completion hook immediately.
+  - Cancelled or timed out *after* dispatch: the caller returns promptly, while `WorkerClient` retains the completion hook (and counts it against `max_outstanding` backpressure) until the late worker reply arrives or worker termination triggers `_fail_all_pending()`.
+- **Verified unload:** `_drain_and_unload()` checks actual unload outcome (`unloaded`, `already_absent`, or `failed`). On failure, provenance and the draining router slot are retained, the deployment transitions to `DEGRADED` (`desired_state=stopped`), and any newly activated version remains `ACTIVE`.
+
 ## Rollback
 
 ```mermaid

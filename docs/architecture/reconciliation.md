@@ -25,3 +25,6 @@ flowchart TD
 - **Concurrent triggers**: serialized by `self._lock` so two reconcilers never double-load the same deployment.
 - **Database temporarily unavailable**: logs a warning and returns `{"skipped": True, "reason": "database_unavailable"}` without crashing.
 - **Bounded retries**: exponential backoff capped at `5.0s`, stopping after `max_retries` to prevent retry storms.
+- **Complete keyset inventory (Phase 6.2)**: `list_all_desired_deployments()` pages deterministically by `(created_at, id)` cursor with bounded per-page memory instead of stopping at `limit=200`. Any database error mid-pagination aborts reconciliation immediately without running stale cleanup.
+- **Live operation isolation (Phase 6.2)**: `PENDING`/`RUNNING` operations are only marked `interrupted_by_restart` when `startup=True` (and never if tracked in `DeploymentController.active_operation_ids`). Deployments owned by live controller tasks are excluded from both stale cleanup and reload.
+- **Verified stale unload (Phase 6.2)**: stale slots use `verify_unload_model()` and only increment `stale_instances_removed` when absence is confirmed.
