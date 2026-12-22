@@ -72,13 +72,13 @@ jobs:
         run: uv run ruff format --check .
 
       - name: Type-check with Mypy
-        run: uv run mypy backend engine benchmarks
+        run: uv run mypy backend engine benchmarks evaluation
 
       - name: Apply Alembic migrations for test database
         run: uv run alembic upgrade head
 
       - name: Run unit, ASGI, CPU engine, and PostgreSQL tests with coverage
-        run: uv run pytest --cov=backend --cov=engine --cov=benchmarks --cov-report=term-missing --cov-report=xml
+        run: uv run pytest --cov=backend --cov=engine --cov=benchmarks --cov=evaluation --cov-report=term-missing --cov-report=xml
 
       - name: Enforce exact coverage threshold (>= 85.00%)
         run: uv run coverage report --fail-under=85 --precision=2

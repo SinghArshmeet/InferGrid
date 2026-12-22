@@ -49,6 +49,8 @@ data/
 benchmarks/cache/
 benchmarks/weights/
 benchmarks/results/**/raw_*.json
+evaluation/results/
+evaluation/datasets_cache/
 
 # Local database files & Docker volumes
 *.db
