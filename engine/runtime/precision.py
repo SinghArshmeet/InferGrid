@@ -220,6 +220,107 @@ def lookup_validation_record(
     return None
 
 
+@dataclass(frozen=True)
+class ArtifactBatchValidationSnapshot:
+    """Immutable artifact-specific validation snapshot (no range interpolation).
+
+    Binds eligibility strictly to exact model identity, immutable version,
+    artifact UUID, SHA-256 digest, backend/version, device/hardware identity,
+    precision, input signature, policy version, and discrete validated batch sets.
+    If an artifact is re-validated or replaced, reload the model version in
+    ``RuntimeManager`` to refresh its snapshot.
+    """
+
+    model_id: str
+    model_version: str
+    artifact_id: str
+    artifact_sha256: str
+    backend: str
+    backend_version: str
+    device_type: str
+    device_hardware_identity: str
+    precision: str
+    input_signature: str
+    policy_version: str
+    passed_batch_sizes: frozenset[int]
+    failed_batch_sizes: frozenset[int] = frozenset()
+
+    def is_batch_allowed(self, batch_size: int) -> tuple[bool, str]:
+        """Return ``(allowed, reason)`` strictly from discrete validated batch sets."""
+        if batch_size in self.failed_batch_sizes:
+            return (
+                False,
+                f"Batch size {batch_size} failed validation ({self.policy_version}) "
+                f"for artifact '{self.artifact_sha256[:12]}...'.",
+            )
+        if batch_size not in self.passed_batch_sizes:
+            return (
+                False,
+                f"Batch size {batch_size} has no matching validation evidence "
+                f"for artifact '{self.artifact_sha256[:12]}...' "
+                f"(validated={sorted(self.passed_batch_sizes)}).",
+            )
+        return True, ""
+
+
+def enforce_artifact_batch_eligibility(
+    *,
+    snapshot: ArtifactBatchValidationSnapshot | None,
+    architecture: str,
+    model_id: str,
+    model_version: str,
+    artifact_sha256: str | None,
+    device: DeviceKind,
+    precision: PrecisionKind,
+    batch_size: int,
+    execution_mode: ExecutionMode,
+) -> None:
+    """Enforce artifact-specific batch eligibility without inheriting historical records.
+
+    For registered artifacts (``artifact_sha256`` set), static Phase 2.5
+    architecture records are NEVER consulted as fallback approval.
+    """
+    if device is DeviceKind.CPU and precision is PrecisionKind.FP16:
+        raise EngineError(
+            EngineErrorCode.UNSUPPORTED_PRECISION,
+            f"Precision 'fp16' is unsupported on CPU for model '{architecture}'.",
+        )
+
+    if artifact_sha256 is not None:
+        if execution_mode is ExecutionMode.EXPERIMENTAL:
+            return
+        if snapshot is None:
+            raise EngineError(
+                EngineErrorCode.PRECISION_NOT_VALIDATED,
+                f"Registered artifact '{artifact_sha256[:12]}...' has no artifact-specific "
+                "validation snapshot under STANDARD mode.",
+            )
+        if (
+            snapshot.model_id != model_id
+            or snapshot.model_version != model_version
+            or snapshot.artifact_sha256.lower() != artifact_sha256.lower()
+            or snapshot.device_type != device.value
+            or snapshot.precision != precision.value
+        ):
+            raise EngineError(
+                EngineErrorCode.PRECISION_NOT_VALIDATED,
+                "Validation snapshot provenance does not match the loaded artifact.",
+            )
+        allowed, reason = snapshot.is_batch_allowed(batch_size)
+        if not allowed:
+            raise EngineError(EngineErrorCode.PRECISION_NOT_VALIDATED, reason)
+        return
+
+    # Unregistered direct development/benchmark fixture path only
+    enforce_precision_eligibility(
+        architecture=architecture,
+        device=device,
+        precision=precision,
+        batch_size=batch_size,
+        execution_mode=execution_mode,
+    )
+
+
 def enforce_precision_eligibility(
     *,
     architecture: str,

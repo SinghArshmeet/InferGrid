@@ -10,6 +10,7 @@ from engine.contracts.requests import InferenceRequest, TensorPayload
 from engine.contracts.responses import InferenceResponse
 from engine.runtime.exceptions import EngineError, EngineErrorCode
 from engine.runtime.manager import RuntimeManager
+from engine.runtime.precision import ArtifactBatchValidationSnapshot
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,7 @@ class LoadedModelProvenance:
     artifact_sha256: str
     device: str
     precision: str
+    validation_snapshot: ArtifactBatchValidationSnapshot | None = None
 
 
 class InferenceGatewayService:

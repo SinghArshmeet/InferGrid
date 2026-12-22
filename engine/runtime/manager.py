@@ -10,7 +10,7 @@ from engine.contracts.metadata import ModelStatus, RuntimeHealth
 from engine.contracts.requests import InferenceRequest
 from engine.contracts.responses import InferenceResponse, InferenceTiming
 from engine.runtime.exceptions import EngineError, EngineErrorCode
-from engine.runtime.precision import enforce_precision_eligibility
+from engine.runtime.precision import enforce_artifact_batch_eligibility
 from engine.runtime.validation import validate_input_payload
 from engine.telemetry.statistics import RuntimeCounters
 from engine.telemetry.timing import elapsed_ms, now_ns
@@ -189,8 +189,12 @@ class RuntimeManager:
                     if request.execution_mode is not None
                     else cfg.precision.execution_mode
                 )
-                enforce_precision_eligibility(
+                enforce_artifact_batch_eligibility(
+                    snapshot=spec.validation_snapshot,
                     architecture=spec.architecture,
+                    model_id=spec.identity.model_id,
+                    model_version=spec.identity.version,
+                    artifact_sha256=cfg.artifact_sha256,
                     device=cfg.device,
                     precision=cfg.precision.requested,
                     batch_size=request.tensor.shape[0],

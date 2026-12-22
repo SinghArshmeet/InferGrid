@@ -211,61 +211,135 @@ class AuthService:
         )
         return user, pair
 
+    async def _refresh_in_repo(
+        self,
+        repo: AuthRepository,
+        *,
+        refresh_token: str,
+        correlation_id: str | None = None,
+    ) -> tuple[UserORM | None, TokenPair | None, AuthError | None]:
+        """Execute complete refresh validation/rotation/revocation inside one transaction.
+
+        Returns ``(user, pair, error)`` instead of raising inside the transaction
+        so security revocations and audit rows commit cleanly and row locks are
+        released *before* raising the HTTP-facing ``AuthError``.
+        """
+        digest = hash_opaque_token(refresh_token)
+        session_row = await repo.get_session_by_digest(digest, for_update=True)
+        if session_row is None:
+            return (
+                None,
+                None,
+                AuthError("invalid_refresh_token", "Invalid or expired refresh token.", 401),
+            )
+
+        if session_row.revoked_at is not None:
+            # Refresh token replay detected -> revoke entire active session family atomically.
+            await repo.revoke_all_user_sessions(session_row.user_id)
+            await repo.append_security_event(
+                actor=f"user:{session_row.user_id}",
+                event_type="auth.refresh_reuse_detected",
+                correlation_id=correlation_id,
+                metadata={"session_id": str(session_row.id)},
+            )
+            return (
+                None,
+                None,
+                AuthError("invalid_refresh_token", "Invalid or expired refresh token.", 401),
+            )
+
+        now = datetime.now(tz=UTC)
+        if session_row.expires_at <= now:
+            await repo.revoke_session(session_row)
+            await repo.append_security_event(
+                actor=f"user:{session_row.user_id}",
+                event_type="auth.refresh_expired",
+                correlation_id=correlation_id,
+                metadata={"session_id": str(session_row.id)},
+            )
+            return (
+                None,
+                None,
+                AuthError("invalid_refresh_token", "Invalid or expired refresh token.", 401),
+            )
+
+        user = await repo.get_user_by_id(session_row.user_id)
+        if user is None or not user.is_active:
+            await repo.revoke_session(session_row)
+            await repo.append_security_event(
+                actor=f"user:{session_row.user_id}",
+                event_type="auth.refresh_blocked_disabled",
+                correlation_id=correlation_id,
+                metadata={"session_id": str(session_row.id)},
+            )
+            return None, None, AuthError("account_disabled", "Account is disabled.", 403)
+
+        access_tok, access_exp = create_access_token(
+            user_id=user.id,
+            role=user.role,
+            secret=self._cfg.jwt_secret,
+            issuer=self._cfg.jwt_issuer,
+            audience=self._cfg.jwt_audience,
+            ttl_seconds=self._cfg.access_token_ttl_s,
+        )
+        refresh_tok = generate_refresh_token()
+        refresh_exp = now + timedelta(seconds=self._cfg.refresh_token_ttl_s)
+        new_session = await repo.create_session(
+            user_id=user.id,
+            refresh_token_digest=hash_opaque_token(refresh_tok),
+            expires_at=refresh_exp,
+        )
+        await repo.revoke_session(session_row, replaced_by_id=new_session.id)
+        await repo.append_security_event(
+            actor=f"user:{user.id}",
+            event_type="auth.token_refreshed",
+            correlation_id=correlation_id,
+            metadata={"old_session_id": str(session_row.id), "new_session_id": str(new_session.id)},
+        )
+        return (
+            user,
+            TokenPair(
+                access_token=access_tok,
+                access_expires_at=access_exp,
+                refresh_token=refresh_tok,
+                refresh_expires_at=refresh_exp,
+            ),
+            None,
+        )
+
     async def refresh(
         self,
         *,
         refresh_token: str,
         correlation_id: str | None = None,
     ) -> tuple[UserORM, TokenPair]:
-        """Rotate a refresh token; reuse of a revoked token revokes ALL user sessions."""
-        digest = hash_opaque_token(refresh_token)
-        # Lock row FOR UPDATE so concurrent refresh requests serialize deterministically.
-        session_row = await self._repo.get_session_by_digest(digest, for_update=True)
-        if session_row is None:
-            raise AuthError("invalid_refresh_token", "Invalid or expired refresh token.", 401)
+        """Rotate a refresh token atomically inside a dedicated transaction.
 
-        if session_row.revoked_at is not None:
-            # Refresh token replay detected -> revoke entire active session family in isolated tx.
-            await self._persist_isolated_security_event(
-                actor=f"user:{session_row.user_id}",
-                event_type="auth.refresh_reuse_detected",
+        Never acquires a second transaction while holding a ``SELECT FOR UPDATE``
+        lock on ``auth_sessions``, eliminating self-blocking deadlocks on expired,
+        disabled, or replayed refresh tokens while keeping unrelated pending writes
+        on the caller's request session completely isolated.
+        """
+        if self._security_session_factory is not None:
+            async with session_scope(self._security_session_factory) as refresh_session:
+                user, pair, err = await self._refresh_in_repo(
+                    AuthRepository(refresh_session),
+                    refresh_token=refresh_token,
+                    correlation_id=correlation_id,
+                )
+        else:
+            user, pair, err = await self._refresh_in_repo(
+                self._repo,
+                refresh_token=refresh_token,
                 correlation_id=correlation_id,
-                metadata={"session_id": str(session_row.id)},
-                revoke_all_for_user=session_row.user_id,
             )
+
+        # Row lock is now released and security state is durably committed.
+        if err is not None:
+            raise err
+        if user is None or pair is None:
             raise AuthError("invalid_refresh_token", "Invalid or expired refresh token.", 401)
-
-        now = datetime.now(tz=UTC)
-        if session_row.expires_at <= now:
-            await self._persist_isolated_security_event(
-                actor=f"user:{session_row.user_id}",
-                event_type="auth.refresh_expired",
-                correlation_id=correlation_id,
-                metadata={"session_id": str(session_row.id)},
-                revoke_session_digest=digest,
-            )
-            raise AuthError("invalid_refresh_token", "Invalid or expired refresh token.", 401)
-
-        user = await self._repo.get_user_by_id(session_row.user_id)
-        if user is None or not user.is_active:
-            await self._persist_isolated_security_event(
-                actor=f"user:{session_row.user_id}",
-                event_type="auth.refresh_blocked_disabled",
-                correlation_id=correlation_id,
-                metadata={"session_id": str(session_row.id)},
-                revoke_session_digest=digest,
-            )
-            raise AuthError("account_disabled", "Account is disabled.", 403)
-
-        new_pair, new_session_id = await self._issue_session_tokens_with_id(user)
-        await self._repo.revoke_session(session_row, replaced_by_id=new_session_id)
-        await self._repo.append_security_event(
-            actor=f"user:{user.id}",
-            event_type="auth.token_refreshed",
-            correlation_id=correlation_id,
-            metadata={"old_session_id": str(session_row.id), "new_session_id": str(new_session_id)},
-        )
-        return user, new_pair
+        return user, pair
 
     async def logout(
         self,

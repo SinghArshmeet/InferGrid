@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from engine.runtime.precision import ArtifactBatchValidationSnapshot
 
 
 class BackendType(StrEnum):
@@ -149,6 +153,7 @@ class ModelSpec:
     input_mean: tuple[float, ...] = ()
     input_std: tuple[float, ...] = ()
     backend_config: BackendConfig = field(default_factory=BackendConfig)
+    validation_snapshot: ArtifactBatchValidationSnapshot | None = None
 
     def __post_init__(self) -> None:
         if not self.architecture.strip():

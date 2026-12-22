@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from uuid import UUID
 
 from engine.contracts.configuration import (
@@ -11,12 +12,15 @@ from engine.contracts.configuration import (
     ModelSpec,
     PrecisionKind,
 )
+from engine.runtime.precision import ArtifactBatchValidationSnapshot
 
 from backend.registry.contracts import (
     ArtifactFormat,
     ArtifactRecord,
     ModelRecord,
     ModelVersionRecord,
+    ValidationEvidenceRecord,
+    ValidationOutcome,
 )
 from backend.registry.exceptions import RegistryError, RegistryErrorCode
 from backend.registry.provenance import build_engine_model_spec, match_validation_evidence
@@ -101,6 +105,70 @@ def select_deterministic_artifact(
     return candidates[0]
 
 
+def build_artifact_validation_snapshot(
+    evidence_list: list[ValidationEvidenceRecord],
+    *,
+    model: ModelRecord,
+    version: ModelVersionRecord,
+    artifact: ArtifactRecord,
+    backend: str,
+    backend_version: str,
+    device_type: str,
+    device_hardware_identity: str | None,
+    precision: str,
+    input_signature: str,
+    policy_version: str = "combined_v1",
+) -> ArtifactBatchValidationSnapshot:
+    """Build an immutable discrete batch-eligibility snapshot strictly for one artifact.
+
+    Never interpolates intermediate batch sizes between min and max. Any batch size
+    with a ``VALIDATED_FAIL`` record is excluded from ``passed_batch_sizes``.
+    """
+    passed: set[int] = set()
+    failed: set[int] = set()
+    hw_id = device_hardware_identity or ""
+
+    for rec in evidence_list:
+        hw_ok = (
+            device_hardware_identity is None
+            or rec.device_hardware_identity == device_hardware_identity
+        )
+        if not (
+            rec.artifact_id == artifact.id
+            and rec.artifact_digest.lower() == artifact.sha256_digest.lower()
+            and rec.backend == backend
+            and rec.backend_version == backend_version
+            and rec.device_type == device_type
+            and hw_ok
+            and rec.precision == precision
+            and rec.input_signature == input_signature
+            and rec.validation_policy_version == policy_version
+        ):
+            continue
+        if rec.validation_status is ValidationOutcome.VALIDATED_PASS:
+            passed.add(rec.batch_size)
+        elif rec.validation_status is ValidationOutcome.VALIDATED_FAIL:
+            failed.add(rec.batch_size)
+
+    # Fail-safe: any recorded failure overrides a passing record for the same batch size.
+    passed -= failed
+    return ArtifactBatchValidationSnapshot(
+        model_id=model.normalized_name,
+        model_version=version.version,
+        artifact_id=str(artifact.id),
+        artifact_sha256=artifact.sha256_digest,
+        backend=backend,
+        backend_version=backend_version,
+        device_type=device_type,
+        device_hardware_identity=hw_id,
+        precision=precision,
+        input_signature=input_signature,
+        policy_version=policy_version,
+        passed_batch_sizes=frozenset(passed),
+        failed_batch_sizes=frozenset(failed),
+    )
+
+
 async def resolve_verified_model_spec(
     *,
     registry: ModelRegistryService,
@@ -144,6 +212,7 @@ async def resolve_verified_model_spec(
         )
 
     evidence = None
+    snapshot: ArtifactBatchValidationSnapshot | None = None
     if require_validation_evidence:
         ev_list = await registry.list_validation_records_for_version(version.id)
         in_shape = tuple(int(d) for d in version.input_schema["shape"])
@@ -158,6 +227,18 @@ async def resolve_verified_model_spec(
             device_hardware_identity=device_hardware_identity,
             precision=precision.value,
             batch_size=batch_size,
+            input_signature=sig,
+        )
+        snapshot = build_artifact_validation_snapshot(
+            ev_list,
+            model=model,
+            version=version,
+            artifact=artifact,
+            backend=BackendType.PYTORCH.value,
+            backend_version=backend_version,
+            device_type=device.value,
+            device_hardware_identity=device_hardware_identity,
+            precision=precision.value,
             input_signature=sig,
         )
 
@@ -177,4 +258,6 @@ async def resolve_verified_model_spec(
         warmup_iterations=warmup_iterations,
         artifact_path=str(resolved_path),
     )
+    if snapshot is not None:
+        spec = replace(spec, validation_snapshot=snapshot)
     return spec, artifact

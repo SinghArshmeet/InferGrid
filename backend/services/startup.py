@@ -123,6 +123,7 @@ async def load_startup_models(
             artifact_sha256=artifact.sha256_digest,
             device=device.value,
             precision=precision.value,
+            validation_snapshot=spec.validation_snapshot,
         )
         gateway.register_loaded_provenance(prov)
         loaded.append(prov)

@@ -14,7 +14,7 @@ from uuid import UUID, uuid4
 
 from engine.contracts.configuration import DeviceKind, ExecutionMode, PrecisionKind, TensorDType
 from engine.runtime.exceptions import EngineError, EngineErrorCode
-from engine.runtime.precision import enforce_precision_eligibility
+from engine.runtime.precision import enforce_artifact_batch_eligibility
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
 from backend.api.dependencies import (
@@ -191,8 +191,12 @@ async def run_inference(
             ),
         )
     try:
-        enforce_precision_eligibility(
+        enforce_artifact_batch_eligibility(
+            snapshot=prov.validation_snapshot,
             architecture=model.architecture,
+            model_id=model.normalized_name,
+            model_version=version.version,
+            artifact_sha256=selected_artifact.sha256_digest,
             device=DeviceKind(prov.device),
             precision=effective_precision,
             batch_size=shape_tuple[0],

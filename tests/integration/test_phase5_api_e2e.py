@@ -448,6 +448,7 @@ async def test_phase5_auth_rbac_registry_ratelimit_and_two_version_inference(
                                 artifact_sha256=selected_art.sha256_digest,
                                 device="cpu",
                                 precision="fp32",
+                                validation_snapshot=spec.validation_snapshot,
                             )
                         )
 
@@ -634,6 +635,7 @@ async def test_phase5_auth_rbac_registry_ratelimit_and_two_version_inference(
                                 artifact_sha256=gpu_art.sha256_digest,
                                 device="cuda",
                                 precision="fp32",
+                                validation_snapshot=gpu_spec.validation_snapshot,
                             )
                         )
                     gpu_inf = await client.post(
