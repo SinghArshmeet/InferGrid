@@ -2,13 +2,14 @@
 
 InferGrid is a self-hosted, single-GPU AI inference and model deployment platform inspired by NVIDIA Triton Inference Server and NVIDIA TensorRT.
 
-> **Current Status:** **Phase 6** (`feat/deployment-manager`, building on `v0.3.0-api`) — Persistent PostgreSQL-backed deployment orchestration, atomic version activation, graceful request draining, rollback, restart reconciliation, hardware-verified CUDA validation, RBAC REST API, Redis 7.4 rate limiting, isolated PyTorch CPU/CUDA worker, and benchmark/audit suite.
+> **Current Status:** **Phase 6.5** (`feat/accuracy-evaluation`, building on `v0.4.0-deployments`) — Real-world ImageNetV2 (`MatchedFrequency`, 10,000 images) accuracy, calibration, statistical uncertainty, runtime/HTTP parity, and efficiency evaluation framework atop the persistent deployment platform.
 
 ## Implemented Capabilities
 
 - **REST API, Auth, RBAC & Rate Limiting (`backend/api/`, `backend/auth/`, `backend/rate_limiting/`):** Versioned `/api/v1` endpoints for auth (`/login`, `/refresh`, `/logout`, `/me`), scoped `ig_live_` API keys, model registry & streaming artifact uploads, protected runtime status, and async HTTP inference backed by Redis 7.4 atomic Lua sliding-window rate limiting.
 - **Verified Artifact-to-Inference (`backend/services/`, `engine/backends/pytorch.py`):** Explicit startup model loading (`INFERGRID_STARTUP_MODELS`, disabled by default), deterministic artifact selection (`artifact_id` / `artifact_sha256`), authoritative pre-dispatch eligibility checks (non-archived `READY` version + provenance match), and `weights_only=True` SHA-256-verified loading with no silent fallback to torchvision defaults.
 - **Benchmark & Numerical Audit Suite (`benchmarks/`):** Reproducible CPU FP32, CUDA FP32 (strict `allow_tf32=False`), and CUDA FP16 benchmarking with CUDA event timing, NVML/process memory separation, `combined_v1` diagnostic validation, JSON/CSV/Markdown exports, and PNG/SVG charts.
+- **Real-World Accuracy Evaluation (`evaluation/`):** Backend-neutral labeled evaluation on official ImageNetV2 `MatchedFrequency` (10,000 images, SHA-256 verified), exact per-weight preprocessing (`256` R18 V1 / `232` R50 V2), streaming classification/calibration metrics, Wilson & paired stratified bootstrap CIs, McNemar test, runtime/HTTP parity, checkpoint/resume, unmerged dashboard scorecards, and 14 PNG/SVG charts.
 - **Core Inference Engine (`engine/`):** Backend-neutral contracts, `InferenceBackend` ABC, `PyTorchBackend` (`tiny_conv`, `resnet18`, `resnet50`), explicit lifecycle state machine, Phase 2.5 precision eligibility gate, zero-pickle binary IPC over a `spawn`-isolated worker, bounded end-to-end admission (`QUEUE_FULL`), crash recovery, and async `RuntimeManager`.
 - **Persistent Model Deployment Manager (`backend/deployments/`, `backend/api/routes_v1/deployments.py`):** PostgreSQL 16 schema (`0003_deployment_management`: `deployments`, `deployment_events`, `model_routing`, `deployment_operations`), explicit lifecycle state machine, tracked async operations with `Idempotency-Key`, serialized resource admission, two-step CAS atomic activation, per-deployment request draining, rollback, restart reconciliation, and worker-verified CUDA hardware identity matching.
 - **Model Registry & Artifact Storage (`backend/registry/`, `backend/database/`, `backend/storage/`):** PostgreSQL 16 schema (SQLAlchemy 2.x async + Alembic), strict `MAJOR.MINOR.PATCH` immutable versioning, digest-pinned validation provenance, append-only `registry_events`, and hardened content-addressed `LocalArtifactStore` (S3/R2-ready interface).
@@ -31,6 +32,19 @@ InferGrid is a self-hosted, single-GPU AI inference and model deployment platfor
 
 *Measured with strict FP32 (`allow_tf32=False`, `cudnn.benchmark=False`) on PyTorch `2.15.0+cu132`, CUDA `13.2`, cuDNN `9.26.0`, WSL2 Ubuntu 26.04.1 LTS. See [phase-02-baseline.md](docs/benchmarks/phase-02-baseline.md) and [numerical-validation.md](docs/benchmarks/numerical-validation.md) for full results and documented FP16 numerical limitations (including `resnet50 bs=32 cuda_fp16` `1/32,000` borderline `combined_v1` failure).*
 
+## Real-World Accuracy Baseline (ImageNetV2 MatchedFrequency, `10,000` Images, BS=32)
+
+| Model | Device / Precision | Top-1 (95% Wilson CI) | Top-5 | ECE | Agree vs CPU | Δ Top-1 | Model P50 | E2E img/s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ResNet-18 (`V1`) | CPU FP32 | 57.28% [56.31, 58.25] | 79.89% | 0.0665 | ref | — | 708.77 ms | 32.92 |
+| ResNet-18 (`V1`) | CUDA FP32 | 57.28% [56.31, 58.25] | 79.89% | 0.0665 | 100.00% | +0.000 pp | 37.64 ms | 109.81 |
+| ResNet-18 (`V1`) | CUDA FP16* | 57.27% [56.30, 58.24] | 79.86% | 0.0667 | 99.81% | -0.010 pp | 21.32 ms | 115.41 |
+| ResNet-50 (`V2`) | CPU FP32 | 69.89% [68.98, 70.78] | 88.86% | 0.3468 | ref | — | 2288.82 ms | 12.69 |
+| ResNet-50 (`V2`) | CUDA FP32 | 69.89% [68.98, 70.78] | 88.86% | 0.3468 | 100.00% | +0.000 pp | 78.21 ms | 98.86 |
+| ResNet-50 (`V2`) | CUDA FP16* | 69.94% [69.03, 70.83] | 88.86% | 0.3471 | 99.81% | +0.050 pp | 75.86 ms | 100.49 |
+
+*\*Research/diagnostic only; Phase 2.5 numerical policy remains authoritative for `STANDARD` deployments. See [accuracy-baseline.md](docs/benchmarks/accuracy-baseline.md), [accuracy-methodology.md](docs/benchmarks/accuracy-methodology.md), and [phase-06-5.md](docs/learning/phase-06-5.md).*
+
 ## Setup & Validation
 
 ```bash
@@ -43,8 +57,8 @@ uv sync --group gpu --locked
 # Quality checks
 uv run ruff check .
 uv run ruff format --check .
-uv run mypy backend engine benchmarks
-uv run pytest -m "not postgres" --cov=backend --cov=engine --cov=benchmarks --cov-report=term-missing
+uv run mypy backend engine benchmarks evaluation
+uv run pytest -m "not postgres" --cov=backend --cov=engine --cov=benchmarks --cov=evaluation --cov-report=term-missing
 
 # Local PostgreSQL 16 (requires Docker Desktop with WSL2 integration)
 cp .env.example .env   # set POSTGRES_PASSWORD
