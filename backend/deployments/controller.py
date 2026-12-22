@@ -363,6 +363,8 @@ class DeploymentController:
         correlation_id: str | None = None,
         auto_activate: bool = True,
         expected_generation: int | None = None,
+        expected_desired_states: frozenset[DeploymentState] | None = None,
+        expected_deployment_generation: int | None = None,
         reason: str = "deploy",
     ) -> dict[str, Any]:
         """Full deploy pipeline: validate -> admit -> load -> warm -> health -> activate."""
@@ -380,6 +382,30 @@ class DeploymentController:
             # 1. Mark VALIDATING & load persisted deployment metadata (short DB tx).
             async with session_scope(self._session_factory) as session:
                 dep_repo = DeploymentRepository(session)
+                current = await dep_repo.get_deployment(deployment_id, for_update=True)
+                if current is None:
+                    raise DeploymentError(
+                        DeploymentErrorCode.NOT_FOUND,
+                        f"Deployment '{deployment_id}' not found.",
+                    )
+                if (
+                    expected_desired_states is not None
+                    and current.desired_state not in expected_desired_states
+                ):
+                    raise DeploymentError(
+                        DeploymentErrorCode.ACTIVATION_CONFLICT,
+                        f"Deployment '{deployment_id}' desired_state changed to "
+                        f"'{current.desired_state.value}' before recovery started.",
+                    )
+                if (
+                    expected_deployment_generation is not None
+                    and current.generation != expected_deployment_generation
+                ):
+                    raise DeploymentError(
+                        DeploymentErrorCode.ACTIVATION_CONFLICT,
+                        f"Deployment '{deployment_id}' generation changed from "
+                        f"{expected_deployment_generation} to {current.generation}.",
+                    )
                 dep = await dep_repo.transition_state(
                     deployment_id,
                     new_observed_state=DeploymentState.VALIDATING,
@@ -540,6 +566,29 @@ class DeploymentController:
             # Transition LOADING -> WARMING -> READY for faithful lifecycle audit trail.
             async with session_scope(self._session_factory) as session:
                 repo = DeploymentRepository(session)
+                if expected_desired_states is not None:
+                    current_pre_ready = await repo.get_deployment(deployment_id, for_update=True)
+                    if current_pre_ready is None:
+                        raise DeploymentError(
+                            DeploymentErrorCode.NOT_FOUND,
+                            f"Deployment '{deployment_id}' not found.",
+                        )
+                    if current_pre_ready.desired_state not in expected_desired_states:
+                        raise DeploymentError(
+                            DeploymentErrorCode.ACTIVATION_CONFLICT,
+                            f"Deployment '{deployment_id}' desired_state changed to "
+                            f"'{current_pre_ready.desired_state.value}' during recovery load.",
+                        )
+                    if (
+                        expected_deployment_generation is not None
+                        and current_pre_ready.generation != expected_deployment_generation
+                    ):
+                        raise DeploymentError(
+                            DeploymentErrorCode.ACTIVATION_CONFLICT,
+                            f"Deployment '{deployment_id}' generation changed from "
+                            f"{expected_deployment_generation} to "
+                            f"{current_pre_ready.generation} during recovery load.",
+                        )
                 await repo.transition_state(
                     deployment_id,
                     new_observed_state=DeploymentState.WARMING,
@@ -570,6 +619,10 @@ class DeploymentController:
                     actor=actor,
                     correlation_id=correlation_id,
                     expected_generation=expected_generation,
+                    expected_deployment_generation=expected_deployment_generation,
+                    require_desired_state=(
+                        DeploymentState.ACTIVE if expected_desired_states is not None else None
+                    ),
                     reason=reason,
                     unload_previous=dep_cfg.unload_previous_on_activate,
                 )
@@ -613,18 +666,24 @@ class DeploymentController:
                 reason_msg = (
                     f"{reason_msg} (partial worker unload also failed; retained for recovery)"
                 )
-            with contextlib.suppress(Exception):
-                async with session_scope(self._session_factory) as session:
-                    await DeploymentRepository(session).transition_state(
-                        deployment_id,
-                        new_observed_state=DeploymentState.FAILED,
-                        event_type="deployment.failed",
-                        actor=actor,
-                        correlation_id=correlation_id,
-                        failure_code=code,
-                        failure_reason=reason_msg,
-                        increment_retry=True,
-                    )
+            # Do not overwrite an operator stop/replace when a guarded recovery loses CAS.
+            if not (
+                isinstance(exc, DeploymentError)
+                and exc.code is DeploymentErrorCode.ACTIVATION_CONFLICT
+                and expected_desired_states is not None
+            ):
+                with contextlib.suppress(Exception):
+                    async with session_scope(self._session_factory) as session:
+                        await DeploymentRepository(session).transition_state(
+                            deployment_id,
+                            new_observed_state=DeploymentState.FAILED,
+                            event_type="deployment.failed",
+                            actor=actor,
+                            correlation_id=correlation_id,
+                            failure_code=code,
+                            failure_reason=reason_msg,
+                            increment_retry=True,
+                        )
             raise
         finally:
             self._end_direct_ownership(deployment_id)
@@ -637,6 +696,8 @@ class DeploymentController:
         actor: str,
         correlation_id: str | None = None,
         expected_generation: int | None = None,
+        expected_deployment_generation: int | None = None,
+        require_desired_state: DeploymentState | None = None,
         reason: str = "manual_activation",
         unload_previous: bool = True,
     ) -> dict[str, Any]:
@@ -674,6 +735,8 @@ class DeploymentController:
                     actor=actor,
                     correlation_id=correlation_id,
                     expected_generation=expected_generation,
+                    expected_deployment_generation=expected_deployment_generation,
+                    require_desired_state=require_desired_state,
                     reason=reason,
                 )
 
@@ -727,25 +790,50 @@ class DeploymentController:
         drain_timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """Drain active requests and unload one deployment without affecting other models."""
-        async with session_scope(self._session_factory) as session:
-            repo = DeploymentRepository(session)
-            dep = await repo.get_deployment(deployment_id)
-            if dep is None:
-                raise DeploymentError(
-                    DeploymentErrorCode.NOT_FOUND,
-                    f"Deployment '{deployment_id}' not found.",
-                )
-            await repo.clear_route_if_matches(dep.model_id, dep.id)
-            dep_cfg = DeploymentConfig.from_dict(dep.deployment_config)
-            if dep.observed_state not in {DeploymentState.STOPPED, DeploymentState.DRAINING}:
-                await repo.transition_state(
-                    deployment_id,
-                    new_observed_state=DeploymentState.DRAINING,
-                    desired_state=DeploymentState.STOPPED,
-                    event_type="deployment.draining",
-                    actor=actor,
-                    correlation_id=correlation_id,
-                )
+        async with self._runtime_ownership_lock:
+            async with session_scope(self._session_factory) as session:
+                repo = DeploymentRepository(session)
+                dep = await repo.get_deployment(deployment_id, for_update=True)
+                if dep is None:
+                    raise DeploymentError(
+                        DeploymentErrorCode.NOT_FOUND,
+                        f"Deployment '{deployment_id}' not found.",
+                    )
+                await repo.clear_route_if_matches(dep.model_id, dep.id)
+                dep_cfg = DeploymentConfig.from_dict(dep.deployment_config)
+                if dep.observed_state in {
+                    DeploymentState.READY,
+                    DeploymentState.ACTIVE,
+                    DeploymentState.DEGRADED,
+                }:
+                    await repo.transition_state(
+                        deployment_id,
+                        new_observed_state=DeploymentState.DRAINING,
+                        desired_state=DeploymentState.STOPPED,
+                        event_type="deployment.draining",
+                        actor=actor,
+                        correlation_id=correlation_id,
+                    )
+                elif dep.observed_state not in {DeploymentState.STOPPED, DeploymentState.DRAINING}:
+                    await repo.transition_state(
+                        deployment_id,
+                        new_observed_state=DeploymentState.STOPPED,
+                        desired_state=DeploymentState.STOPPED,
+                        event_type="deployment.stopped",
+                        actor=actor,
+                        correlation_id=correlation_id,
+                        clear_failure=True,
+                    )
+                elif dep.desired_state is not DeploymentState.STOPPED:
+                    await repo.transition_state(
+                        deployment_id,
+                        new_observed_state=dep.observed_state,
+                        desired_state=DeploymentState.STOPPED,
+                        event_type="deployment.stop_requested",
+                        actor=actor,
+                        correlation_id=correlation_id,
+                    )
+            await self._router.begin_drain(deployment_id)
 
         drained = await self._drain_and_unload(
             deployment_id,

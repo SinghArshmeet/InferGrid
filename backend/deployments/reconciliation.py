@@ -22,6 +22,7 @@ from backend.deployments.controller import (
     _runtime_identity_from_key,
     verify_unload_model,
 )
+from backend.deployments.exceptions import DeploymentError, DeploymentErrorCode
 
 logger = get_logger(__name__)
 
@@ -185,11 +186,12 @@ class DeploymentReconciler:
                             error_info=err_info,
                         )
 
-            # 3. Reload missing/unhealthy desired deployments deterministically with bounded retry.
+            # 3. Reload missing/unhealthy desired deployments deterministically with CAS guards.
             recovered = 0
             failed = 0
             skipped_max_retries = 0
             skipped_active_op = 0
+            skipped_stale_snapshot = 0
             for dep in desired:
                 if dep.id in active_dep_ids or dep.id in self._controller.active_deployment_ids:
                     skipped_active_op += 1
@@ -199,6 +201,29 @@ class DeploymentReconciler:
                 ident = _runtime_identity_from_key(dep.runtime_instance_key)
                 if rt.is_loaded(ident):
                     async with self._controller.runtime_ownership_lock:
+                        # Re-validate current DB desired state, generation, and active route
+                        # before refreshing router state so stale snapshots cannot reactivate
+                        # a stopped or replaced deployment.
+                        async with session_scope(self._session_factory) as session:
+                            repo = DeploymentRepository(session)
+                            fresh = await repo.get_deployment(dep.id)
+                            route = await repo.get_route(dep.model_id)
+                        if (
+                            fresh is None
+                            or fresh.desired_state != dep.desired_state
+                            or fresh.generation != dep.generation
+                            or fresh.desired_state
+                            not in {DeploymentState.ACTIVE, DeploymentState.READY}
+                        ):
+                            skipped_stale_snapshot += 1
+                            continue
+                        if (
+                            fresh.desired_state is DeploymentState.ACTIVE
+                            and route is not None
+                            and route.active_deployment_id != dep.id
+                        ):
+                            skipped_stale_snapshot += 1
+                            continue
                         await self._controller.refresh_validation_snapshot(deployment_id=dep.id)
                         await self._controller.router.register_ready(
                             deployment_id=dep.id,
@@ -206,13 +231,13 @@ class DeploymentReconciler:
                             version=ident.version,
                             runtime_instance_id=ident.instance_id or str(dep.id),
                             accepting=True,
-                            activation_generation=dep.generation,
+                            activation_generation=fresh.generation,
                         )
-                        if dep.desired_state is DeploymentState.ACTIVE:
+                        if fresh.desired_state is DeploymentState.ACTIVE:
                             await self._controller.router.swap_active_route(
                                 model_id=dep.model_id,
                                 new_deployment_id=dep.id,
-                                activation_generation=dep.generation,
+                                activation_generation=fresh.generation,
                             )
                     continue
 
@@ -224,25 +249,49 @@ class DeploymentReconciler:
                     backoff = min(self._base_backoff_s * (2 ** (dep.retry_count - 1)), 5.0)
                     await asyncio.sleep(backoff)
 
-                with contextlib.suppress(Exception):
+                # Transactionally claim recovery only if desired_state, generation, and
+                # active model route still match the snapshot (SELECT ... FOR UPDATE CAS).
+                try:
                     async with session_scope(self._session_factory) as session:
-                        repo = DeploymentRepository(session)
-                        await repo.transition_state(
+                        claimed = await DeploymentRepository(session).claim_for_recovery(
                             dep.id,
-                            new_observed_state=DeploymentState.RECOVERING,
-                            event_type="deployment.recovering",
+                            expected_desired_state=dep.desired_state,
+                            expected_generation=dep.generation,
                             actor=actor,
-                            metadata={"retry_count": dep.retry_count},
                         )
+                except Exception as exc:
+                    failed += 1
+                    logger.warning(
+                        "reconciliation_claim_failed",
+                        deployment_id=str(dep.id),
+                        error=str(exc),
+                    )
+                    continue
+
+                if claimed is None:
+                    skipped_stale_snapshot += 1
+                    continue
 
                 try:
                     await self._controller.execute_deploy(
                         deployment_id=dep.id,
                         actor=actor,
-                        auto_activate=(dep.desired_state is DeploymentState.ACTIVE),
+                        auto_activate=(claimed.desired_state is DeploymentState.ACTIVE),
+                        expected_desired_states=frozenset({claimed.desired_state}),
+                        expected_deployment_generation=claimed.generation,
                         reason="startup_reconciliation" if startup else "reconciliation",
                     )
                     recovered += 1
+                except DeploymentError as exc:
+                    if exc.code is DeploymentErrorCode.ACTIVATION_CONFLICT:
+                        skipped_stale_snapshot += 1
+                    else:
+                        failed += 1
+                        logger.warning(
+                            "reconciliation_deployment_failed",
+                            deployment_id=str(dep.id),
+                            error=str(exc),
+                        )
                 except Exception as exc:
                     failed += 1
                     logger.warning(
@@ -261,4 +310,5 @@ class DeploymentReconciler:
                 "failed": failed,
                 "skipped_max_retries": skipped_max_retries,
                 "skipped_active_op": skipped_active_op,
+                "skipped_stale_snapshot": skipped_stale_snapshot,
             }

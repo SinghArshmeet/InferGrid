@@ -9,6 +9,7 @@ ALLOWED_DEPLOYMENT_TRANSITIONS: dict[DeploymentState, frozenset[DeploymentState]
     DeploymentState.PENDING: frozenset(
         {
             DeploymentState.VALIDATING,
+            DeploymentState.RECOVERING,
             DeploymentState.FAILED,
             DeploymentState.STOPPED,
         }
@@ -16,6 +17,7 @@ ALLOWED_DEPLOYMENT_TRANSITIONS: dict[DeploymentState, frozenset[DeploymentState]
     DeploymentState.VALIDATING: frozenset(
         {
             DeploymentState.LOADING,
+            DeploymentState.RECOVERING,
             DeploymentState.FAILED,
             DeploymentState.STOPPED,
         }
@@ -23,6 +25,7 @@ ALLOWED_DEPLOYMENT_TRANSITIONS: dict[DeploymentState, frozenset[DeploymentState]
     DeploymentState.LOADING: frozenset(
         {
             DeploymentState.WARMING,
+            DeploymentState.RECOVERING,
             DeploymentState.FAILED,
             DeploymentState.STOPPED,
         }
@@ -30,6 +33,7 @@ ALLOWED_DEPLOYMENT_TRANSITIONS: dict[DeploymentState, frozenset[DeploymentState]
     DeploymentState.WARMING: frozenset(
         {
             DeploymentState.READY,
+            DeploymentState.RECOVERING,
             DeploymentState.FAILED,
             DeploymentState.STOPPED,
         }
@@ -38,6 +42,7 @@ ALLOWED_DEPLOYMENT_TRANSITIONS: dict[DeploymentState, frozenset[DeploymentState]
         {
             DeploymentState.ACTIVE,
             DeploymentState.DRAINING,
+            DeploymentState.RECOVERING,
             DeploymentState.STOPPED,
             DeploymentState.DEGRADED,
             DeploymentState.FAILED,

@@ -356,6 +356,61 @@ class DeploymentRepository:
         )
         return _to_deployment_record(row)
 
+    async def claim_for_recovery(
+        self,
+        deployment_id: UUID,
+        *,
+        expected_desired_state: DeploymentState,
+        expected_generation: int,
+        actor: str = "reconciler",
+        correlation_id: str | None = None,
+    ) -> DeploymentRecord | None:
+        """Atomically claim a deployment for recovery under ``SELECT ... FOR UPDATE``.
+
+        Returns ``None`` (without mutating state) if an operator has changed
+        ``desired_state``, bumped ``generation``, or routed the model to a
+        newer active deployment since the reconciler's inventory snapshot.
+        """
+        dep_stmt = select(DeploymentORM).where(DeploymentORM.id == deployment_id).with_for_update()
+        dep_row = (await self._session.execute(dep_stmt)).scalar_one_or_none()
+        if dep_row is None:
+            return None
+        if (
+            dep_row.desired_state != expected_desired_state.value
+            or dep_row.generation != expected_generation
+        ):
+            return None
+
+        if expected_desired_state is DeploymentState.ACTIVE:
+            route_stmt = (
+                select(ModelRoutingORM)
+                .where(ModelRoutingORM.model_id == dep_row.model_id)
+                .with_for_update()
+            )
+            route_row = (await self._session.execute(route_stmt)).scalar_one_or_none()
+            if route_row is not None and route_row.active_deployment_id != deployment_id:
+                return None
+
+        prev = DeploymentState(dep_row.observed_state)
+        validate_transition(prev, DeploymentState.RECOVERING)
+        now = _utcnow()
+        dep_row.observed_state = DeploymentState.RECOVERING.value
+        dep_row.updated_at = now
+        await self._session.flush()
+        await self.append_event(
+            deployment_id=dep_row.id,
+            event_type="deployment.recovering",
+            previous_state=prev.value,
+            new_state=DeploymentState.RECOVERING.value,
+            actor=actor,
+            correlation_id=correlation_id,
+            metadata={
+                "retry_count": dep_row.retry_count,
+                "expected_generation": expected_generation,
+            },
+        )
+        return _to_deployment_record(dep_row)
+
     async def atomic_activate_route(
         self,
         *,
@@ -364,6 +419,8 @@ class DeploymentRepository:
         actor: str,
         correlation_id: str | None = None,
         expected_generation: int | None = None,
+        expected_deployment_generation: int | None = None,
+        require_desired_state: DeploymentState | None = None,
         reason: str = "activation",
     ) -> tuple[ModelRouteRecord, DeploymentRecord, UUID | None]:
         """Atomically switch ``model_routing`` under a row lock with CAS generation check.
@@ -392,6 +449,34 @@ class DeploymentRepository:
             raise DeploymentError(
                 DeploymentErrorCode.NOT_FOUND,
                 f"Deployment '{new_deployment_id}' not found for model '{model_id}'.",
+            )
+        if (
+            require_desired_state is not None
+            and dep_row.desired_state != require_desired_state.value
+        ):
+            raise DeploymentError(
+                DeploymentErrorCode.ACTIVATION_CONFLICT,
+                f"Deployment '{new_deployment_id}' desired_state is '{dep_row.desired_state}', "
+                f"expected '{require_desired_state.value}'.",
+            )
+        if (
+            expected_deployment_generation is not None
+            and dep_row.generation != expected_deployment_generation
+        ):
+            raise DeploymentError(
+                DeploymentErrorCode.ACTIVATION_CONFLICT,
+                f"Deployment generation conflict: expected {expected_deployment_generation}, "
+                f"current is {dep_row.generation}.",
+            )
+        if (
+            require_desired_state is DeploymentState.ACTIVE
+            and route_row is not None
+            and route_row.active_deployment_id != new_deployment_id
+        ):
+            raise DeploymentError(
+                DeploymentErrorCode.ACTIVATION_CONFLICT,
+                f"Model '{model_id}' is already routed to newer deployment "
+                f"'{route_row.active_deployment_id}'.",
             )
         prev_state = DeploymentState(dep_row.observed_state)
         validate_transition(prev_state, DeploymentState.ACTIVE)
