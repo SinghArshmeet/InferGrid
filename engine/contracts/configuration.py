@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from engine.runtime.precision import ArtifactBatchValidationSnapshot
 
 
 class BackendType(StrEnum):
@@ -115,6 +119,8 @@ class BackendConfig:
     cpu_threads: int | None = None
     use_pretrained: bool = True
     seed: int = 42
+    artifact_path: str | None = None
+    artifact_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if self.device_index < 0:
@@ -123,6 +129,13 @@ class BackendConfig:
             raise ValueError("warmup_iterations must be non-negative")
         if self.cpu_threads is not None and self.cpu_threads <= 0:
             raise ValueError("cpu_threads must be positive when specified")
+        if self.artifact_sha256 is not None:
+            digest = self.artifact_sha256.strip().lower()
+            if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+                raise ValueError("artifact_sha256 must be a 64-character hex string")
+            object.__setattr__(self, "artifact_sha256", digest)
+        if self.artifact_path is not None and not self.artifact_path.strip():
+            raise ValueError("artifact_path must not be empty when specified")
 
 
 @dataclass(frozen=True)
@@ -140,6 +153,7 @@ class ModelSpec:
     input_mean: tuple[float, ...] = ()
     input_std: tuple[float, ...] = ()
     backend_config: BackendConfig = field(default_factory=BackendConfig)
+    validation_snapshot: ArtifactBatchValidationSnapshot | None = None
 
     def __post_init__(self) -> None:
         if not self.architecture.strip():

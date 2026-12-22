@@ -48,6 +48,8 @@ class ModelRecord:
     architecture: str
     created_at: datetime
     updated_at: datetime
+    owner_user_id: UUID | None = None
+    visibility: str = "private"
     archived_at: datetime | None = None
 
 

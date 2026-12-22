@@ -2,11 +2,12 @@
 
 InferGrid is a self-hosted, single-GPU AI inference and model deployment platform inspired by NVIDIA Triton Inference Server and NVIDIA TensorRT.
 
-> **Current Status:** Through **Phase 4.5** — FastAPI foundation, PyTorch CPU/CUDA benchmark suite (with Phase 2.5 numerical audit), spawn-isolated inference engine (hardened in Phase 3.5), and live-validated PostgreSQL 16.16 model registry + content-addressed local artifact storage.
+> **Current Status:** Through **Phase 5** (branch `feat/api-authentication`) — FastAPI control-plane REST API, Argon2id + JWT auth, RBAC, scoped API keys, Redis 7.4 atomic sliding-window rate limiting, PostgreSQL 16.16 model registry + ownership, verified artifact-to-inference loading, spawn-isolated PyTorch CPU/CUDA worker, and benchmark/audit suite.
 
 ## Implemented Capabilities
 
-- **Control Plane Foundation (`backend/`):** FastAPI app factory, typed `pydantic-settings` config, `structlog` JSON/console logging with correlation IDs & redaction, `/health`, `/ready`, `/api/v1/info`.
+- **REST API, Auth, RBAC & Rate Limiting (`backend/api/`, `backend/auth/`, `backend/rate_limiting/`):** Versioned `/api/v1` endpoints for auth (`/login`, `/refresh`, `/logout`, `/me`), scoped `ig_live_` API keys, model registry & streaming artifact uploads, protected runtime status, and async HTTP inference backed by Redis 7.4 atomic Lua sliding-window rate limiting.
+- **Verified Artifact-to-Inference (`backend/services/`, `engine/backends/pytorch.py`):** Explicit startup model loading (`INFERGRID_STARTUP_MODELS`, disabled by default), deterministic artifact selection (`artifact_id` / `artifact_sha256`), authoritative pre-dispatch eligibility checks (non-archived `READY` version + provenance match), and `weights_only=True` SHA-256-verified loading with no silent fallback to torchvision defaults.
 - **Benchmark & Numerical Audit Suite (`benchmarks/`):** Reproducible CPU FP32, CUDA FP32 (strict `allow_tf32=False`), and CUDA FP16 benchmarking with CUDA event timing, NVML/process memory separation, `combined_v1` diagnostic validation, JSON/CSV/Markdown exports, and PNG/SVG charts.
 - **Core Inference Engine (`engine/`):** Backend-neutral contracts, `InferenceBackend` ABC, `PyTorchBackend` (`tiny_conv`, `resnet18`, `resnet50`), explicit lifecycle state machine, Phase 2.5 precision eligibility gate, zero-pickle binary IPC over a `spawn`-isolated worker, bounded end-to-end admission (`QUEUE_FULL`), crash recovery, and async `RuntimeManager`.
 - **Model Registry & Artifact Storage (`backend/registry/`, `backend/database/`, `backend/storage/`):** PostgreSQL 16 schema (SQLAlchemy 2.x async + Alembic), strict `MAJOR.MINOR.PATCH` immutable versioning, digest-pinned validation provenance, append-only `registry_events`, and hardened content-addressed `LocalArtifactStore` (S3/R2-ready interface).

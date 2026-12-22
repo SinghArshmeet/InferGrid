@@ -59,6 +59,8 @@ class _InMemoryRepo:
         description: str,
         task_type: str,
         architecture: str,
+        owner_user_id: UUID | None = None,
+        visibility: str = "private",
     ) -> ModelRecord:
         for m in self.models.values():
             if m.normalized_name == normalized_name:
@@ -73,9 +75,25 @@ class _InMemoryRepo:
             architecture=architecture,
             created_at=now,
             updated_at=now,
+            owner_user_id=owner_user_id,
+            visibility=visibility,
         )
         self.models[rec.id] = rec
         return rec
+
+    async def list_models(
+        self,
+        *,
+        include_archived: bool = False,
+        architecture: str | None = None,
+        task_type: str | None = None,
+        owner_user_id: UUID | None = None,
+        include_shared: bool = False,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[ModelRecord]:
+        items = [m for m in self.models.values() if include_archived or m.archived_at is None]
+        return items[offset : offset + limit]
 
     async def get_model_by_id(self, model_id: UUID) -> ModelRecord | None:
         return self.models.get(model_id)

@@ -6,13 +6,23 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from backend.api.errors import register_exception_handlers
-from backend.api.middleware import RequestCorrelationMiddleware
+from backend.api.middleware import RequestCorrelationMiddleware, RequestSizeLimitMiddleware
 from backend.api.routes import api_router, system_router
+from backend.api.routes_v1 import api_keys, auth, inference, models, runtime, versions
 from backend.api.schemas import ComponentStatus
 from backend.core.config import Settings, get_settings
 from backend.core.logging import configure_logging, get_logger
+from backend.database.configuration import DatabaseSettings
+from backend.database.session import create_engine_from_settings, create_session_factory
+from backend.rate_limiting.limiter import RedisRateLimiter
+from backend.rate_limiting.policies import build_default_policies
+from backend.rate_limiting.redis_client import RedisManager
+from backend.services.inference import InferenceGatewayService
+from backend.services.startup import load_startup_models
+from backend.storage.local import LocalArtifactStore
 
 logger = get_logger(__name__)
 
@@ -26,7 +36,7 @@ def _build_lifespan(
             level=settings.log_level,
             log_format=settings.resolved_log_format,
         )
-        app.state.readiness = {
+        readiness: dict[str, ComponentStatus] = {
             "config": ComponentStatus(status="ready", detail="Settings validated."),
             "logging": ComponentStatus(
                 status="ready",
@@ -37,12 +47,98 @@ def _build_lifespan(
                 detail="Application startup complete.",
             ),
         }
+
+        # Initialize optional PostgreSQL, Redis, storage, worker, and startup models
+        # with guaranteed cleanup of any partial resources on failure.
+        db_engine = None
+        redis_mgr: RedisManager | None = None
+        owned_runtime = None
+        try:
+            if settings.database_url is not None:
+                db_settings = DatabaseSettings(database_url=settings.database_url)
+                db_engine = create_engine_from_settings(db_settings)
+                app.state.db_engine = db_engine
+                app.state.db_session_factory = create_session_factory(db_engine)
+                readiness["database"] = ComponentStatus(
+                    status="ready",
+                    detail="PostgreSQL async pool initialized.",
+                )
+
+            if settings.redis_url is not None:
+                redis_mgr = RedisManager(settings.redis_url)
+                redis_mgr.start()
+                app.state.redis_manager = redis_mgr
+                app.state.rate_limiter = RedisRateLimiter(redis_mgr)
+                ok, msg = await redis_mgr.ping()
+                readiness["redis"] = ComponentStatus(
+                    status="ready" if ok else "not_ready",
+                    detail=msg,
+                )
+
+            app.state.artifact_store = LocalArtifactStore(
+                settings.artifact_store_root,
+                max_artifact_bytes=settings.max_upload_bytes,
+            )
+
+            if settings.startup_models and not settings.inference_enabled:
+                raise RuntimeError(
+                    "startup_models configured while inference_enabled is False. "
+                    "Set INFERGRID_INFERENCE_ENABLED=true explicitly."
+                )
+
+            if settings.inference_enabled and app.state.inference_gateway.runtime is None:
+                from engine.runtime.manager import RuntimeManager
+
+                rt = RuntimeManager()
+                rt.start()
+                owned_runtime = rt
+                app.state.inference_gateway = InferenceGatewayService(rt)
+                readiness["inference_worker"] = ComponentStatus(
+                    status="ready",
+                    detail="Isolated inference worker started.",
+                )
+
+            if settings.startup_models:
+                if app.state.db_session_factory is None:
+                    raise RuntimeError("startup_models requires database_url to be configured.")
+                gw: InferenceGatewayService = app.state.inference_gateway
+                if gw.runtime is None:
+                    raise RuntimeError("startup_models requires an active inference runtime.")
+                loaded = await load_startup_models(
+                    configs=settings.startup_models,
+                    session_factory=app.state.db_session_factory,
+                    store=app.state.artifact_store,
+                    runtime=gw.runtime,
+                    gateway=gw,
+                )
+                readiness["models"] = ComponentStatus(
+                    status="ready",
+                    detail=f"Loaded and warmed {len(loaded)} configured model version(s).",
+                )
+        except Exception:
+            if owned_runtime is not None:
+                owned_runtime.shutdown()
+            app.state.inference_gateway.clear_provenance()
+            if redis_mgr is not None:
+                await redis_mgr.close()
+                app.state.redis_manager = None
+                app.state.rate_limiter = None
+            if db_engine is not None:
+                await db_engine.dispose()
+                app.state.db_engine = None
+                app.state.db_session_factory = None
+            raise
+
+        app.state.readiness = readiness
         logger.info(
             "application_startup",
             app_name=settings.app_name,
             version=settings.app_version,
             environment=settings.environment.value,
             log_format=settings.resolved_log_format.value,
+            database_configured=settings.database_url is not None,
+            redis_configured=settings.redis_url is not None,
+            inference_enabled=settings.inference_enabled,
         )
         try:
             yield
@@ -51,6 +147,14 @@ def _build_lifespan(
                 status="not_ready",
                 detail="Application shutting down.",
             )
+            gateway: InferenceGatewayService = app.state.inference_gateway
+            if gateway.runtime is not None and settings.inference_enabled:
+                gateway.runtime.shutdown()
+                gateway.clear_provenance()
+            if redis_mgr is not None:
+                await redis_mgr.close()
+            if db_engine is not None:
+                await db_engine.dispose()
             logger.info(
                 "application_shutdown",
                 app_name=settings.app_name,
@@ -60,7 +164,11 @@ def _build_lifespan(
     return lifespan
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    inference_gateway: InferenceGatewayService | None = None,
+) -> FastAPI:
     """Create and configure a FastAPI application instance.
 
     Using an explicit factory keeps configuration injection straightforward
@@ -72,8 +180,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         title=resolved_settings.app_name,
         version=resolved_settings.app_version,
         description=(
-            "InferGrid control-plane API foundation. Inference backends, database "
-            "persistence, authentication, and GPU workers are introduced in later phases."
+            "InferGrid self-hosted GPU AI inference & model deployment control-plane API."
         ),
         debug=resolved_settings.debug,
         openapi_url=f"{resolved_settings.api_prefix}/openapi.json",
@@ -83,6 +190,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     app.state.settings = resolved_settings
+    app.state.db_engine = None
+    app.state.db_session_factory = None
+    app.state.redis_manager = None
+    app.state.rate_limiter = None
+    app.state.artifact_store = LocalArtifactStore(
+        resolved_settings.artifact_store_root,
+        max_artifact_bytes=resolved_settings.max_upload_bytes,
+    )
+    app.state.inference_gateway = (
+        inference_gateway if inference_gateway is not None else InferenceGatewayService(None)
+    )
+    app.state.rate_policies = build_default_policies(
+        login_per_min=resolved_settings.rate_limit_login_per_min,
+        api_per_min=resolved_settings.rate_limit_api_per_min,
+        inference_per_min=resolved_settings.rate_limit_inference_per_min,
+        upload_per_min=resolved_settings.rate_limit_upload_per_min,
+    )
     app.state.readiness = {
         "config": ComponentStatus(status="ready", detail="Settings validated."),
         "logging": ComponentStatus(status="not_ready", detail="Awaiting startup lifespan."),
@@ -93,9 +217,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     }
 
     register_exception_handlers(app)
+    app.add_middleware(
+        RequestSizeLimitMiddleware,
+        default_max_bytes=resolved_settings.max_http_request_bytes,
+        inference_max_bytes=resolved_settings.max_http_inference_bytes,
+        upload_max_bytes=resolved_settings.max_upload_bytes,
+        api_prefix=resolved_settings.api_prefix,
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=resolved_settings.cors_allowed_origins,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-API-Key", "X-Request-ID"],
+        expose_headers=[
+            "X-Request-ID",
+            "Retry-After",
+            "X-RateLimit-Limit",
+            "X-RateLimit-Remaining",
+            "X-RateLimit-Policy",
+        ],
+    )
     app.add_middleware(RequestCorrelationMiddleware)
 
+    prefix = resolved_settings.api_prefix
     app.include_router(system_router)
-    app.include_router(api_router, prefix=resolved_settings.api_prefix)
+    app.include_router(api_router, prefix=prefix)
+    app.include_router(auth.router, prefix=prefix)
+    app.include_router(api_keys.router, prefix=prefix)
+    app.include_router(models.router, prefix=prefix)
+    app.include_router(versions.router, prefix=prefix)
+    app.include_router(inference.router, prefix=prefix)
+    app.include_router(runtime.router, prefix=prefix)
 
     return app

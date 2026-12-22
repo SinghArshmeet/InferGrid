@@ -43,6 +43,8 @@ def _to_model(row: ModelORM) -> ModelRecord:
         architecture=row.architecture,
         created_at=row.created_at,
         updated_at=row.updated_at,
+        owner_user_id=row.owner_user_id,
+        visibility=row.visibility,
         archived_at=row.archived_at,
     )
 
@@ -135,6 +137,8 @@ class SqlAlchemyRegistryRepository:
         description: str,
         task_type: str,
         architecture: str,
+        owner_user_id: UUID | None = None,
+        visibility: str = "private",
     ) -> ModelRecord:
         row = ModelORM(
             name=name,
@@ -142,6 +146,8 @@ class SqlAlchemyRegistryRepository:
             description=description,
             task_type=task_type,
             architecture=architecture,
+            owner_user_id=owner_user_id,
+            visibility=visibility,
         )
         try:
             async with self._session.begin_nested():
@@ -162,6 +168,42 @@ class SqlAlchemyRegistryRepository:
         stmt = select(ModelORM).where(ModelORM.normalized_name == normalized_name)
         row = (await self._session.execute(stmt)).scalar_one_or_none()
         return _to_model(row) if row is not None else None
+
+    async def list_models(
+        self,
+        *,
+        include_archived: bool = False,
+        architecture: str | None = None,
+        task_type: str | None = None,
+        owner_user_id: UUID | None = None,
+        include_shared: bool = False,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[ModelRecord]:
+        from sqlalchemy import or_
+
+        stmt = select(ModelORM)
+        if not include_archived:
+            stmt = stmt.where(ModelORM.archived_at.is_(None))
+        if architecture is not None:
+            stmt = stmt.where(ModelORM.architecture == architecture.strip().lower())
+        if task_type is not None:
+            stmt = stmt.where(ModelORM.task_type == task_type.strip())
+        if owner_user_id is not None:
+            if include_shared:
+                stmt = stmt.where(
+                    or_(
+                        ModelORM.owner_user_id == owner_user_id,
+                        ModelORM.visibility == "shared",
+                    )
+                )
+            else:
+                stmt = stmt.where(ModelORM.owner_user_id == owner_user_id)
+        elif include_shared:
+            stmt = stmt.where(ModelORM.visibility == "shared")
+        stmt = stmt.order_by(ModelORM.normalized_name, ModelORM.id).limit(limit).offset(offset)
+        rows = (await self._session.execute(stmt)).scalars().all()
+        return [_to_model(r) for r in rows]
 
     async def archive_model(self, model_id: UUID) -> ModelRecord:
         row = await self._session.get(ModelORM, model_id)

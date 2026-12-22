@@ -1,5 +1,11 @@
 """SQLAlchemy ORM models package."""
 
+from backend.database.models.auth import (
+    ApiKeyORM,
+    AuthSessionORM,
+    SecurityAuditEventORM,
+    UserORM,
+)
 from backend.database.models.registry import (
     ModelArtifactORM,
     ModelORM,
@@ -10,10 +16,14 @@ from backend.database.models.registry import (
 )
 
 __all__ = [
+    "ApiKeyORM",
+    "AuthSessionORM",
     "ModelArtifactORM",
     "ModelORM",
     "ModelVersionORM",
     "RegistryEventORM",
+    "SecurityAuditEventORM",
+    "UserORM",
     "ValidationRecordORM",
     "VersionTagORM",
 ]
