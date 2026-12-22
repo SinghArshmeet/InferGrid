@@ -275,3 +275,71 @@ def test_end_to_end_evaluation_runner_resume_charts_and_runtime_parity(tmp_path:
     assert any(p.suffix == ".png" for p in chart_paths)
     assert any(p.suffix == ".svg" for p in chart_paths)
     assert len(chart_paths) >= 24  # 12+ charts (excluding VRAM since CPU-only) x 2 formats
+
+
+def test_resume_rejects_incompatible_config_manifest_and_preprocessing(tmp_path: Path) -> None:
+    manifest = build_synthetic_image_fixture(tmp_path / "fx", num_classes=10, samples_per_class=2)
+    results_root = tmp_path / "results"
+    base_cfg = EvaluationConfig(
+        run_id="resume_guard",
+        model_name="tiny_conv",
+        backend="pytorch",
+        device="cpu",
+        precision="fp32",
+        batch_size=4,
+        profile=EvaluationProfile.FULL,
+        seed=42,
+        dataset_name=manifest.dataset_name,
+        dataset_variant=manifest.variant,
+        num_classes=10,
+        warmup_batches=0,
+        calibration_bins=5,
+    )
+    run_dir = results_root / "resume_guard"
+    run_dir.mkdir(parents=True)
+    adapter = PyTorchEvaluationAdapter(model_name="tiny_conv", device="cpu", precision="fp32")
+    (run_dir / "configuration.json").write_text(json.dumps(base_cfg.to_dict()), encoding="utf-8")
+    (run_dir / "manifest.json").write_text(json.dumps(manifest.to_summary_dict()), encoding="utf-8")
+    (run_dir / "preprocessing.json").write_text(
+        json.dumps(adapter.preprocessing.to_dict()), encoding="utf-8"
+    )
+
+    # 1. Mismatched configuration (batch_size changed)
+    bad_cfg = EvaluationConfig(
+        **{**base_cfg.to_dict(), "profile": EvaluationProfile.FULL, "batch_size": 8}
+    )
+    with pytest.raises(ValueError, match="incompatible configuration"):
+        run_evaluation(
+            config=bad_cfg,
+            manifest=manifest,
+            adapter=adapter,
+            results_root=results_root,
+            resume=True,
+        )
+
+    # 2. Mismatched dataset manifest digest
+    bad_man_dict = manifest.to_summary_dict()
+    bad_man_dict["manifest_sha256"] = "0" * 64
+    (run_dir / "manifest.json").write_text(json.dumps(bad_man_dict), encoding="utf-8")
+    with pytest.raises(ValueError, match="incompatible dataset manifest"):
+        run_evaluation(
+            config=base_cfg,
+            manifest=manifest,
+            adapter=adapter,
+            results_root=results_root,
+            resume=True,
+        )
+    (run_dir / "manifest.json").write_text(json.dumps(manifest.to_summary_dict()), encoding="utf-8")
+
+    # 3. Mismatched model weight digest / preprocessing
+    bad_prep = adapter.preprocessing.to_dict()
+    bad_prep["weight_sha256"] = "f" * 64
+    (run_dir / "preprocessing.json").write_text(json.dumps(bad_prep), encoding="utf-8")
+    with pytest.raises(ValueError, match="incompatible preprocessing"):
+        run_evaluation(
+            config=base_cfg,
+            manifest=manifest,
+            adapter=adapter,
+            results_root=results_root,
+            resume=True,
+        )

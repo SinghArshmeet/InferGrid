@@ -41,9 +41,9 @@ InferGrid is a self-hosted, single-GPU AI inference and model deployment platfor
 | ResNet-18 (`V1`) | CUDA FP16* | 57.27% [56.30, 58.24] | 79.86% | 0.0667 | 99.81% | -0.010 pp | 21.32 ms | 115.41 |
 | ResNet-50 (`V2`) | CPU FP32 | 69.89% [68.98, 70.78] | 88.86% | 0.3468 | ref | — | 2288.82 ms | 12.69 |
 | ResNet-50 (`V2`) | CUDA FP32 | 69.89% [68.98, 70.78] | 88.86% | 0.3468 | 100.00% | +0.000 pp | 78.21 ms | 98.86 |
-| ResNet-50 (`V2`) | CUDA FP16* | 69.94% [69.03, 70.83] | 88.86% | 0.3471 | 99.81% | +0.050 pp | 75.86 ms | 100.49 |
+| ResNet-50 (`V2`) | CUDA FP16* | 69.94% [69.03, 70.83] | 88.86% | 0.3471 | 99.81% | +0.050 pp† | 75.86 ms | 100.49 |
 
-*\*Research/diagnostic only; Phase 2.5 numerical policy remains authoritative for `STANDARD` deployments. See [accuracy-baseline.md](docs/benchmarks/accuracy-baseline.md), [accuracy-methodology.md](docs/benchmarks/accuracy-methodology.md), and [phase-06-5.md](docs/learning/phase-06-5.md).*
+*\*Research/diagnostic only; Phase 2.5 numerical policy remains authoritative for `STANDARD` deployments. †Statistically inconclusive (McNemar `p=0.125`, bootstrap 95% CI `[+0.000, +0.100] pp`). See [accuracy-baseline.md](docs/benchmarks/accuracy-baseline.md), [accuracy-methodology.md](docs/benchmarks/accuracy-methodology.md), and [phase-06-5.md](docs/learning/phase-06-5.md).*
 
 ## Setup & Validation
 

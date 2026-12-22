@@ -22,7 +22,7 @@ Phase 2.5 checked whether FP16 logits stayed close to FP32 logits element-by-ele
 
 On ResNet-50 CUDA FP16 (`10,000` real images):
 - Max absolute logit error was `0.1144` (would fail a strict element-wise check!).
-- Yet **Top-1 prediction agreement was `99.81%`** (`9,981 / 10,000` identical predictions), **Top-1 accuracy actually rose `+0.050 pp`** (`1 C→I`, `6 I→C`, `12 I→I'`).
+- Yet **Top-1 prediction agreement was `99.81%`** (`9,981 / 10,000` identical predictions), with an observed `+0.050 pp` Top-1 difference (`1 C→I`, `6 I→C`, `12 I→I'`) that is **statistically inconclusive** (exact McNemar `p=0.125`, paired bootstrap 95% CI `[+0.000, +0.100] pp`).
 - **Key rule:** We still keep Phase 2.5 numerical policy separate from Phase 6.5 diagnostic accuracy so research findings never bypass production safety gates.
 
 ## 3. Confidence Calibration (Surprise Discovery!)
@@ -35,7 +35,7 @@ Look at our **real measured surprise**:
 - ResNet-18 (`IMAGENET1K_V1`): accuracy `57.28%`, mean confidence **`63.93%`**, **ECE = `0.0665`**.
 - ResNet-50 (`IMAGENET1K_V2`): accuracy `69.89%`, mean confidence **`35.21%`**, **ECE = `0.3468`**!
 
-Why is ResNet-50 V2 *more accurate* by **+12.61 pp** yet **5× worse ECE**? PyTorch's V2 training recipe uses **label smoothing + MixUp + CutMix**, which reduces overfitting and improves generalization — at the cost of much softer (under-confident) softmax outputs! Temperature scaling fixes calibration without changing Top-1 accuracy.
+Why is ResNet-50 V2 *more accurate* by **+12.61 pp** yet **5× worse ECE**? That is an **observed finding** in this evaluation; modern regularization choices used in `V2` training recipes (such as label smoothing, MixUp, and CutMix) are *possible explanations*, not experimentally proven causes here. Temperature scaling can calibrate probabilities post-hoc without changing Top-1 accuracy.
 
 ## 4. Statistical Uncertainty
 
@@ -46,12 +46,12 @@ Why is ResNet-50 V2 *more accurate* by **+12.61 pp** yet **5× worse ECE**? PyTo
 ## 5. Distribution Shift & Bottlenecks
 
 - **ImageNetV2 shift:** Standard CNNs typically drop ~10–12 pp Top-1 moving from ImageNet-1K val to ImageNetV2 MatchedFrequency (ours: R18 `57.28%` vs ~69.8% on ILSVRC val; R50 V2 `69.89%` vs ~80.9% on ILSVRC val).
-- **End-to-end bottleneck (Amdahl's Law in action):** R18 CUDA FP16 executes the neural network in `21.3 ms/batch` — while CPU disk load + PIL resize/normalize take **`235.0 ms/batch` (>90% of wall time)**. Optimizing the GPU kernel alone yields tiny end-to-end gains until data loading/preprocessing moves to batched pipelines or CUDA!
+- **End-to-end bottleneck (Amdahl's Law in action):** Using matched **per-batch means**, ResNet-18 CUDA FP16 spends `24.1 ms/batch` in forward execution vs. `235.0 ms/batch` in disk load + CPU PIL preprocessing (**`89.0%` of mean batch latency**; `84.5%` for ResNet-18 CUDA FP32). On ResNet-50, load + preprocessing account for **`74.0%`** (FP32) and **`74.5%`** (FP16) of mean batch latency. Optimizing GPU kernels alone yields much smaller pipeline throughput gains (`3.51×` on R18 FP16 vs. `33.24×` model-only P50 speedup) until data loading/preprocessing moves to batched pipelines or CUDA!
 
 ## 6. Quick Interview Q&A
 
 1. **Why use `mergesort` for Top-K?** Standard quicksort isn't stable; equal logits could flip class indices across runs/hardware. Negating logits + stable `mergesort` breaks ties deterministically by lowest class index.
 2. **Why parse ImageNetV2 directory names as integers?** Lexicographic sorting puts `"10"` and `"100"` before `"2"`, silently scrambling every label and cratering Top-1 to ~0.1%.
-3. **Why did R50 FP16 match R50 FP32's end-to-end throughput (~100 img/s)?** CPU image decoding/preprocessing (`~228 ms/batch`) dominates GPU compute (`76 ms/batch`), capping total pipeline rate.
+3. **Why did R50 FP16 match R50 FP32's end-to-end throughput (~100 img/s)?** Using matched per-batch means, CPU image loading and preprocessing (`~228 ms/batch`, `74.5%` of mean E2E) dominate GPU compute (`73.5 ms/batch`), capping total pipeline throughput.
 4. **Does code coverage tell you model accuracy?** No! Code coverage measures executed Python branches during tests; model accuracy measures correct predictions on real labeled data.
 5. **Can a model be more accurate *and* worse calibrated?** Yes — our own ResNet-50 V2 run (`69.89%` Top-1, `0.3468` ECE) vs ResNet-18 V1 (`57.28%` Top-1, `0.0665` ECE) proves it directly!

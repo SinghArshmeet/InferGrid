@@ -92,6 +92,79 @@ def _load_checkpoint(ckpt_path: Path) -> dict[str, dict[str, Any]]:
     return done
 
 
+def _validate_resume_compatibility(
+    run_dir: Path,
+    *,
+    config: EvaluationConfig,
+    manifest: DatasetManifest,
+    preprocessing_dict: dict[str, Any],
+) -> None:
+    """Reject resuming into a directory with incompatible config, dataset, or preprocessing."""
+    cfg_path = run_dir / "configuration.json"
+    if cfg_path.exists():
+        old_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        new_cfg = config.to_dict()
+        keys = (
+            "model_name",
+            "backend",
+            "device",
+            "precision",
+            "batch_size",
+            "profile",
+            "seed",
+            "dataset_name",
+            "dataset_variant",
+            "num_classes",
+            "max_samples",
+            "allow_tf32",
+        )
+        mismatches = [k for k in keys if old_cfg.get(k) != new_cfg.get(k)]
+        if mismatches:
+            raise ValueError(
+                f"Cannot resume '{config.run_id}': incompatible configuration fields {mismatches}"
+            )
+
+    man_path = run_dir / "manifest.json"
+    if man_path.exists():
+        old_man = json.loads(man_path.read_text(encoding="utf-8"))
+        new_man = manifest.to_summary_dict()
+        m_keys = ("dataset_name", "variant", "num_classes", "total_samples", "manifest_sha256")
+        m_mismatches = [k for k in m_keys if old_man.get(k) != new_man.get(k)]
+        if m_mismatches:
+            raise ValueError(
+                f"Cannot resume '{config.run_id}': incompatible dataset manifest {m_mismatches}"
+            )
+
+    prep_path = run_dir / "preprocessing.json"
+    if prep_path.exists():
+        old_prep = json.loads(prep_path.read_text(encoding="utf-8"))
+        p_keys = (
+            "weight_enum",
+            "weight_sha256",
+            "resize_size",
+            "crop_size",
+            "rgb_conversion",
+            "mean",
+            "std",
+            "interpolation",
+            "input_resolution",
+            "tensor_dtype",
+            "tensor_layout",
+            "normalize_in_adapter",
+        )
+
+        def _norm(val: Any) -> Any:
+            return list(val) if isinstance(val, tuple) else val
+
+        p_mismatches = [
+            k for k in p_keys if _norm(old_prep.get(k)) != _norm(preprocessing_dict.get(k))
+        ]
+        if p_mismatches:
+            raise ValueError(
+                f"Cannot resume '{config.run_id}': incompatible preprocessing {p_mismatches}"
+            )
+
+
 def _save_run_json(path: Path, data: Any) -> None:
     path.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
 
@@ -138,9 +211,19 @@ def run_evaluation(
     ckpt_path = run_dir / "checkpoint.jsonl"
     prior_records = _load_checkpoint(ckpt_path) if resume else {}
 
+    # Validate compatibility against any persisted headers BEFORE overwriting or resuming.
+    if resume:
+        _validate_resume_compatibility(
+            run_dir,
+            config=config,
+            manifest=manifest,
+            preprocessing_dict=adapter.preprocessing.to_dict(),
+        )
+
     # Persist provenance headers immediately so interrupted runs stay traceable.
     _save_run_json(run_dir / "manifest.json", manifest.to_summary_dict())
     _save_run_json(run_dir / "configuration.json", config.to_dict())
+    _save_run_json(run_dir / "preprocessing.json", adapter.preprocessing.to_dict())
     hardware = _safe_load_hardware()
     _save_run_json(run_dir / "hardware.json", hardware)
 
