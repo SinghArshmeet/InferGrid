@@ -17,7 +17,26 @@ jobs:
   quality-and-tests:
     name: Lint, Format, Typecheck & Unit Tests (Python 3.12)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:16.16-alpine
+        env:
+          POSTGRES_DB: infergrid_ci
+          POSTGRES_USER: infergrid_ci
+          POSTGRES_PASSWORD: ci-ephemeral-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U infergrid_ci -d infergrid_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      INFERGRID_DATABASE_URL: postgresql+asyncpg://infergrid_ci:ci-ephemeral-password@127.0.0.1:5432/infergrid_ci
+      INFERGRID_RUN_POSTGRES_TESTS: "1"
 
     steps:
       - name: Checkout repository
@@ -32,8 +51,8 @@ jobs:
       - name: Set up Python 3.12
         run: uv python install 3.12
 
-      - name: Install locked dependencies
-        run: uv sync --locked
+      - name: Install locked CPU inference and dev dependencies
+        run: uv sync --group cpu --locked
 
       - name: Lint with Ruff
         run: uv run ruff check .
@@ -44,8 +63,11 @@ jobs:
       - name: Type-check with Mypy
         run: uv run mypy backend engine benchmarks
 
-      - name: Run unit & ASGI integration tests with coverage
-        run: uv run pytest -m "not postgres" --cov=backend --cov=engine --cov=benchmarks --cov-report=term-missing --cov-report=xml
+      - name: Apply Alembic migrations for test database
+        run: uv run alembic upgrade head
+
+      - name: Run unit, ASGI, CPU engine, and PostgreSQL tests with coverage
+        run: uv run pytest --cov=backend --cov=engine --cov=benchmarks --cov-report=term-missing --cov-report=xml
 
       - name: Upload coverage artifact
         if: always()

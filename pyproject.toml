@@ -25,6 +25,13 @@ dev = [
     "pytest-cov>=6.0.0,<8.0.0",
     "ruff>=0.9.0,<1.0.0",
 ]
+cpu = [
+    "matplotlib>=3.10.0,<4.0.0",
+    "numpy>=2.1.0,<3.0.0",
+    "nvidia-ml-py>=12.560.0,<14.0.0",
+    "torch>=2.14.0,<2.16.0",
+    "torchvision>=0.27.0,<0.30.0",
+]
 gpu = [
     "matplotlib>=3.10.0,<4.0.0",
     "numpy>=2.1.0,<3.0.0",
@@ -36,6 +43,17 @@ gpu = [
 [tool.uv]
 package = false
 default-groups = ["dev"]
+conflicts = [
+    [
+        { group = "cpu" },
+        { group = "gpu" },
+    ],
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [[tool.uv.index]]
 name = "pytorch-cu132"
@@ -43,8 +61,14 @@ url = "https://download.pytorch.org/whl/cu132"
 explicit = true
 
 [tool.uv.sources]
-torch = [{ index = "pytorch-cu132" }]
-torchvision = [{ index = "pytorch-cu132" }]
+torch = [
+    { index = "pytorch-cpu", group = "cpu" },
+    { index = "pytorch-cu132", group = "gpu" },
+]
+torchvision = [
+    { index = "pytorch-cpu", group = "cpu" },
+    { index = "pytorch-cu132", group = "gpu" },
+]
 
 [tool.ruff]
 target-version = "py312"

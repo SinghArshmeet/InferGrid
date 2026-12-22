@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import gc
 import logging
-from typing import Any
+from typing import Any, Protocol
 
 from engine.backends.base import read_process_rss_mib
 from engine.contracts.backend import InferenceBackend
@@ -25,6 +25,15 @@ from engine.telemetry.timing import elapsed_ms, now_ns
 logger = logging.getLogger(__name__)
 
 SUPPORTED_ARCHITECTURES: frozenset[str] = frozenset({"tiny_conv", "resnet18", "resnet50"})
+
+
+class _CudaEventProtocol(Protocol):
+    def record(self) -> None: ...
+    def elapsed_time(self, end_event: Any) -> float: ...
+
+
+class _CudaEventFactory(Protocol):
+    def __call__(self, *, enable_timing: bool = ...) -> _CudaEventProtocol: ...
 
 
 def _build_tiny_conv_net(seed: int = 42, num_classes: int = 10) -> tuple[Any, str, bool]:
@@ -315,8 +324,9 @@ class PyTorchBackend(InferenceBackend):
 
             # 3. Model forward execution
             if is_cuda:
-                start_evt = torch.cuda.Event(enable_timing=True)  # type: ignore[no-untyped-call]
-                end_evt = torch.cuda.Event(enable_timing=True)  # type: ignore[no-untyped-call]
+                cuda_event_cls: _CudaEventFactory = torch.cuda.Event
+                start_evt = cuda_event_cls(enable_timing=True)
+                end_evt = cuda_event_cls(enable_timing=True)
                 start_evt.record()
                 with torch.inference_mode():
                     dev_out = self._model(dev_tensor)

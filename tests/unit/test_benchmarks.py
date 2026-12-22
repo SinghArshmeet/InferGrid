@@ -361,3 +361,127 @@ def test_oom_recovery_simulation() -> None:
     assert rec.status == ExperimentStatus.OOM.value
     assert rec.reason is not None and "simulated CUDA OOM" in rec.reason
     mock_cleanup.assert_called_once()
+
+
+@pytest.mark.unit
+def test_cpu_end_to_end_cli_suite_and_charts(tmp_path: Path) -> None:
+    pytest.importorskip("torch")
+    from benchmarks.cli import main
+    from benchmarks.hardware import collect_hardware_environment
+
+    hw = collect_hardware_environment()
+    assert hw.cpu_model
+    assert hw.torch_version is not None
+
+    rc = main(
+        [
+            "--profile",
+            "smoke",
+            "--models",
+            "tiny_conv",
+            "--devices",
+            "cpu",
+            "--precisions",
+            "fp32",
+            "--batch-sizes",
+            "1",
+            "2",
+            "--modes",
+            "model_only",
+            "end_to_end",
+            "--no-pretrained",
+            "--output-dir",
+            str(tmp_path / "results"),
+            "--reports-dir",
+            str(tmp_path / "reports"),
+        ]
+    )
+    assert rc == 0
+    assert len(list((tmp_path / "results").rglob("results.json"))) == 1
+    assert len(list((tmp_path / "results").rglob("summary.csv"))) == 1
+    assert len(list((tmp_path / "reports").rglob("report.md"))) == 1
+    assert len(list((tmp_path / "reports").rglob("*.png"))) >= 4
+    assert len(list((tmp_path / "reports").rglob("*.svg"))) >= 4
+
+
+@pytest.mark.unit
+def test_generate_charts_covers_cpu_and_cuda_series(tmp_path: Path) -> None:
+    pytest.importorskip("matplotlib")
+    from benchmarks.plotting import generate_charts
+    from benchmarks.runner import ExperimentRecord, SuiteResult
+
+    def _rec(
+        device: str,
+        precision: str,
+        mode: str,
+        batch_size: int,
+        median_ms: float,
+    ) -> ExperimentRecord:
+        sps = (batch_size / (median_ms / 1000.0)) if median_ms > 0 else 0.0
+        mem = (
+            {"peak_allocated_mib": 120.0 + batch_size * 4.0, "peak_reserved_mib": 160.0}
+            if device == "cuda"
+            else None
+        )
+        return ExperimentRecord(
+            model="tiny_conv",
+            weights_id="det",
+            pretrained_loaded=False,
+            model_warning=None,
+            parameter_count=1000,
+            weight_size_mib=0.1,
+            device=device,
+            precision=precision,
+            mode=mode,
+            batch_size=batch_size,
+            input_shape=[3, 32, 32],
+            seed=42,
+            status=ExperimentStatus.COMPLETED.value,
+            timing_method="cuda_event" if device == "cuda" else "perf_counter_ns",
+            latency_stats={"median_ms": median_ms},
+            samples_per_second=sps,
+            raw_latencies_ms=[median_ms * 0.95, median_ms, median_ms * 1.05],
+            process_gpu_memory=mem,
+        )
+
+    suite = SuiteResult(
+        run_id="unit-charts",
+        timestamp_utc="2026-12-22T00:00:00Z",
+        completed=True,
+        interrupted=False,
+        config={},
+        hardware={},
+        experiments=[
+            _rec("cpu", "fp32", "model_only", 1, 10.0),
+            _rec("cpu", "fp32", "model_only", 2, 18.0),
+            _rec("cuda", "fp32", "model_only", 1, 3.0),
+            _rec("cuda", "fp32", "model_only", 2, 4.0),
+            _rec("cuda", "fp16", "model_only", 1, 2.5),
+            _rec("cuda", "fp16", "model_only", 2, 3.0),
+            _rec("cuda", "fp32", "end_to_end", 1, 4.5),
+            _rec("cuda", "fp32", "end_to_end", 2, 5.5),
+            _rec("cuda", "fp16", "end_to_end", 1, 3.8),
+            _rec("cuda", "fp16", "end_to_end", 2, 4.2),
+        ],
+        comparisons=[
+            {
+                "model": "tiny_conv",
+                "mode": "model_only",
+                "batch_size": 1,
+                "speedup_cuda_fp32_vs_cpu": 3.33,
+                "speedup_cuda_fp16_vs_cpu": 4.0,
+            },
+            {
+                "model": "tiny_conv",
+                "mode": "model_only",
+                "batch_size": 2,
+                "speedup_cuda_fp32_vs_cpu": 4.5,
+                "speedup_cuda_fp16_vs_cpu": 6.0,
+            },
+        ],
+    )
+    out_files = generate_charts(suite, tmp_path / "charts")
+    names = {p.name for p in out_files}
+    for prefix in ("01_", "02_", "03_", "04_", "05_", "06_", "07_"):
+        assert any(n.startswith(prefix) and n.endswith(".png") for n in names)
+        assert any(n.startswith(prefix) and n.endswith(".svg") for n in names)
