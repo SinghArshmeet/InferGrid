@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from uuid import UUID
 
@@ -26,6 +27,16 @@ class LoadedModelProvenance:
     device: str
     precision: str
     validation_snapshot: ArtifactBatchValidationSnapshot | None = None
+    deployment_id: UUID | None = None
+    instance_id: str | None = None
+    backend: str = "pytorch"
+    device_hardware_identity: str | None = None
+
+    @property
+    def runtime_key(self) -> str:
+        if self.instance_id is not None:
+            return f"{self.normalized_name}:{self.version}#{self.instance_id}"
+        return f"{self.normalized_name}:{self.version}"
 
 
 class InferenceGatewayService:
@@ -40,14 +51,52 @@ class InferenceGatewayService:
         return self._runtime
 
     def register_loaded_provenance(self, prov: LoadedModelProvenance) -> None:
-        key = f"{prov.normalized_name}:{prov.version}"
-        self._provenance[key] = prov
+        self._provenance[prov.runtime_key] = prov
+
+    def remove_provenance(
+        self,
+        normalized_name: str,
+        version: str,
+        *,
+        instance_id: str | None = None,
+    ) -> LoadedModelProvenance | None:
+        key = (
+            f"{normalized_name}:{version}#{instance_id}"
+            if instance_id is not None
+            else f"{normalized_name}:{version}"
+        )
+        return self._provenance.pop(key, None)
 
     def clear_provenance(self) -> None:
         self._provenance.clear()
 
-    def get_provenance(self, normalized_name: str, version: str) -> LoadedModelProvenance | None:
-        return self._provenance.get(f"{normalized_name}:{version}")
+    def get_provenance(
+        self,
+        normalized_name: str,
+        version: str,
+        *,
+        instance_id: str | None = None,
+    ) -> LoadedModelProvenance | None:
+        key = (
+            f"{normalized_name}:{version}#{instance_id}"
+            if instance_id is not None
+            else f"{normalized_name}:{version}"
+        )
+        return self._provenance.get(key)
+
+    def update_validation_snapshot(
+        self,
+        normalized_name: str,
+        version: str,
+        snapshot: ArtifactBatchValidationSnapshot,
+        *,
+        instance_id: str | None = None,
+    ) -> None:
+        from dataclasses import replace
+
+        prov = self.get_provenance(normalized_name, version, instance_id=instance_id)
+        if prov is not None:
+            self._provenance[prov.runtime_key] = replace(prov, validation_snapshot=snapshot)
 
     async def execute_inference(
         self,
@@ -61,6 +110,8 @@ class InferenceGatewayService:
         raw_bytes: bytes,
         precision: PrecisionKind | None = None,
         timeout_s: float | None = None,
+        instance_id: str | None = None,
+        on_execution_complete: Callable[[], None] | None = None,
     ) -> tuple[InferenceResponse, LoadedModelProvenance | None]:
         """Submit validated request asynchronously via ``RuntimeManager.async_infer``."""
         if self._runtime is None:
@@ -69,7 +120,11 @@ class InferenceGatewayService:
                 "Inference runtime is not enabled or initialized.",
                 retryable=True,
             )
-        identity = ModelIdentity(model_id=normalized_name, version=version)
+        identity = ModelIdentity(
+            model_id=normalized_name,
+            version=version,
+            instance_id=instance_id,
+        )
         payload = TensorPayload(name=tensor_name, shape=shape, dtype=dtype, data=raw_bytes)
         req = InferenceRequest(
             request_id=request_id,
@@ -77,5 +132,9 @@ class InferenceGatewayService:
             tensor=payload,
             precision=precision,
         )
-        response = await self._runtime.async_infer(req, timeout_s=timeout_s)
-        return response, self.get_provenance(normalized_name, version)
+        response = await self._runtime.async_infer(
+            req,
+            timeout_s=timeout_s,
+            on_execution_complete=on_execution_complete,
+        )
+        return response, self.get_provenance(normalized_name, version, instance_id=instance_id)

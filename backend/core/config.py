@@ -152,6 +152,20 @@ class Settings(BaseSettings):
         default_factory=list,
         description="Explicitly configured trusted registered models to load on startup.",
     )
+    # --- Phase 6: Persistent Deployment Manager ---
+    deployment_manager_enabled: bool = Field(
+        default=False,
+        description=(
+            "Enable persistent PostgreSQL-backed deployment manager. "
+            "Mutually exclusive with startup_models."
+        ),
+    )
+    deployment_reconcile_on_startup: bool = Field(
+        default=True,
+        description="Run startup reconciliation when deployment_manager_enabled is True.",
+    )
+    deployment_gpu_headroom_mib: float = Field(default=512.0, ge=0.0)
+    deployment_cpu_headroom_mib: float = Field(default=512.0, ge=0.0)
     trusted_proxy_ips: list[str] = Field(default_factory=list)
 
     @field_validator("app_name", "app_version", "api_host")
@@ -199,6 +213,11 @@ class Settings(BaseSettings):
             raise ValueError("jwt_secret must be at least 32 characters long when configured")
         if "*" in self.cors_allowed_origins:
             raise ValueError("wildcard '*' is disallowed in cors_allowed_origins")
+        if self.deployment_manager_enabled and self.startup_models:
+            raise ValueError(
+                "deployment_manager_enabled and startup_models are mutually exclusive; "
+                "use persistent deployments when deployment_manager_enabled=True."
+            )
         return self
 
     @property

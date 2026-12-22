@@ -8,21 +8,23 @@ import os
 import signal
 from dataclasses import dataclass
 from multiprocessing.connection import Connection
+from pathlib import Path
 from typing import Any
 
 from engine.backends.base import read_process_rss_mib
 from engine.backends.factory import create_backend
 from engine.contracts.backend import InferenceBackend
 from engine.contracts.configuration import ExecutionMode, ModelSpec
-from engine.contracts.metadata import ModelLifecycleState, ModelStatus
+from engine.contracts.metadata import HardwareCapabilities, ModelLifecycleState, ModelStatus
 from engine.contracts.responses import MemoryUsage
 from engine.runtime.exceptions import EngineError, EngineErrorCode
 from engine.runtime.lifecycle import ModelLifecycleController
-from engine.runtime.precision import enforce_precision_eligibility
+from engine.runtime.precision import enforce_artifact_batch_eligibility
 from engine.telemetry.timing import elapsed_ms, now_ns
 from engine.workers.protocol import (
     PROTOCOL_VERSION,
     IPCCommand,
+    hardware_capabilities_to_dict,
     memory_usage_to_dict,
     model_identity_from_dict,
     model_spec_from_dict,
@@ -47,6 +49,24 @@ class _ModelSlot:
     in_flight_requests: int = 0
 
 
+def _read_linux_meminfo_mib() -> tuple[float | None, float | None]:
+    """Return ``(MemTotal_mib, MemAvailable_mib)`` on Linux without external deps."""
+    try:
+        total_kib: int | None = None
+        avail_kib: int | None = None
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemTotal:"):
+                total_kib = int(line.split()[1])
+            elif line.startswith("MemAvailable:"):
+                avail_kib = int(line.split()[1])
+        return (
+            round(total_kib / 1024.0, 2) if total_kib is not None else None,
+            round(avail_kib / 1024.0, 2) if avail_kib is not None else None,
+        )
+    except OSError:
+        return None, None
+
+
 def _read_worker_memory_usage(device_index: int = 0) -> MemoryUsage:
     """Read worker-process RSS and CUDA allocator memory independently of loaded slots.
 
@@ -54,12 +74,14 @@ def _read_worker_memory_usage(device_index: int = 0) -> MemoryUsage:
     this worker process so CPU-only workers never trigger CUDA initialization.
     """
     cpu_rss = read_process_rss_mib()
+    _, cpu_avail = _read_linux_meminfo_mib()
     try:
         import sys
 
         torch = sys.modules.get("torch")
         if torch is not None and torch.cuda.is_initialized() and torch.cuda.is_available():
             mib = 1024.0 * 1024.0
+            free_b, total_b = torch.cuda.mem_get_info(device_index)
             return MemoryUsage(
                 cpu_rss_mib=cpu_rss,
                 gpu_allocated_mib=round(torch.cuda.memory_allocated(device_index) / mib, 2),
@@ -68,10 +90,13 @@ def _read_worker_memory_usage(device_index: int = 0) -> MemoryUsage:
                     torch.cuda.max_memory_allocated(device_index) / mib, 2
                 ),
                 gpu_peak_reserved_mib=round(torch.cuda.max_memory_reserved(device_index) / mib, 2),
+                gpu_total_mib=round(total_b / mib, 2),
+                gpu_free_mib=round(free_b / mib, 2),
+                cpu_available_mib=cpu_avail,
             )
     except Exception:  # noqa: S110
         pass
-    return MemoryUsage(cpu_rss_mib=cpu_rss)
+    return MemoryUsage(cpu_rss_mib=cpu_rss, cpu_available_mib=cpu_avail)
 
 
 def _slot_to_status(slot: _ModelSlot) -> ModelStatus:
@@ -259,8 +284,12 @@ class _WorkerState:
             if payload.get("execution_mode") is not None
             else cfg.precision.execution_mode
         )
-        enforce_precision_eligibility(
+        enforce_artifact_batch_eligibility(
+            snapshot=slot.spec.validation_snapshot,
             architecture=slot.spec.architecture,
+            model_id=slot.spec.identity.model_id,
+            model_version=slot.spec.identity.version,
+            artifact_sha256=cfg.artifact_sha256,
             device=cfg.device,
             precision=cfg.precision.requested,
             batch_size=in_payload.shape[0],
@@ -298,12 +327,69 @@ class _WorkerState:
             1 for s in self.slots.values() if s.lifecycle.state is ModelLifecycleState.READY
         )
         memory = _read_worker_memory_usage()
+        hw_id: str | None = None
+        try:
+            import sys
+
+            torch = sys.modules.get("torch")
+            if torch is not None and torch.cuda.is_initialized() and torch.cuda.is_available():
+                hw_id = str(torch.cuda.get_device_name(0))
+        except Exception:  # noqa: S110
+            pass
         return {
             "pid": self.pid,
             "loaded_models": loaded,
             "ready_models": ready,
             "memory": memory_usage_to_dict(memory),
+            "device_hardware_identity": hw_id,
         }
+
+    def handle_get_hardware_capabilities(self, payload: dict[str, Any]) -> dict[str, Any]:
+        device_index = int(payload.get("device_index", 0))
+        probe_cuda = bool(payload.get("probe_cuda", False))
+        cpu_total, cpu_avail = _read_linux_meminfo_mib()
+        backend_version = "unknown"
+        cuda_available = False
+        hw_id: str | None = None
+        gpu_total: float | None = None
+        gpu_free: float | None = None
+        gpu_alloc: float | None = None
+        gpu_res: float | None = None
+
+        try:
+            import sys
+
+            torch = sys.modules.get("torch")
+            if torch is None:
+                import torch as _torch
+
+                torch = _torch
+            backend_version = str(torch.__version__)
+            if (probe_cuda or torch.cuda.is_initialized()) and torch.cuda.is_available():
+                cuda_available = True
+                mib = 1024.0 * 1024.0
+                hw_id = str(torch.cuda.get_device_name(device_index))
+                free_b, total_b = torch.cuda.mem_get_info(device_index)
+                gpu_total = round(total_b / mib, 2)
+                gpu_free = round(free_b / mib, 2)
+                gpu_alloc = round(torch.cuda.memory_allocated(device_index) / mib, 2)
+                gpu_res = round(torch.cuda.memory_reserved(device_index) / mib, 2)
+        except Exception:  # noqa: S110
+            pass
+
+        caps = HardwareCapabilities(
+            backend_version=backend_version,
+            cuda_available=cuda_available,
+            device_index=device_index,
+            device_hardware_identity=hw_id,
+            gpu_total_mib=gpu_total,
+            gpu_free_mib=gpu_free,
+            gpu_allocated_mib=gpu_alloc,
+            gpu_reserved_mib=gpu_res,
+            cpu_total_mib=cpu_total,
+            cpu_available_mib=cpu_avail,
+        )
+        return {"capabilities": hardware_capabilities_to_dict(caps)}
 
     def shutdown_all(self) -> None:
         for key in list(self.slots.keys()):
@@ -395,6 +481,8 @@ def worker_main(conn: Connection) -> None:
                     res_payload, res_bin = state.handle_infer(payload, msg.binary)
                 elif cmd is IPCCommand.HEALTH_CHECK:
                     res_payload, res_bin = state.handle_health_check(), b""
+                elif cmd is IPCCommand.GET_HARDWARE_CAPABILITIES:
+                    res_payload, res_bin = state.handle_get_hardware_capabilities(payload), b""
                 else:
                     raise EngineError(
                         EngineErrorCode.INVALID_INPUT,

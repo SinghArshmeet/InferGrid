@@ -28,6 +28,8 @@ class Permission(StrEnum):
     INFERENCE_EXECUTE = "inference:execute"
     API_KEYS_MANAGE = "api_keys:manage"
     RUNTIME_READ = "runtime:read"
+    DEPLOYMENTS_READ = "deployments:read"
+    DEPLOYMENTS_WRITE = "deployments:write"
 
 
 ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
@@ -41,11 +43,14 @@ ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
             Permission.INFERENCE_EXECUTE,
             Permission.API_KEYS_MANAGE,
             Permission.RUNTIME_READ,
+            Permission.DEPLOYMENTS_READ,
+            Permission.DEPLOYMENTS_WRITE,
         }
     ),
     Role.VIEWER: frozenset(
         {
             Permission.MODELS_READ,
+            Permission.DEPLOYMENTS_READ,
         }
     ),
 }

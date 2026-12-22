@@ -7,6 +7,7 @@ import logging
 import queue
 import threading
 import uuid
+from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
 from multiprocessing.connection import Connection
@@ -53,6 +54,10 @@ class WorkerClient:
         self._send_queue: queue.Queue[_QueuedCommand | None] = queue.Queue(maxsize=max_queue_size)
         self._pending_lock = threading.Lock()
         self._pending: dict[str, Future[IPCMessage]] = {}
+        self._queued_ids: set[str] = set()
+        self._dispatched_ids: set[str] = set()
+        self._cancelled_before_dispatch: set[str] = set()
+        self._completion_hooks: dict[str, Callable[[], None]] = {}
         self._closed = threading.Event()
         self._alive = True
 
@@ -86,17 +91,40 @@ class WorkerClient:
         with self._pending_lock:
             return len(self._pending)
 
+    @property
+    def dispatched_count(self) -> int:
+        """Number of commands already written to the worker pipe awaiting completion."""
+        with self._pending_lock:
+            return len(self._dispatched_ids)
+
+    @property
+    def active_execution_count(self) -> int:
+        """Total commands queued or dispatched whose execution has not finished."""
+        with self._pending_lock:
+            return len(self._completion_hooks)
+
+    @staticmethod
+    def _invoke_hook_safe(hook: Callable[[], None] | None) -> None:
+        if hook is None:
+            return
+        try:
+            hook()
+        except Exception:
+            logger.exception("worker_completion_hook_failed")
+
     def submit(
         self,
         cmd: IPCCommand,
         payload: dict[str, Any],
         binary: bytes = b"",
+        *,
+        on_complete: Callable[[], None] | None = None,
     ) -> tuple[str, Future[IPCMessage]]:
         """Enqueue a command non-blockingly under a hard end-to-end admission cap.
 
-        Enforces ``len(self._pending) <= self._max_outstanding`` across sender
-        queue, in-flight IPC pipe, and active worker execution so total
-        outstanding work is strictly bounded.
+        Enforces ``max(len(_pending), len(_completion_hooks)) <= _max_outstanding``
+        across sender queue, in-flight IPC pipe, and active worker execution
+        (including timed-out callers whose worker execution has not finished).
         """
         if not self.is_alive:
             raise EngineError(
@@ -114,13 +142,17 @@ class WorkerClient:
                     "Inference worker is unavailable.",
                     retryable=True,
                 )
-            if len(self._pending) >= self._max_outstanding:
+            outstanding = max(len(self._pending), len(self._completion_hooks))
+            if outstanding >= self._max_outstanding:
                 raise EngineError(
                     EngineErrorCode.QUEUE_FULL,
                     f"Max outstanding requests reached (limit={self._max_outstanding}).",
                     retryable=True,
                 )
             self._pending[msg_id] = fut
+            self._queued_ids.add(msg_id)
+            if on_complete is not None:
+                self._completion_hooks[msg_id] = on_complete
 
         item = _QueuedCommand(msg_id=msg_id, cmd=cmd, payload=payload, binary=binary)
         try:
@@ -128,6 +160,8 @@ class WorkerClient:
         except queue.Full as exc:
             with self._pending_lock:
                 self._pending.pop(msg_id, None)
+                self._queued_ids.discard(msg_id)
+                self._completion_hooks.pop(msg_id, None)
             raise EngineError(
                 EngineErrorCode.QUEUE_FULL,
                 f"Worker request queue is full (capacity={self._max_queue_size}).",
@@ -136,12 +170,27 @@ class WorkerClient:
 
         return msg_id, fut
 
-    def cancel_pending(self, msg_id: str) -> None:
-        """Remove a pending future so any late worker response is discarded."""
+    def cancel_pending(self, msg_id: str) -> bool:
+        """Cancel caller wait immediately while preserving dispatched execution tracking.
+
+        Returns ``True`` if cancelled before pipe dispatch (execution hook fired
+        immediately and command will not be sent). Returns ``False`` if already
+        dispatched to the worker pipe (execution hook retained until late reply
+        or worker termination).
+        """
+        hook_to_fire: Callable[[], None] | None = None
+        cancelled_before_dispatch = False
         with self._pending_lock:
             fut = self._pending.pop(msg_id, None)
+            if msg_id in self._queued_ids:
+                self._queued_ids.discard(msg_id)
+                self._cancelled_before_dispatch.add(msg_id)
+                hook_to_fire = self._completion_hooks.pop(msg_id, None)
+                cancelled_before_dispatch = True
         if fut is not None and not fut.done():
             fut.cancel()
+        self._invoke_hook_safe(hook_to_fire)
+        return cancelled_before_dispatch
 
     def call_sync(
         self,
@@ -179,10 +228,17 @@ class WorkerClient:
     def _fail_all_pending(self, error: EngineError) -> None:
         with self._pending_lock:
             pending_items = list(self._pending.values())
+            hooks = list(self._completion_hooks.values())
             self._pending.clear()
+            self._queued_ids.clear()
+            self._dispatched_ids.clear()
+            self._cancelled_before_dispatch.clear()
+            self._completion_hooks.clear()
         for fut in pending_items:
             if not fut.done():
                 fut.set_exception(error)
+        for hook in hooks:
+            self._invoke_hook_safe(hook)
 
     def _send_loop(self) -> None:
         try:
@@ -197,6 +253,13 @@ class WorkerClient:
                 if item is None:
                     break
 
+                with self._pending_lock:
+                    if item.msg_id in self._cancelled_before_dispatch:
+                        self._cancelled_before_dispatch.discard(item.msg_id)
+                        continue
+                    self._queued_ids.discard(item.msg_id)
+                    self._dispatched_ids.add(item.msg_id)
+
                 try:
                     send_ipc_message(
                         self._conn,
@@ -208,13 +271,16 @@ class WorkerClient:
                         item.binary,
                     )
                 except (BrokenPipeError, OSError, EngineError) as exc:
-                    self._alive = False
                     if isinstance(exc, EngineError):
                         with self._pending_lock:
                             fut = self._pending.pop(item.msg_id, None)
+                            self._dispatched_ids.discard(item.msg_id)
+                            hook = self._completion_hooks.pop(item.msg_id, None)
                         if fut is not None and not fut.done():
                             fut.set_exception(exc)
+                        self._invoke_hook_safe(hook)
                         continue
+                    self._alive = False
                     self._fail_all_pending(
                         EngineError(
                             EngineErrorCode.WORKER_UNAVAILABLE,
@@ -248,11 +314,17 @@ class WorkerClient:
                 msg_id = str(msg.header.get("msg_id", ""))
                 with self._pending_lock:
                     fut = self._pending.pop(msg_id, None)
+                    self._dispatched_ids.discard(msg_id)
+                    self._queued_ids.discard(msg_id)
+                    self._cancelled_before_dispatch.discard(msg_id)
+                    hook = self._completion_hooks.pop(msg_id, None)
                 if fut is None or fut.done():
-                    # Drop late/orphaned responses immediately to bound memory.
-                    logger.debug("dropping_late_worker_response msg_id=%s", msg_id)
+                    # Late response for cancelled/timed-out caller: release execution slot now.
+                    logger.debug("releasing_late_worker_response msg_id=%s", msg_id)
+                    self._invoke_hook_safe(hook)
                     continue
                 fut.set_result(msg)
+                self._invoke_hook_safe(hook)
         finally:
             self._alive = False
 

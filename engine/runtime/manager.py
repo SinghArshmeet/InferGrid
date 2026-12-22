@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from collections.abc import Callable
 
 from engine.contracts.configuration import ModelIdentity, ModelSpec
-from engine.contracts.metadata import ModelStatus, RuntimeHealth
+from engine.contracts.metadata import HardwareCapabilities, ModelStatus, RuntimeHealth
 from engine.contracts.requests import InferenceRequest
 from engine.contracts.responses import InferenceResponse, InferenceTiming
 from engine.runtime.exceptions import EngineError, EngineErrorCode
@@ -18,6 +19,7 @@ from engine.workers.client import WorkerClient
 from engine.workers.protocol import (
     IPCCommand,
     IPCMessage,
+    hardware_capabilities_from_dict,
     memory_usage_from_dict,
     model_identity_to_dict,
     model_spec_to_dict,
@@ -67,6 +69,7 @@ class RuntimeManager:
         self._counters = RuntimeCounters()
         self._lock = threading.Lock()
         self._active_request_ids: set[str] = set()
+        self._in_flight_by_key: dict[str, int] = {}
         self._loaded_specs: dict[str, ModelSpec] = {}
         self._started = False
 
@@ -92,6 +95,8 @@ class RuntimeManager:
         """Explicitly restart the worker process and clear cached loaded specs."""
         with self._lock:
             self._loaded_specs.clear()
+            self._active_request_ids.clear()
+            self._in_flight_by_key.clear()
             self._supervisor.restart()
             self._started = True
 
@@ -100,6 +105,8 @@ class RuntimeManager:
         with self._lock:
             self._started = False
             self._loaded_specs.clear()
+            self._active_request_ids.clear()
+            self._in_flight_by_key.clear()
             self._supervisor.stop(graceful_timeout_s=graceful_timeout_s)
 
     def load_model(self, spec: ModelSpec, timeout_s: float | None = None) -> ModelStatus:
@@ -150,6 +157,37 @@ class RuntimeManager:
             timeout_s=timeout_s if timeout_s is not None else self._default_timeout_s,
         )
         return model_status_from_dict(msg.header["payload"]["status"])
+
+    def is_loaded(self, identity: ModelIdentity) -> bool:
+        """Return True if ``identity`` is currently tracked as loaded."""
+        with self._lock:
+            return identity.key in self._loaded_specs
+
+    def loaded_keys(self) -> list[str]:
+        """Return a snapshot list of loaded runtime instance keys."""
+        with self._lock:
+            return list(self._loaded_specs.keys())
+
+    def get_in_flight_count(self, identity: ModelIdentity) -> int:
+        """Return active parent-side in-flight request count for ``identity``."""
+        with self._lock:
+            return self._in_flight_by_key.get(identity.key, 0)
+
+    def get_hardware_capabilities(
+        self,
+        *,
+        device_index: int = 0,
+        probe_cuda: bool = False,
+        timeout_s: float = 10.0,
+    ) -> HardwareCapabilities:
+        """Query verified hardware and memory capabilities inside the worker process."""
+        client = self._require_client()
+        msg = client.call_sync(
+            IPCCommand.GET_HARDWARE_CAPABILITIES,
+            {"device_index": device_index, "probe_cuda": probe_cuda},
+            timeout_s=timeout_s,
+        )
+        return hardware_capabilities_from_dict(msg.header["payload"]["capabilities"])
 
     def _prepare_infer(
         self,
@@ -206,6 +244,7 @@ class RuntimeManager:
                 raise
 
             self._active_request_ids.add(request.request_id)
+            self._in_flight_by_key[key] = self._in_flight_by_key.get(key, 0) + 1
             self._counters.inc_accepted()
 
         payload: dict[str, object] = {
@@ -221,9 +260,15 @@ class RuntimeManager:
         }
         return admission_ns, payload
 
-    def _finalize_request_id(self, request_id: str) -> None:
+    def _finalize_request_id(self, request_id: str, model_key: str | None = None) -> None:
         with self._lock:
             self._active_request_ids.discard(request_id)
+            if model_key is not None:
+                rem = self._in_flight_by_key.get(model_key, 0) - 1
+                if rem <= 0:
+                    self._in_flight_by_key.pop(model_key, None)
+                else:
+                    self._in_flight_by_key[model_key] = rem
 
     def _build_inference_response(
         self,
@@ -261,10 +306,34 @@ class RuntimeManager:
             worker_pid=int(body["worker_pid"]) if body.get("worker_pid") is not None else None,
         )
 
+    def _make_completion_hook(
+        self,
+        request_id: str,
+        model_key: str,
+        external_cb: Callable[[], None] | None,
+    ) -> Callable[[], None]:
+        """Create an exactly-once thread-safe execution completion callback."""
+        fired = False
+        guard = threading.Lock()
+
+        def _done() -> None:
+            nonlocal fired
+            with guard:
+                if fired:
+                    return
+                fired = True
+            self._finalize_request_id(request_id, model_key)
+            if external_cb is not None:
+                external_cb()
+
+        return _done
+
     def infer(
         self,
         request: InferenceRequest,
         timeout_s: float | None = None,
+        *,
+        on_execution_complete: Callable[[], None] | None = None,
     ) -> InferenceResponse:
         """Submit an inference request synchronously with bounded backpressure."""
         client = self._require_client()
@@ -278,10 +347,18 @@ class RuntimeManager:
                 else self._default_timeout_s
             )
         )
+        done_hook = self._make_completion_hook(
+            request.request_id, request.model.key, on_execution_complete
+        )
         try:
-            msg_id, fut = client.submit(IPCCommand.INFER, payload, request.tensor.data)
+            msg_id, fut = client.submit(
+                IPCCommand.INFER,
+                payload,
+                request.tensor.data,
+                on_complete=done_hook,
+            )
         except EngineError as exc:
-            self._finalize_request_id(request.request_id)
+            done_hook()
             if exc.code in {EngineErrorCode.QUEUE_FULL, EngineErrorCode.WORKER_UNAVAILABLE}:
                 self._counters.rollback_accepted_to_rejected()
             else:
@@ -294,6 +371,8 @@ class RuntimeManager:
             self._counters.mark_succeeded()
             return response
         except TimeoutError as exc:
+            # If already dispatched, done_hook stays owned by WorkerClient until
+            # late worker completion or worker termination.
             client.cancel_pending(msg_id)
             self._counters.mark_timed_out()
             raise EngineError(
@@ -307,13 +386,13 @@ class RuntimeManager:
             else:
                 self._counters.mark_failed()
             raise
-        finally:
-            self._finalize_request_id(request.request_id)
 
     async def async_infer(
         self,
         request: InferenceRequest,
         timeout_s: float | None = None,
+        *,
+        on_execution_complete: Callable[[], None] | None = None,
     ) -> InferenceResponse:
         """Non-blocking inference API suitable for FastAPI async routes."""
         client = self._require_client()
@@ -327,14 +406,18 @@ class RuntimeManager:
                 else self._default_timeout_s
             )
         )
+        done_hook = self._make_completion_hook(
+            request.request_id, request.model.key, on_execution_complete
+        )
         try:
             msg_id, cf_fut = client.submit(
                 IPCCommand.INFER,
                 payload,
                 request.tensor.data,
+                on_complete=done_hook,
             )
         except EngineError as exc:
-            self._finalize_request_id(request.request_id)
+            done_hook()
             if exc.code in {EngineErrorCode.QUEUE_FULL, EngineErrorCode.WORKER_UNAVAILABLE}:
                 self._counters.rollback_accepted_to_rejected()
             else:
@@ -365,8 +448,6 @@ class RuntimeManager:
             else:
                 self._counters.mark_failed()
             raise
-        finally:
-            self._finalize_request_id(request.request_id)
 
     def health_check(self, timeout_s: float = 5.0) -> RuntimeHealth:
         """Inspect runtime, worker liveness, queue state, memory, and counters."""
@@ -419,6 +500,11 @@ class RuntimeManager:
                 ready_models=ready,
                 counters=self._counters.snapshot(loaded_models=loaded),
                 memory=mem,
+                device_hardware_identity=(
+                    str(body["device_hardware_identity"])
+                    if body.get("device_hardware_identity") is not None
+                    else None
+                ),
             )
         except EngineError as exc:
             return RuntimeHealth(
