@@ -3,8 +3,8 @@
 - **Hardware:** NVIDIA GeForce RTX 4060 Laptop GPU (8 GB VRAM), AMD Ryzen 7 7435HS, 24 GB RAM (WSL2 Ubuntu)
 - **Software:** Python 3.12, PyTorch `2.15.0+cu132`, CUDA `13.2`, `allow_tf32=False`
 - **Raw measurements (gitignored):** `benchmarks/results/phase-07/results.json`
-- **Script:** [bench_phase7_batching.py](file:///home/paaji/projects/InferGrid/scripts/bench_phase7_batching.py)
-- **Charts:** [docs/benchmarks/charts/phase-07/](file:///home/paaji/projects/InferGrid/docs/benchmarks/charts/phase-07/)
+- **Script:** [bench_phase7_batching.py](../../scripts/bench_phase7_batching.py)
+- **Charts:** [docs/benchmarks/charts/phase-07/](charts/phase-07/)
 
 ## ResNet-18 CUDA FP32 — Sequential vs Dynamic (`max_bs=32, delay=2ms`)
 
@@ -54,7 +54,66 @@
 
 ## Key Findings & Bottlenecks
 
-1. **Dynamic batching hurts `c=1`:** at single-client concurrency, waiting up to `max_queue_delay_ms=2ms` reduces throughput (`0.63×` R18, `0.79×` R50).
-2. **Pipelining effect:** on ResNet-50 at `c=32`, dynamic batching with `avgBS=8` (`334.0 sps`) exceeded single-stream pre-batched `bs=32` (`288.6 sps`) because `max_in_flight_batches=4` overlapped IPC/host prep with GPU execution.
-3. **Host-side IPC dominates small-batch overhead:** NVML GPU utilization only reached `27–58%` on FP32; binary serialization over pipes (`multiprocessing.Pipe`) and single-threaded Python packing remain the main non-GPU overhead before ONNX/TensorRT/shared-memory optimizations in later phases.
-4. **Best measured configurations:** ResNet-18 FP32 `max_bs=8, delay=1–2ms` balances low P99 (`53.8 ms`) and high throughput (`495.4 sps` at `c=16`, peaking at `559.9 sps` at `c=32`); ResNet-50 FP32 `max_bs=16, delay=2ms` (`avgBS=8`) reaches `334.0 sps` at `c=32`.
+1. **Dynamic batching hurts `c=1` due to queue delay timer:** at single-client concurrency, waiting up to `max_queue_delay_ms=2ms` reduces throughput (`0.63×` R18, `0.79×` R50). At `delay=0ms`, scheduler wait drops to `0.16–0.18 ms`.
+2. **Pipelining effect verified (controlled):** see the Phase 7.1 `max_in_flight_batches=1` vs `4` section below.
+3. **IPC serialization hypothesis *disproven* by direct timing:** measured parent↔worker binary `ipc_overhead_mean_ms` is only **`0.61–0.98 ms`** across all ResNet-18 and ResNet-50 CUDA FP32 runs (vs `4.6–20.8 ms` GPU `model_exec_ms`). The Phase 7 hypothesis that `multiprocessing.Pipe` serialization dominated runtime latency is **not supported** by direct stage profiling.
+4. **Best measured configurations:** ResNet-18 FP32 `max_bs=8, delay=1–2ms` balances low P99 (`53.8 ms`) and high throughput (`495.4 sps` at `c=16`, peaking at `559.9 sps` at `c=32`); ResNet-50 FP32 `max_bs=16, delay=2ms` (`avgBS=8`) reaches `334.0–353.0 sps` at `c=32`.
+
+---
+
+## Phase 7.1 Validation: Controlled Pipelining, Low-Concurrency Profile & Authenticated HTTP
+
+*Raw measurements (gitignored): `benchmarks/results/phase-07/http_and_pipeline.json` · Script: [bench_phase71_http_and_pipeline.py](../../scripts/bench_phase71_http_and_pipeline.py)*
+
+### Controlled Pipelining (`max_in_flight_batches=1` vs `4`, `delay=2ms`, `max_bs=16`)
+
+| Model | Concurrency | `in_flight=1` sps | `in_flight=4` sps | Δ Throughput | `if=1` P50 / P99 ms | `if=4` P50 / P99 ms | `if=1` qWait ms | `if=4` qWait ms | `ipc` ms | `exec` ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| ResNet-18 FP32 | 16 | 358.32 | 365.16 | +1.9% | 30.73 / 101.30 | 31.17 / 103.44 | 0.82 | 0.53 | 0.84–0.92 | 14.43–14.56 |
+| ResNet-18 FP32 | 32 | 509.55 | 498.48 | -2.2% | 57.45 / 63.82 | 53.45 / 100.88 | 24.47 | 3.31 | 0.92–0.98 | 11.85–11.88 |
+| ResNet-50 FP32 | 16 | 228.64 | 270.51 | **+18.3%** | 62.89 / 86.64 | 53.26 / 75.92 | 29.14 | 0.67 | 0.86–0.92 | 19.07–20.80 |
+| ResNet-50 FP32 | 32 | 272.40 | **352.98** | **+29.6%** | 95.31 / 138.47 | 86.65 / 93.60 | 69.38 | 0.88 | 0.87–0.92 | 15.01–19.64 |
+
+**Interpretation:** Pipelining (`max_in_flight_batches=4`) produced negligible throughput change on ResNet-18 (`-2.2%` to `+1.9%` in this run) while sharply lowering mean queue wait (`24.47 -> 3.31 ms` at `c=32`), and yielded a clear **`+18.3%` (`c=16`) to `+29.6%` (`c=32`)** throughput gain on ResNet-50 with lower P99 latency (`138.47 -> 93.60 ms`) by eliminating inter-batch host idle gaps (`qWait: 69.38 -> 0.88 ms`).
+
+### Low-Concurrency (`c=1`) Delay Sweep & Stage Timing Breakdown
+
+| Model | Mode | `delay_ms` | sps | P50 ms | P99 ms | Queue Wait ms | `ipc` ms | `h2d` ms | `model_exec` ms | `d2h` ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| ResNet-18 FP32 | seq | — | 140.93 | 6.98 | 8.16 | 1.06 | 0.62 | 0.29 | 4.61 | 0.13 |
+| ResNet-18 FP32 | dyn | 0.0 | 123.04 | 7.19 | 12.27 | 0.16 | 0.66 | 0.29 | 5.43 | 0.13 |
+| ResNet-18 FP32 | dyn | 1.0 | 95.16 | 10.34 | 13.22 | 1.43 | 0.61 | 0.32 | 5.82 | 0.13 |
+| ResNet-18 FP32 | dyn | 2.0 | 97.63 | 10.11 | 13.33 | 2.42 | 0.61 | 0.30 | 5.26 | 0.11 |
+| ResNet-50 FP32 | seq | — | 67.96 | 13.66 | 23.41 | 0.95 | 0.63 | 0.27 | 12.33 | 0.15 |
+| ResNet-50 FP32 | dyn | 0.0 | 50.91 | 18.08 | 33.64 | 0.18 | 0.75 | 0.33 | 16.21 | 0.16 |
+| ResNet-50 FP32 | dyn | 1.0 | 46.07 | 20.55 | 32.24 | 1.42 | 0.69 | 0.33 | 17.59 | 0.15 |
+| ResNet-50 FP32 | dyn | 2.0 | 45.43 | 21.29 | 32.08 | 2.52 | 0.84 | 0.38 | 15.40 | 0.20 |
+
+### Authenticated HTTP End-to-End Benchmarks (Uvicorn + JWT + PostgreSQL 16 + Redis 7 + Deployment Routing)
+
+*Isolated benchmark rate limit `rate_limit_inference_per_min=100000`; production defaults unchanged. Client pre-encoded JSON payloads (`150,528` floats/image); client JSON encode measured separately (`94.4–109.8 ms`/req).*
+
+| Model | Concurrency | Seq rps | Dyn rps | Δ rps | Seq P50 / P99 ms | Dyn P50 / P99 ms | Dyn avgBS | Batched Reqs | Errors / Rej | Top-1 Agree | Max Err |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| ResNet-18 FP32 | 1 | 9.38 | 9.61 | +2.5% | 100.0 / 131.0 | 102.6 / 110.5 | 1.00 | 0 / 16 | 0 / 0 | 1.00 | `0.0` |
+| ResNet-18 FP32 | 4 | 10.39 | 10.71 | +3.1% | 346.6 / 514.4 | 348.6 / 559.5 | 1.13 | 2 / 16 | 0 / 0 | 1.00 | `9.54e-07` |
+| ResNet-18 FP32 | 8 | 10.08 | 10.05 | -0.3% | 672.5 / 1215.9 | 724.6 / 1007.9 | 1.00 | 0 / 16 | 0 / 0 | 1.00 | `0.0` |
+| ResNet-18 FP32 | 16 | 10.11 | 10.32 | +2.1% | 1468.8 / 2670.0 | 1393.8 / 2529.5 | 1.25 | 8 / 32 | 0 / 0 | 1.00 | `9.54e-07` |
+| ResNet-18 FP32 | 32 | 9.28 | 9.99 | +7.7% | 2673.3 / 6865.3 | 2291.3 / 6359.3 | 1.09 | 6 / 64 | 0 / 0 | 1.00 | `9.54e-07` |
+| ResNet-50 FP32 | 1 | 7.53 | 7.39 | -1.9% | 131.3 / 135.4 | 131.5 / 154.5 | 1.00 | 0 / 12 | 0 / 0 | 1.00 | `0.0` |
+| ResNet-50 FP32 | 4 | 10.42 | 9.53 | -8.5% | 364.0 / 514.4 | 423.6 / 551.4 | 1.33 | 4 / 12 | 0 / 0 | 1.00 | `7.15e-07` |
+| ResNet-50 FP32 | 8 | 9.89 | 10.35 | +4.7% | 669.5 / 1313.8 | 639.8 / 1164.9 | 1.13 | 2 / 16 | 0 / 0 | 1.00 | `7.15e-07` |
+| ResNet-50 FP32 | 16 | 10.07 | 10.29 | +2.2% | 1450.6 / 2457.5 | 1351.5 / 2788.4 | 1.06 | 2 / 32 | 0 / 0 | 1.00 | `4.77e-07` |
+| ResNet-50 FP32 | 32 | 9.74 | 9.73 | -0.1% | 2866.9 / 4900.8 | 2271.9 / 4872.1 | 1.21 | 10 / 48 | 0 / 0 | 1.00 | `7.15e-07` |
+
+**Verified Scheduler Entry:** `GET /api/v1/runtime/status` reported `scheduler_total_batches` increasing continuously from `20` to `255` across HTTP dynamic runs, with multi-request batching observed (`batched_requests_count` up to `8/32` on R18 `c=16` and `10/48` on R50 `c=32`), `0` errors, `0` rejections, and `100.0%` Top-1 agreement.
+
+### Measured Findings vs Profiling Hypotheses
+
+- **Measured (not assumed):**
+  1. Direct runtime IPC overhead (`ipc_overhead_mean_ms`) is **`0.61–0.98 ms`** — NOT the dominant runtime bottleneck.
+  2. Authenticated HTTP throughput for `150,528`-float JSON payloads caps at **`~9.3–10.7 rps`** identically across **both** ResNet-18 and ResNet-50 and **both** sequential and dynamic modes (`~95–105 ms`/req). Client JSON encoding alone measured **`94.4–109.8 ms`/req**.
+  3. Because requests arrive at the scheduler spaced apart by event-loop request handling, `max_queue_delay_ms=2.0 ms` rarely observes multiple simultaneous requests (`avgBS=1.00–1.33`).
+  4. Pipelining (`max_in_flight_batches=4`) measurably improves ResNet-50 dynamic throughput by **`+18.3%` to `+29.6%`** and cuts queue wait from `69.4 ms` to `0.88 ms`.
+- **Remaining hypothesis (requires future `cProfile` / `py-spy` + binary HTTP transport experiment):**
+  - Moving the HTTP inference endpoint from JSON float arrays (`list[float]`) to raw binary octet-stream / multipart tensor upload should remove the `~95 ms`/req parsing/validation ceiling on the asyncio event loop and allow real HTTP traffic to realize the `4–5×` runtime batching speedup measured directly on `RuntimeManager`.

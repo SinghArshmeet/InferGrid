@@ -740,3 +740,177 @@ async def test_poison_pill_head_per_key_limit_and_backend_error() -> None:
         assert sched_fail.metrics().outstanding_requests == 0
     finally:
         await sched_fail.shutdown()
+
+
+async def test_phase71_timeout_isolation_deployment_replacement_and_overload() -> None:
+    """Covers single-caller timeout isolation, deployment replacement isolation,
+    sustained overload memory bounds, and exact single terminal outcome per request.
+    """
+    clock = _FakeClock()
+    observed: list[tuple[str, int]] = []
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def _tracked_exec(
+        batch_req: InferenceRequest,
+        spec: ModelSpec,
+        _timeout_s: float | None,
+    ) -> InferenceResponse:
+        bs = batch_req.tensor.shape[0]
+        observed.append((batch_req.model.key, bs))
+        if batch_req.model.instance_id == "dep-v1":
+            started.set()
+            await gate.wait()
+        raw = struct.pack(f"<{bs * 4}f", *([float(bs)] * (bs * 4)))
+        return InferenceResponse(
+            request_id=batch_req.request_id,
+            model=batch_req.model,
+            backend="pytorch",
+            device="cpu",
+            precision=PrecisionKind.FP32,
+            output=TensorPayload(name="output", shape=(bs, 4), dtype=TensorDType.FLOAT32, data=raw),
+            timing=InferenceTiming(admission_timestamp_ns=clock(), model_exec_ms=0.5),
+        )
+
+    v1_spec = _make_spec(version="1.0.0", instance_id="dep-v1")
+    v2_spec = _make_spec(version="2.0.0", instance_id="dep-v2")
+    sched = DynamicBatchScheduler(
+        BatchingConfig(
+            enabled=True,
+            max_batch_size=4,
+            preferred_batch_sizes=(2,),
+            max_queue_delay_ms=10.0,
+            max_queue_requests=4,
+            max_queue_tensor_bytes=1024,
+        ),
+        _tracked_exec,
+        clock_ns=clock,
+    )
+    sched.start()
+    leases = {"fast_to": 0, "slow_ok": 0, "v2": 0}
+    try:
+        # 1. Timeout of ONE caller during shared batch leaves sibling succeeding + lease held.
+        t_to = asyncio.create_task(
+            sched.submit(
+                _make_req("to-1", v1_spec),
+                v1_spec,
+                timeout_s=0.05,
+                on_execution_complete=lambda: leases.__setitem__("fast_to", leases["fast_to"] + 1),
+            )
+        )
+        t_ok = asyncio.create_task(
+            sched.submit(
+                _make_req("ok-1", v1_spec),
+                v1_spec,
+                timeout_s=5.0,
+                on_execution_complete=lambda: leases.__setitem__("slow_ok", leases["slow_ok"] + 1),
+            )
+        )
+        await started.wait()
+        with pytest.raises(EngineError) as exc_to:
+            await t_to
+        assert exc_to.value.code is EngineErrorCode.REQUEST_TIMEOUT
+        assert leases["fast_to"] == 0  # lease retained until shared worker batch completes!
+
+        # 2. Deployment replacement while v1 is executing: v2 runs strictly on v2's slot.
+        t_v2 = asyncio.create_task(
+            sched.submit(
+                _make_req("v2-1", v2_spec),
+                v2_spec,
+                on_execution_complete=lambda: leases.__setitem__("v2", leases["v2"] + 1),
+            )
+        )
+        await asyncio.sleep(0)
+        clock.advance_ms(11.0)
+        sched.notify()
+        r_v2 = await t_v2
+        assert r_v2.model.instance_id == "dep-v2"
+        assert leases["v2"] == 1
+
+        gate.set()
+        r_ok = await t_ok
+        await asyncio.sleep(0)
+        assert r_ok.request_id == "ok-1"
+        assert r_ok.model.instance_id == "dep-v1"
+        assert leases == {"fast_to": 1, "slow_ok": 1, "v2": 1}
+
+        assert ("tiny_conv:1.0.0#dep-v1", 2) in observed
+        assert ("tiny_conv:2.0.0#dep-v2", 1) in observed
+
+        m = sched.metrics()
+        terminal = (
+            m.completed_requests + m.failed_requests + m.cancelled_requests + m.timed_out_requests
+        )
+        assert m.submitted_requests == terminal == 3
+        assert m.outstanding_requests == 0
+    finally:
+        await sched.shutdown()
+
+    # 3. Sustained overload: bounded queue caps reject excess cleanly & conserve counters.
+    overload_gate = asyncio.Event()
+    overload_started = asyncio.Event()
+
+    async def _slow_exec(
+        batch_req: InferenceRequest,
+        _spec: ModelSpec,
+        _timeout_s: float | None,
+    ) -> InferenceResponse:
+        bs = batch_req.tensor.shape[0]
+        overload_started.set()
+        await overload_gate.wait()
+        raw = struct.pack(f"<{bs * 4}f", *([0.0] * (bs * 4)))
+        return InferenceResponse(
+            request_id=batch_req.request_id,
+            model=batch_req.model,
+            backend="pytorch",
+            device="cpu",
+            precision=PrecisionKind.FP32,
+            output=TensorPayload(name="output", shape=(bs, 4), dtype=TensorDType.FLOAT32, data=raw),
+            timing=InferenceTiming(admission_timestamp_ns=clock(), model_exec_ms=0.2),
+        )
+
+    ol_spec = _make_spec(instance_id="ol")
+    ol_sched = DynamicBatchScheduler(
+        BatchingConfig(
+            enabled=True,
+            max_batch_size=2,
+            preferred_batch_sizes=(2,),
+            max_queue_delay_ms=100.0,
+            max_queue_requests=2,
+            max_queue_tensor_bytes=1024,
+            max_in_flight_batches=1,
+        ),
+        _slow_exec,
+        clock_ns=clock,
+    )
+    ol_sched.start()
+    try:
+        # Fill in-flight batch (2) + queue (2), then burst 10 excess requests.
+        inflight = [
+            asyncio.create_task(ol_sched.submit(_make_req(f"i-{i}", ol_spec), ol_spec))
+            for i in range(2)
+        ]
+        await overload_started.wait()
+        queued = [
+            asyncio.create_task(ol_sched.submit(_make_req(f"q-{i}", ol_spec), ol_spec))
+            for i in range(2)
+        ]
+        await asyncio.sleep(0)
+        excess = await asyncio.gather(
+            *[ol_sched.submit(_make_req(f"x-{i}", ol_spec), ol_spec) for i in range(10)],
+            return_exceptions=True,
+        )
+        assert all(
+            isinstance(e, EngineError) and e.code is EngineErrorCode.QUEUE_FULL for e in excess
+        )
+        assert ol_sched.metrics().queued_requests == 2
+        assert ol_sched.metrics().queued_tensor_bytes == 2 * 48
+        overload_gate.set()
+        await asyncio.gather(*inflight, *queued)
+        mm = ol_sched.metrics()
+        assert mm.completed_requests == 4
+        assert mm.rejected_requests == 10
+        assert mm.submitted_requests == 4
+        assert mm.outstanding_requests == 0
+    finally:
+        await ol_sched.shutdown()

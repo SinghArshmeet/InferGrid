@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import signal
 import struct
 from typing import Any
 from uuid import uuid4
@@ -190,3 +192,85 @@ async def test_cuda_worker_dynamic_batching_resnet_and_fp16_guard() -> None:
         if rt_bat.batch_scheduler is not None:
             await rt_bat.batch_scheduler.shutdown()
         rt_bat.shutdown()
+
+
+async def test_cpu_worker_crash_during_aggregate_batch_releases_leases() -> None:
+    spec = _tiny_spec(device=DeviceKind.CPU, instance_id="p71-crash")
+    rt = RuntimeManager(
+        batching_config=BatchingConfig(
+            enabled=True,
+            max_batch_size=2,
+            preferred_batch_sizes=(2,),
+            max_queue_delay_ms=100.0,
+        )
+    )
+    rt.start()
+    hooks = [0, 0]
+    try:
+        rt.load_model(spec)
+        pid = rt.health_check().worker_pid
+        assert pid is not None
+        orig_direct = rt._async_infer_direct
+        killed_once = False
+
+        async def _kill_during_dispatch(
+            batch_req: InferenceRequest,
+            timeout_s: float | None = None,
+            *,
+            on_execution_complete: Any = None,
+        ) -> Any:
+            nonlocal killed_once
+            if not killed_once and batch_req.tensor.shape[0] == 2:
+                killed_once = True
+                task = asyncio.create_task(
+                    orig_direct(
+                        batch_req,
+                        timeout_s=timeout_s,
+                        on_execution_complete=on_execution_complete,
+                    )
+                )
+                await asyncio.sleep(0)
+                os.kill(pid, signal.SIGKILL)
+                return await task
+            return await orig_direct(
+                batch_req,
+                timeout_s=timeout_s,
+                on_execution_complete=on_execution_complete,
+            )
+
+        rt._async_infer_direct = _kill_during_dispatch  # type: ignore[method-assign]
+        t1 = asyncio.create_task(
+            rt.async_infer(
+                _sample_req("c1", spec, seed=1),
+                on_execution_complete=lambda: hooks.__setitem__(0, hooks[0] + 1),
+            )
+        )
+        t2 = asyncio.create_task(
+            rt.async_infer(
+                _sample_req("c2", spec, seed=2),
+                on_execution_complete=lambda: hooks.__setitem__(1, hooks[1] + 1),
+            )
+        )
+        results = await asyncio.gather(t1, t2, return_exceptions=True)
+        assert killed_once is True
+        assert all(
+            isinstance(r, EngineError)
+            and r.code
+            in {EngineErrorCode.WORKER_UNAVAILABLE, EngineErrorCode.SCHEDULER_UNAVAILABLE}
+            for r in results
+        )
+        assert hooks == [1, 1]
+        metrics = rt.get_batch_scheduler_metrics()
+        assert metrics is not None
+        assert metrics.outstanding_requests == 0
+
+        # Restore dispatcher, restart worker, and verify clean serving recovery.
+        rt._async_infer_direct = orig_direct  # type: ignore[method-assign]
+        rt.restart_worker()
+        rt.load_model(spec)
+        ok = await rt.async_infer(_sample_req("after-crash", spec, seed=3))
+        assert ok.output.shape == (1, 10)
+    finally:
+        if rt.batch_scheduler is not None:
+            await rt.batch_scheduler.shutdown()
+        rt.shutdown()
