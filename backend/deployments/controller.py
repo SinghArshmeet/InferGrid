@@ -388,11 +388,13 @@ class DeploymentController:
                     actor=actor,
                     correlation_id=correlation_id,
                     device_identity=verified_hw_id,
+                    backend_version=caps.backend_version,
                     validated_batch_sizes=validated_batches,
                     metadata={
                         "estimated_required_mib": est_mib,
                         "effective_available_mib": admission.effective_available_mib,
                         "hardware_identity": verified_hw_id,
+                        "backend_version": caps.backend_version,
                     },
                 )
 

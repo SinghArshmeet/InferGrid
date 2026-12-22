@@ -245,6 +245,7 @@ class DeploymentRepository:
         clear_failure: bool = False,
         validated_batch_sizes: list[int] | None = None,
         device_identity: str | None = None,
+        backend_version: str | None = None,
         increment_retry: bool = False,
         reset_retry: bool = False,
         mark_health_check: bool = False,
@@ -272,6 +273,8 @@ class DeploymentRepository:
             row.validated_batch_sizes = sorted(set(validated_batch_sizes))
         if device_identity is not None:
             row.device_identity = device_identity
+        if backend_version is not None:
+            row.backend_version = backend_version
         if increment_retry:
             row.retry_count += 1
         if reset_retry:
