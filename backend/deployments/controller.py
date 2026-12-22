@@ -153,9 +153,18 @@ class DeploymentController:
         self._admission = admission if admission is not None else ResourceAdmissionController()
         self._op_semaphore = asyncio.Semaphore(max_concurrent_operations)
         self._activation_lock = asyncio.Lock()
+        # Strict acyclic lock order: reconciler._lock -> _activation_lock -> _runtime_ownership_lock
+        # No database transaction is ever held while executing GPU loads under this lock.
+        self._runtime_ownership_lock = asyncio.Lock()
         self._tasks: dict[UUID, asyncio.Task[None]] = {}
         self._task_deployments: dict[UUID, UUID] = {}
+        self._active_dep_counts: dict[UUID, int] = {}
         self._shutting_down = False
+
+    @property
+    def runtime_ownership_lock(self) -> asyncio.Lock:
+        """Shared ownership lock coordinating load, activate, unload, and stale cleanup."""
+        return self._runtime_ownership_lock
 
     @property
     def active_operation_ids(self) -> frozenset[UUID]:
@@ -164,8 +173,20 @@ class DeploymentController:
 
     @property
     def active_deployment_ids(self) -> frozenset[UUID]:
-        """Snapshot of deployment IDs with live in-flight controller operations."""
-        return frozenset(self._task_deployments.values())
+        """Snapshot of deployment IDs with live scheduled or direct controller operations."""
+        return frozenset(self._task_deployments.values()) | frozenset(
+            self._active_dep_counts.keys()
+        )
+
+    def _begin_direct_ownership(self, deployment_id: UUID) -> None:
+        self._active_dep_counts[deployment_id] = self._active_dep_counts.get(deployment_id, 0) + 1
+
+    def _end_direct_ownership(self, deployment_id: UUID) -> None:
+        rem = self._active_dep_counts.get(deployment_id, 0) - 1
+        if rem <= 0:
+            self._active_dep_counts.pop(deployment_id, None)
+        else:
+            self._active_dep_counts[deployment_id] = rem
 
     @property
     def admission(self) -> ResourceAdmissionController:
@@ -354,6 +375,7 @@ class DeploymentController:
         version_str = ""
         instance_id = str(deployment_id)
 
+        self._begin_direct_ownership(deployment_id)
         try:
             # 1. Mark VALIDATING & load persisted deployment metadata (short DB tx).
             async with session_scope(self._session_factory) as session:
@@ -467,23 +489,52 @@ class DeploymentController:
                     },
                 )
 
-            # 5. Load & warm inside isolated worker (NO DB transaction open!).
+            # 5. Load & warm inside isolated worker under runtime_ownership_lock
+            #    (NO DB transaction open during GPU load/warm-up!).
             rt = self._require_runtime()
             loaded_identity = spec.identity
-            try:
-                status = await asyncio.to_thread(rt.load_model, spec)
-            except EngineError as exc:
-                raise DeploymentError(
-                    DeploymentErrorCode.LOAD_FAILED,
-                    f"Worker failed to load deployment: {exc.message}",
-                    retryable=exc.retryable,
-                ) from exc
+            async with self._runtime_ownership_lock:
+                try:
+                    status = await asyncio.to_thread(rt.load_model, spec)
+                except EngineError as exc:
+                    raise DeploymentError(
+                        DeploymentErrorCode.LOAD_FAILED,
+                        f"Worker failed to load deployment: {exc.message}",
+                        retryable=exc.retryable,
+                    ) from exc
 
-            loaded_into_worker = True
-            if status.state is not ModelLifecycleState.READY:
-                raise DeploymentError(
-                    DeploymentErrorCode.LOAD_FAILED,
-                    f"Deployment failed to reach READY state (got '{status.state.value}').",
+                loaded_into_worker = True
+                if status.state is not ModelLifecycleState.READY:
+                    raise DeploymentError(
+                        DeploymentErrorCode.LOAD_FAILED,
+                        f"Deployment failed to reach READY state (got '{status.state.value}').",
+                    )
+
+                prov = LoadedModelProvenance(
+                    model_id=model.id,
+                    normalized_name=model.normalized_name,
+                    version_id=version.id,
+                    version=version.version,
+                    artifact_id=artifact.id,
+                    artifact_sha256=artifact.sha256_digest,
+                    device=dep.device_type,
+                    precision=dep.precision,
+                    validation_snapshot=spec.validation_snapshot,
+                    deployment_id=deployment_id,
+                    instance_id=instance_id,
+                    backend=dep.backend,
+                    device_hardware_identity=verified_hw_id,
+                )
+                self._gateway.register_loaded_provenance(prov)
+                prov_registered = True
+
+                await self._router.register_ready(
+                    deployment_id=deployment_id,
+                    model_id=model.id,
+                    version=version.version,
+                    runtime_instance_id=instance_id,
+                    accepting=True,
+                    activation_generation=dep.generation,
                 )
 
             # Transition LOADING -> WARMING -> READY for faithful lifecycle audit trail.
@@ -512,33 +563,6 @@ class DeploymentController:
                     },
                 )
 
-            prov = LoadedModelProvenance(
-                model_id=model.id,
-                normalized_name=model.normalized_name,
-                version_id=version.id,
-                version=version.version,
-                artifact_id=artifact.id,
-                artifact_sha256=artifact.sha256_digest,
-                device=dep.device_type,
-                precision=dep.precision,
-                validation_snapshot=spec.validation_snapshot,
-                deployment_id=deployment_id,
-                instance_id=instance_id,
-                backend=dep.backend,
-                device_hardware_identity=verified_hw_id,
-            )
-            self._gateway.register_loaded_provenance(prov)
-            prov_registered = True
-
-            await self._router.register_ready(
-                deployment_id=deployment_id,
-                model_id=model.id,
-                version=version.version,
-                runtime_instance_id=instance_id,
-                accepting=True,
-                activation_generation=dep.generation,
-            )
-
             # 6. Activate atomically if requested.
             if auto_activate:
                 act_res = await self.activate_deployment(
@@ -560,23 +584,24 @@ class DeploymentController:
         except Exception as exc:
             # Release partial worker resources on failure before activation (verified).
             partial_cleanup_failed = False
-            if loaded_into_worker and loaded_identity is not None:
-                rt_opt = self._gateway.runtime
-                if rt_opt is not None:
-                    outcome, err_info = await verify_unload_model(rt_opt, loaded_identity)
-                    if outcome == "failed":
-                        partial_cleanup_failed = True
-                        logger.warning(
-                            "deployment_partial_cleanup_failed",
-                            deployment_id=str(deployment_id),
-                            error_info=err_info,
+            async with self._runtime_ownership_lock:
+                if loaded_into_worker and loaded_identity is not None:
+                    rt_opt = self._gateway.runtime
+                    if rt_opt is not None:
+                        outcome, err_info = await verify_unload_model(rt_opt, loaded_identity)
+                        if outcome == "failed":
+                            partial_cleanup_failed = True
+                            logger.warning(
+                                "deployment_partial_cleanup_failed",
+                                deployment_id=str(deployment_id),
+                                error_info=err_info,
+                            )
+                if not partial_cleanup_failed:
+                    if prov_registered and model_name and version_str:
+                        self._gateway.remove_provenance(
+                            model_name, version_str, instance_id=instance_id
                         )
-            if not partial_cleanup_failed:
-                if prov_registered and model_name and version_str:
-                    self._gateway.remove_provenance(
-                        model_name, version_str, instance_id=instance_id
-                    )
-                await self._router.unregister(deployment_id)
+                    await self._router.unregister(deployment_id)
 
             code = (
                 exc.code.value
@@ -602,6 +627,7 @@ class DeploymentController:
                     )
             raise
         finally:
+            self._end_direct_ownership(deployment_id)
             await self._admission.release(reservation_id)
 
     async def activate_deployment(
@@ -653,11 +679,12 @@ class DeploymentController:
 
             # Linearization point 2: swap coherent in-memory route immediately after commit.
             try:
-                await self._router.swap_active_route(
-                    model_id=dep.model_id,
-                    new_deployment_id=deployment_id,
-                    activation_generation=route.activation_generation,
-                )
+                async with self._runtime_ownership_lock:
+                    await self._router.swap_active_route(
+                        model_id=dep.model_id,
+                        new_deployment_id=deployment_id,
+                        activation_generation=route.activation_generation,
+                    )
             except Exception as exc:
                 # Compensation: mark newly committed route's deployment DEGRADED so reconciler
                 # or operator clearly observes DB/memory divergence.
@@ -768,54 +795,62 @@ class DeploymentController:
 
         async with session_scope(self._session_factory) as session:
             dep = await DeploymentRepository(session).get_deployment(deployment_id)
+        unload_failed: tuple[str, str] | None = None
         if dep is not None:
             ident = _runtime_identity_from_key(dep.runtime_instance_key)
             rt = self._gateway.runtime
-            outcome: str
-            err_info: tuple[str, str] | None
-            if rt is None:
-                outcome, err_info = (
-                    "failed",
-                    ("worker_unavailable", "Inference runtime is unavailable during unload."),
-                )
-            else:
-                outcome, err_info = await verify_unload_model(rt, ident)
-
-            if outcome == "failed":
-                err_code, err_msg = err_info or ("unload_failed", "Verified model unload failed.")
-                logger.warning(
-                    "deployment_unload_failed",
-                    deployment_id=str(deployment_id),
-                    error_code=err_code,
-                    error_reason=err_msg,
-                )
-                # Preserve provenance & router slot (draining=True, accepting=False)
-                # so no new requests are admitted and reconciliation can safely retry.
-                async with session_scope(self._session_factory) as session:
-                    await DeploymentRepository(session).transition_state(
-                        deployment_id,
-                        new_observed_state=DeploymentState.DEGRADED,
-                        desired_state=DeploymentState.STOPPED if mark_stopped_desired else None,
-                        event_type="deployment.unload_failed",
-                        actor=actor,
-                        correlation_id=correlation_id,
-                        failure_code=err_code,
-                        failure_reason=err_msg,
+            async with self._runtime_ownership_lock:
+                outcome: str
+                err_info: tuple[str, str] | None
+                if rt is None:
+                    outcome, err_info = (
+                        "failed",
+                        ("worker_unavailable", "Inference runtime is unavailable during unload."),
                     )
-                return False
+                else:
+                    outcome, err_info = await verify_unload_model(rt, ident)
 
-            self._gateway.remove_provenance(
-                ident.model_id,
-                ident.version,
-                instance_id=ident.instance_id,
+                if outcome == "failed":
+                    unload_failed = err_info or ("unload_failed", "Verified model unload failed.")
+                else:
+                    self._gateway.remove_provenance(
+                        ident.model_id,
+                        ident.version,
+                        instance_id=ident.instance_id,
+                    )
+                    if outcome == "already_absent":
+                        logger.info(
+                            "deployment_unload_already_absent",
+                            deployment_id=str(deployment_id),
+                            runtime_key=dep.runtime_instance_key,
+                        )
+                    await self._router.unregister(deployment_id)
+        else:
+            async with self._runtime_ownership_lock:
+                await self._router.unregister(deployment_id)
+
+        if unload_failed is not None:
+            err_code, err_msg = unload_failed
+            logger.warning(
+                "deployment_unload_failed",
+                deployment_id=str(deployment_id),
+                error_code=err_code,
+                error_reason=err_msg,
             )
-            if outcome == "already_absent":
-                logger.info(
-                    "deployment_unload_already_absent",
-                    deployment_id=str(deployment_id),
-                    runtime_key=dep.runtime_instance_key,
+            # Preserve provenance & router slot (draining=True, accepting=False)
+            # so no new requests are admitted and reconciliation can safely retry.
+            async with session_scope(self._session_factory) as session:
+                await DeploymentRepository(session).transition_state(
+                    deployment_id,
+                    new_observed_state=DeploymentState.DEGRADED,
+                    desired_state=DeploymentState.STOPPED if mark_stopped_desired else None,
+                    event_type="deployment.unload_failed",
+                    actor=actor,
+                    correlation_id=correlation_id,
+                    failure_code=err_code,
+                    failure_reason=err_msg,
                 )
-        await self._router.unregister(deployment_id)
+            return False
 
         async with session_scope(self._session_factory) as session:
             await DeploymentRepository(session).transition_state(

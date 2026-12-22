@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -96,35 +97,93 @@ class DeploymentReconciler:
             # Re-snapshot live deployment IDs after DB query to guard concurrent create/deploy.
             active_dep_ids = active_dep_ids | self._controller.active_deployment_ids
 
-            # 2. Verify-unload stale runtime instances not in the complete desired set.
+            # 2. Verify-unload stale runtime instances under runtime_ownership_lock,
+            #    re-checking live ownership, execution leases, and current DB desired state
+            #    so a deployment loaded/activated after Step 1 can never be unloaded as stale.
             desired_keys = {d.runtime_instance_key for d in desired}
             stale_removed = 0
             stale_unload_failed = 0
+            stale_skipped_live = 0
             for key in list(rt.loaded_keys()):
                 if key in desired_keys:
                     continue
                 ident = _runtime_identity_from_key(key)
-                if ident.instance_id is not None and any(
-                    str(dep_id) == ident.instance_id for dep_id in active_dep_ids
-                ):
-                    # Skip instances belonging to currently executing controller operations.
-                    continue
-                outcome, err_info = await verify_unload_model(rt, ident)
-                if outcome in {"unloaded", "already_absent"}:
-                    if outcome == "unloaded":
-                        stale_removed += 1
-                    self._controller._gateway.remove_provenance(
-                        ident.model_id,
-                        ident.version,
-                        instance_id=ident.instance_id,
-                    )
-                else:
-                    stale_unload_failed += 1
-                    logger.warning(
-                        "reconciliation_stale_unload_failed",
-                        runtime_key=key,
-                        error_info=err_info,
-                    )
+                async with self._controller.runtime_ownership_lock:
+                    if not rt.is_loaded(ident):
+                        continue
+
+                    cand_dep_id: UUID | None = None
+                    if ident.instance_id is not None:
+                        with contextlib.suppress(ValueError):
+                            cand_dep_id = UUID(ident.instance_id)
+
+                    # Guard 1: active scheduled or direct controller operation owns this instance.
+                    if cand_dep_id is not None and (
+                        cand_dep_id in self._controller.active_deployment_ids
+                    ):
+                        stale_skipped_live += 1
+                        continue
+
+                    # Guard 2: live accepting router slot or active worker execution lease.
+                    if cand_dep_id is not None:
+                        (
+                            reg,
+                            accepting,
+                            _draining,
+                            exec_in_flight,
+                            _ok,
+                            _gen,
+                        ) = await self._controller.router.get_slot_stats(cand_dep_id)
+                        if (reg and accepting) or exec_in_flight > 0:
+                            stale_skipped_live += 1
+                            continue
+
+                    # Guard 3: runtime-tracked in-flight execution (covers direct engine calls).
+                    get_in_flight = getattr(rt, "get_in_flight_count", None)
+                    if callable(get_in_flight) and int(get_in_flight(ident)) > 0:
+                        stale_skipped_live += 1
+                        continue
+
+                    # Guard 4: authoritative DB PK re-check closes the stale-inventory window.
+                    if cand_dep_id is not None:
+                        try:
+                            async with session_scope(self._session_factory) as session:
+                                fresh = await DeploymentRepository(session).get_deployment(
+                                    cand_dep_id
+                                )
+                        except Exception as exc:
+                            logger.warning(
+                                "reconciliation_stale_recheck_failed",
+                                runtime_key=key,
+                                error=str(exc),
+                            )
+                            stale_skipped_live += 1
+                            continue
+                        if fresh is not None and fresh.desired_state in {
+                            DeploymentState.ACTIVE,
+                            DeploymentState.READY,
+                        }:
+                            stale_skipped_live += 1
+                            continue
+
+                    outcome, err_info = await verify_unload_model(rt, ident)
+                    if outcome in {"unloaded", "already_absent"}:
+                        if outcome == "unloaded":
+                            stale_removed += 1
+                        self._controller._gateway.remove_provenance(
+                            ident.model_id,
+                            ident.version,
+                            instance_id=ident.instance_id,
+                        )
+                        if cand_dep_id is not None:
+                            await self._controller.router.unregister(cand_dep_id)
+                    else:
+                        stale_unload_failed += 1
+                        logger.warning(
+                            "reconciliation_stale_unload_failed",
+                            runtime_key=key,
+                            error_info=err_info,
+                        )
 
             # 3. Reload missing/unhealthy desired deployments deterministically with bounded retry.
             recovered = 0
@@ -139,21 +198,22 @@ class DeploymentReconciler:
                 cfg = DeploymentConfig.from_dict(dep.deployment_config)
                 ident = _runtime_identity_from_key(dep.runtime_instance_key)
                 if rt.is_loaded(ident):
-                    await self._controller.refresh_validation_snapshot(deployment_id=dep.id)
-                    await self._controller.router.register_ready(
-                        deployment_id=dep.id,
-                        model_id=dep.model_id,
-                        version=ident.version,
-                        runtime_instance_id=ident.instance_id or str(dep.id),
-                        accepting=True,
-                        activation_generation=dep.generation,
-                    )
-                    if dep.desired_state is DeploymentState.ACTIVE:
-                        await self._controller.router.swap_active_route(
+                    async with self._controller.runtime_ownership_lock:
+                        await self._controller.refresh_validation_snapshot(deployment_id=dep.id)
+                        await self._controller.router.register_ready(
+                            deployment_id=dep.id,
                             model_id=dep.model_id,
-                            new_deployment_id=dep.id,
+                            version=ident.version,
+                            runtime_instance_id=ident.instance_id or str(dep.id),
+                            accepting=True,
                             activation_generation=dep.generation,
                         )
+                        if dep.desired_state is DeploymentState.ACTIVE:
+                            await self._controller.router.swap_active_route(
+                                model_id=dep.model_id,
+                                new_deployment_id=dep.id,
+                                activation_generation=dep.generation,
+                            )
                     continue
 
                 if dep.retry_count >= cfg.max_retries:
@@ -195,6 +255,7 @@ class DeploymentReconciler:
                 "interrupted_operations_failed": interrupted,
                 "stale_instances_removed": stale_removed,
                 "stale_unload_failed": stale_unload_failed,
+                "stale_skipped_live": stale_skipped_live,
                 "desired_count": len(desired),
                 "recovered": recovered,
                 "failed": failed,
