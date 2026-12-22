@@ -11,12 +11,25 @@ from fastapi.middleware.cors import CORSMiddleware
 from backend.api.errors import register_exception_handlers
 from backend.api.middleware import RequestCorrelationMiddleware, RequestSizeLimitMiddleware
 from backend.api.routes import api_router, system_router
-from backend.api.routes_v1 import api_keys, auth, inference, models, runtime, versions
+from backend.api.routes_v1 import (
+    api_keys,
+    auth,
+    deployments,
+    inference,
+    models,
+    runtime,
+    versions,
+)
 from backend.api.schemas import ComponentStatus
 from backend.core.config import Settings, get_settings
 from backend.core.logging import configure_logging, get_logger
 from backend.database.configuration import DatabaseSettings
 from backend.database.session import create_engine_from_settings, create_session_factory
+from backend.deployments.admission import ResourceAdmissionController
+from backend.deployments.controller import DeploymentController
+from backend.deployments.reconciliation import DeploymentReconciler
+from backend.deployments.routing import DeploymentRouter
+from backend.deployments.service import DeploymentService
 from backend.rate_limiting.limiter import RedisRateLimiter
 from backend.rate_limiting.policies import build_default_policies
 from backend.rate_limiting.redis_client import RedisManager
@@ -53,6 +66,7 @@ def _build_lifespan(
         db_engine = None
         redis_mgr: RedisManager | None = None
         owned_runtime = None
+        dep_controller: DeploymentController | None = None
         try:
             if settings.database_url is not None:
                 db_settings = DatabaseSettings(database_url=settings.database_url)
@@ -115,7 +129,53 @@ def _build_lifespan(
                     status="ready",
                     detail=f"Loaded and warmed {len(loaded)} configured model version(s).",
                 )
+
+            if settings.deployment_manager_enabled:
+                if app.state.db_session_factory is None:
+                    raise RuntimeError(
+                        "deployment_manager_enabled requires database_url to be configured."
+                    )
+                dep_router = DeploymentRouter()
+                admission = ResourceAdmissionController(
+                    gpu_headroom_mib=settings.deployment_gpu_headroom_mib,
+                    cpu_headroom_mib=settings.deployment_cpu_headroom_mib,
+                )
+                dep_controller = DeploymentController(
+                    session_factory=app.state.db_session_factory,
+                    store=app.state.artifact_store,
+                    gateway=app.state.inference_gateway,
+                    router=dep_router,
+                    admission=admission,
+                )
+                dep_service = DeploymentService(
+                    session_factory=app.state.db_session_factory,
+                    store=app.state.artifact_store,
+                    controller=dep_controller,
+                )
+                dep_reconciler = DeploymentReconciler(
+                    session_factory=app.state.db_session_factory,
+                    controller=dep_controller,
+                )
+                app.state.deployment_router = dep_router
+                app.state.deployment_controller = dep_controller
+                app.state.deployment_service = dep_service
+                app.state.deployment_reconciler = dep_reconciler
+                readiness["deployment_manager"] = ComponentStatus(
+                    status="ready",
+                    detail="Persistent deployment manager initialized.",
+                )
+                if settings.deployment_reconcile_on_startup and (
+                    app.state.inference_gateway.runtime is not None
+                ):
+                    rec = await dep_reconciler.reconcile(actor="startup_reconciler")
+                    logger.info("deployment_startup_reconciled", **rec)
         except Exception:
+            if dep_controller is not None:
+                await dep_controller.shutdown()
+            app.state.deployment_router = None
+            app.state.deployment_controller = None
+            app.state.deployment_service = None
+            app.state.deployment_reconciler = None
             if owned_runtime is not None:
                 owned_runtime.shutdown()
             app.state.inference_gateway.clear_provenance()
@@ -147,6 +207,8 @@ def _build_lifespan(
                 status="not_ready",
                 detail="Application shutting down.",
             )
+            if dep_controller is not None:
+                await dep_controller.shutdown()
             gateway: InferenceGatewayService = app.state.inference_gateway
             if gateway.runtime is not None and settings.inference_enabled:
                 gateway.runtime.shutdown()
@@ -201,6 +263,10 @@ def create_app(
     app.state.inference_gateway = (
         inference_gateway if inference_gateway is not None else InferenceGatewayService(None)
     )
+    app.state.deployment_router = None
+    app.state.deployment_controller = None
+    app.state.deployment_service = None
+    app.state.deployment_reconciler = None
     app.state.rate_policies = build_default_policies(
         login_per_min=resolved_settings.rate_limit_login_per_min,
         api_per_min=resolved_settings.rate_limit_api_per_min,
@@ -229,7 +295,13 @@ def create_app(
         allow_origins=resolved_settings.cors_allowed_origins,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-API-Key", "X-Request-ID"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "X-API-Key",
+            "X-Request-ID",
+            "Idempotency-Key",
+        ],
         expose_headers=[
             "X-Request-ID",
             "Retry-After",
@@ -249,5 +321,7 @@ def create_app(
     app.include_router(versions.router, prefix=prefix)
     app.include_router(inference.router, prefix=prefix)
     app.include_router(runtime.router, prefix=prefix)
+    app.include_router(deployments.router, prefix=prefix)
+    app.include_router(deployments.model_active_router, prefix=prefix)
 
     return app

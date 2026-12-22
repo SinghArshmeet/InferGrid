@@ -161,7 +161,8 @@ class ValidationRecordResponse(BaseModel):
 class InferenceHttpRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    version: str = Field(..., min_length=1, max_length=32)
+    version: str | None = Field(default=None, min_length=1, max_length=32)
+    deployment_id: UUID | None = None
     request_id: str | None = Field(default=None, max_length=128)
     tensor_name: str = Field(default="input", min_length=1, max_length=64)
     shape: list[int] = Field(..., min_length=1, max_length=8)
@@ -184,10 +185,12 @@ class InferenceTimingResponse(BaseModel):
 
 class InferenceHttpResponse(BaseModel):
     request_id: str
+    deployment_id: str | None = None
     model_id: str
     version: str
     artifact_id: str | None = None
     artifact_sha256: str | None
+    backend: str = "pytorch"
     device: str
     precision: str
     output_shape: list[int]
@@ -210,3 +213,148 @@ class RuntimeStatusResponse(BaseModel):
     queue_capacity: int
     counters: dict[str, Any]
     memory: dict[str, Any] | None = None
+
+
+# --- Phase 6: Deployment Management Schemas ---
+
+
+class DeploymentCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model_id: UUID
+    version: str = Field(..., min_length=1, max_length=32)
+    artifact_id: UUID | None = None
+    artifact_sha256: str | None = Field(default=None, min_length=64, max_length=64)
+    device_type: Literal["cpu", "cuda"] = "cpu"
+    precision: Literal["fp32", "fp16"] = "fp32"
+    max_batch_size: int = Field(default=1, ge=1, le=256)
+    warmup_iterations: int = Field(default=1, ge=0, le=50)
+    drain_timeout_s: float = Field(default=30.0, gt=0.0, le=600.0)
+    operation_timeout_s: float = Field(default=120.0, gt=0.0, le=900.0)
+    auto_activate: bool = True
+    estimated_vram_mib: float | None = Field(default=None, gt=0.0)
+    validation_batch_size: int = Field(default=1, ge=1, le=256)
+    require_memory_telemetry: bool = True
+    unload_previous_on_activate: bool = True
+    max_retries: int = Field(default=3, ge=0, le=20)
+
+
+class DeploymentActivateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_generation: int | None = Field(default=None, ge=0)
+
+
+class DeploymentStopRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    drain_timeout_s: float | None = Field(default=None, gt=0.0, le=600.0)
+
+
+class DeploymentRollbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_deployment_id: UUID
+    reason: str = Field(..., min_length=1, max_length=500)
+
+
+class DeploymentResponse(BaseModel):
+    id: UUID
+    model_id: UUID
+    model_version_id: UUID
+    artifact_id: UUID
+    artifact_sha256: str
+    backend: str
+    backend_version: str
+    device_type: str
+    device_identity: str
+    precision: str
+    validated_batch_sizes: list[int]
+    validation_policy_version: str
+    max_batch_size: int
+    deployment_config: dict[str, Any]
+    runtime_instance_key: str
+    desired_state: str
+    observed_state: str
+    generation: int
+    created_by_user_id: UUID | None
+    created_by_actor: str
+    previous_deployment_id: UUID | None
+    created_at: datetime
+    updated_at: datetime
+    activated_at: datetime | None
+    last_health_check_at: datetime | None
+    failure_code: str | None
+    failure_reason: str | None
+    retry_count: int
+
+
+class DeploymentListResponse(BaseModel):
+    items: list[DeploymentResponse]
+    limit: int
+    offset: int
+
+
+class DeploymentOperationResponse(BaseModel):
+    id: UUID
+    operation_type: str
+    idempotency_key: str | None
+    deployment_id: UUID
+    actor: str
+    status: str
+    correlation_id: str | None
+    result_summary: dict[str, Any] | None
+    failure_code: str | None
+    failure_detail: str | None
+    deadline_at: datetime | None
+    created_at: datetime
+    started_at: datetime | None
+    completed_at: datetime | None
+
+
+class DeploymentAcceptedResponse(BaseModel):
+    deployment_id: UUID
+    operation_id: UUID
+    operation_status: str
+    replayed: bool = False
+
+
+class DeploymentEventResponse(BaseModel):
+    id: UUID
+    deployment_id: UUID
+    event_type: str
+    previous_state: str | None
+    new_state: str
+    actor: str
+    correlation_id: str | None
+    metadata: dict[str, Any]
+    failure_info: dict[str, Any] | None
+    created_at: datetime
+
+
+class DeploymentHealthResponse(BaseModel):
+    deployment_id: UUID
+    model_id: UUID
+    observed_state: str
+    desired_state: str
+    worker_available: bool
+    model_ready: bool
+    warmup_completed: bool
+    is_routed_active: bool
+    is_draining: bool
+    in_flight_requests: int
+    activation_generation: int
+    last_successful_inference_at: datetime | None
+    last_health_check_at: datetime
+    recent_failure_code: str | None
+    recent_failure_reason: str | None
+    memory: dict[str, Any]
+
+
+class ActiveDeploymentResponse(BaseModel):
+    model_id: UUID
+    active_deployment_id: UUID
+    activation_generation: int
+    activated_by: str
+    activated_at: datetime
+    deployment: DeploymentResponse
