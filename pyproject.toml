@@ -77,7 +77,7 @@ torchvision = [
 [tool.ruff]
 target-version = "py312"
 line-length = 100
-src = ["backend", "engine", "benchmarks", "tests"]
+src = ["backend", "engine", "benchmarks", "evaluation", "tests"]
 
 [tool.ruff.lint]
 select = [
@@ -114,12 +114,13 @@ no_implicit_optional = true
 show_error_codes = true
 plugins = ["pydantic.mypy"]
 mypy_path = "."
-files = ["backend", "engine", "benchmarks"]
+files = ["backend", "engine", "benchmarks", "evaluation"]
 
 [[tool.mypy.overrides]]
 module = [
     "matplotlib.*",
     "numpy.*",
+    "PIL.*",
     "asyncpg.*",
     "pynvml.*",
     "torch.*",
@@ -128,7 +129,7 @@ module = [
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
-module = ["benchmarks.timing", "benchmarks.hardware"]
+module = ["benchmarks.timing", "benchmarks.hardware", "evaluation.adapters.pytorch"]
 warn_unused_ignores = false
 
 [tool.pydantic-mypy]
@@ -151,7 +152,7 @@ markers = [
 [tool.coverage.run]
 branch = true
 concurrency = ["greenlet", "thread"]
-source = ["backend", "engine", "benchmarks"]
+source = ["backend", "engine", "benchmarks", "evaluation"]
 omit = ["tests/*"]
 
 [tool.coverage.report]

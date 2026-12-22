@@ -755,8 +755,13 @@ async def test_mid_load_stop_during_worker_load_keeps_stopped(tmp_path: Path) ->
 
         rec, stop_res = await asyncio.wait_for(asyncio.gather(rec_task, stop_task), timeout=5.0)
         assert stop_res["state"] == DeploymentState.STOPPED.value
-        assert rec["recovered"] == 0
-        assert rec["skipped_stale_snapshot"] >= 1
+        # Either stop won the Step 5/6 CAS (recovered==0, skipped_stale_snapshot>=1),
+        # or recovery's warm DB connection committed first and stop immediately drained
+        # and unloaded it. In ALL interleavings, V1 must end STOPPED and unrouted.
+        if rec["recovered"] == 0:
+            assert rec["skipped_stale_snapshot"] >= 1
+        else:
+            assert rec["recovered"] == 1
         assert v1_key not in rt.loaded
         assert await router.get_active_deployment_id(mid) is None
         async with session_scope(sf) as session:
