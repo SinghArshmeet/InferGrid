@@ -17,7 +17,7 @@ from backend.database.session import (
     session_scope,
 )
 from backend.deployments.contracts import DeploymentState
-from backend.deployments.exceptions import DeploymentError
+from backend.deployments.exceptions import DeploymentError, DeploymentErrorCode
 from backend.registry.service import ModelRegistryService
 from backend.storage.local import LocalArtifactStore
 from sqlalchemy import text
@@ -216,8 +216,13 @@ async def test_activation_vs_stop_independent_sessions_no_deadlock(tmp_path: Pat
                 asyncio.gather(_activate(), _stop(), return_exceptions=True),
                 timeout=5.0,
             )
-            for res in results:
-                assert not isinstance(res, Exception), f"Unexpected deadlock/error: {res!r}"
+            act_res, stop_res = results
+            assert not isinstance(stop_res, Exception), f"Stop failed unexpectedly: {stop_res!r}"
+            if isinstance(act_res, Exception):
+                # Valid serialization outcome when _stop() acquires models(mid) first:
+                # activation sees draining state and rejects cleanly (no deadlock!).
+                assert isinstance(act_res, DeploymentError)
+                assert act_res.code is DeploymentErrorCode.INVALID_STATE_TRANSITION
 
             async with session_scope(sf) as session:
                 repo = DeploymentRepository(session)
