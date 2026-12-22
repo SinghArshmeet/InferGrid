@@ -236,7 +236,7 @@ def test_end_to_end_evaluation_runner_resume_charts_and_runtime_parity(tmp_path:
     finally:
         rt.shutdown()
 
-    # 3. Verify resume skips already-checkpointed samples cleanly.
+    # 3. Verify legacy/incomplete checkpoint (missing checkpoint_state.json) is rejected.
     res_dir = results_root / "tiny_resume"
     res_dir.mkdir(parents=True)
     first_sample = manifest.samples[0]
@@ -270,14 +270,16 @@ def test_end_to_end_evaluation_runner_resume_charts_and_runtime_parity(tmp_path:
         warmup_batches=0,
         calibration_bins=5,
     )
-    res_res, _ = run_evaluation(
-        config=resume_cfg,
-        manifest=manifest,
-        adapter=PyTorchEvaluationAdapter(model_name="tiny_conv", device="cpu", precision="fp32"),
-        results_root=results_root,
-        resume=True,
-    )
-    assert res_res.classification.num_samples == 20
+    with pytest.raises(ValueError, match=r"checkpoint_state\.json is missing"):
+        run_evaluation(
+            config=resume_cfg,
+            manifest=manifest,
+            adapter=PyTorchEvaluationAdapter(
+                model_name="tiny_conv", device="cpu", precision="fp32"
+            ),
+            results_root=results_root,
+            resume=True,
+        )
 
     # 4. Generate PNG & SVG charts.
     chart_paths = generate_evaluation_charts(

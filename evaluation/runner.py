@@ -1,9 +1,10 @@
-"""Streaming evaluation runner with checkpoint/resume and immutable artifact directories."""
+"""Streaming evaluation runner with complete batch checkpoint/resume and immutable outputs."""
 
 from __future__ import annotations
 
 import csv
 import json
+import os
 import subprocess
 import time
 from datetime import UTC, datetime
@@ -19,10 +20,12 @@ from evaluation.config import DEFAULT_QUALITY_POLICY_V1, DEFAULT_RESULTS_ROOT
 from evaluation.contracts import (
     AgreementReport,
     DatasetManifest,
+    EfficiencyMetrics,
     EvaluationConfig,
     EvaluationRunResult,
     QualityThresholdPolicy,
     SampleRecord,
+    StatisticalReport,
 )
 from evaluation.datasets.base import select_profile_samples
 from evaluation.metrics.agreement import (
@@ -36,6 +39,19 @@ from evaluation.metrics.efficiency import compute_efficiency_metrics
 from evaluation.metrics.statistics import wilson_confidence_interval
 from evaluation.reporting import write_run_report
 from evaluation.scorecard import build_scorecard
+
+_CHECKPOINT_SCHEMA_VERSION = 1
+_REQUIRED_CKPT_KEYS = frozenset(
+    {
+        "sample_id",
+        "label",
+        "pred_top1",
+        "top1_correct",
+        "top5_correct",
+        "top1_confidence",
+        "top5_indices",
+    }
+)
 
 
 def _git_revision() -> str:
@@ -78,18 +94,112 @@ def _load_predictions_csv(
     )
 
 
-def _load_checkpoint(ckpt_path: Path) -> dict[str, dict[str, Any]]:
+def _load_checkpoint(
+    ckpt_path: Path, valid_samples: dict[str, SampleRecord]
+) -> dict[str, dict[str, Any]]:
+    """Load and strictly validate ``checkpoint.jsonl``, rejecting corruption and duplicates."""
     done: dict[str, dict[str, Any]] = {}
     if not ckpt_path.exists():
         return done
     with ckpt_path.open("r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
+        for line_no, raw_line in enumerate(f, start=1):
+            line = raw_line.strip()
             if not line:
                 continue
-            rec = json.loads(line)
-            done[str(rec["sample_id"])] = rec
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"Corrupted checkpoint JSON at {ckpt_path}:{line_no}: {exc.msg}"
+                ) from exc
+            if not isinstance(rec, dict) or not _REQUIRED_CKPT_KEYS.issubset(rec.keys()):
+                raise ValueError(
+                    f"Incomplete checkpoint record at {ckpt_path}:{line_no}; "
+                    f"required keys: {sorted(_REQUIRED_CKPT_KEYS)}"
+                )
+            sid = str(rec["sample_id"])
+            if sid in done:
+                raise ValueError(f"Duplicate checkpoint sample_id '{sid}' at {ckpt_path}:{line_no}")
+            if sid not in valid_samples:
+                raise ValueError(
+                    f"Checkpoint sample_id '{sid}' at {ckpt_path}:{line_no} "
+                    "does not belong to current evaluation profile"
+                )
+            expected_label = valid_samples[sid].label
+            if int(rec["label"]) != expected_label:
+                raise ValueError(
+                    f"Checkpoint label mismatch for '{sid}': "
+                    f"got {rec['label']}, expected {expected_label}"
+                )
+            top5 = rec["top5_indices"]
+            if not isinstance(top5, list) or not top5:
+                raise ValueError(f"Invalid top5_indices for checkpoint sample '{sid}'")
+            done[sid] = rec
     return done
+
+
+def _save_run_json(path: Path, data: Any) -> None:
+    """Atomically write JSON via temp file + ``os.replace`` to avoid partial files."""
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+def _serialize_calibration_state(cal_acc: CalibrationAccumulator) -> dict[str, Any]:
+    return {
+        "num_classes": cal_acc.num_classes,
+        "num_bins": cal_acc.num_bins,
+        "bin_counts": [int(x) for x in cal_acc.bin_counts.tolist()],
+        "bin_conf_sum": [float(x) for x in cal_acc.bin_conf_sum.tolist()],
+        "bin_acc_sum": [float(x) for x in cal_acc.bin_acc_sum.tolist()],
+        "nll_sum": float(cal_acc.nll_sum),
+        "brier_sum": float(cal_acc.brier_sum),
+        "conf_sum": float(cal_acc.conf_sum),
+        "correct_sum": int(cal_acc.correct_sum),
+        "num_samples": int(cal_acc.num_samples),
+    }
+
+
+def _restore_calibration_state(
+    cal_acc: CalibrationAccumulator,
+    raw: dict[str, Any],
+) -> None:
+    if int(raw["num_classes"]) != cal_acc.num_classes or int(raw["num_bins"]) != cal_acc.num_bins:
+        raise ValueError("Checkpoint calibration dimensions do not match evaluation config")
+    cal_acc.bin_counts = np.asarray(raw["bin_counts"], dtype=np.int64)
+    cal_acc.bin_conf_sum = np.asarray(raw["bin_conf_sum"], dtype=np.float64)
+    cal_acc.bin_acc_sum = np.asarray(raw["bin_acc_sum"], dtype=np.float64)
+    cal_acc.nll_sum = float(raw["nll_sum"])
+    cal_acc.brier_sum = float(raw["brier_sum"])
+    cal_acc.conf_sum = float(raw["conf_sum"])
+    cal_acc.correct_sum = int(raw["correct_sum"])
+    cal_acc.num_samples = int(raw["num_samples"])
+
+
+def _load_checkpoint_logits(
+    chunks_dir: Path,
+) -> dict[str, np.ndarray[Any, Any]]:
+    logits_map: dict[str, np.ndarray[Any, Any]] = {}
+    if not chunks_dir.exists():
+        return logits_map
+    for chunk_path in sorted(chunks_dir.glob("chunk_*.npz")):
+        data = np.load(chunk_path, allow_pickle=False)
+        sids = data["sample_ids"].tolist()
+        arr = data["logits"]
+        for i, sid in enumerate(sids):
+            key = str(sid)
+            if key in logits_map:
+                raise ValueError(f"Duplicate sample_id '{key}' in saved logit chunks")
+            logits_map[key] = arr[i].astype(np.float32, copy=False)
+    return logits_map
+
+
+def _max_optional(a: float | None, b: float | None) -> float | None:
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return max(a, b)
 
 
 def _validate_resume_compatibility(
@@ -99,7 +209,16 @@ def _validate_resume_compatibility(
     manifest: DatasetManifest,
     preprocessing_dict: dict[str, Any],
 ) -> None:
-    """Reject resuming into a directory with incompatible config, dataset, or preprocessing."""
+    """Reject resuming completed runs or directories with incompatible metadata."""
+    metrics_path = run_dir / "metrics.json"
+    if metrics_path.exists():
+        existing_metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+        if existing_metrics.get("status") == "completed":
+            raise FileExistsError(
+                f"Cannot resume completed evaluation run '{config.run_id}'; "
+                "completed historical directories are immutable."
+            )
+
     cfg_path = run_dir / "configuration.json"
     if cfg_path.exists():
         old_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -116,6 +235,7 @@ def _validate_resume_compatibility(
             "dataset_variant",
             "num_classes",
             "max_samples",
+            "calibration_bins",
             "allow_tf32",
         )
         mismatches = [k for k in keys if old_cfg.get(k) != new_cfg.get(k)]
@@ -165,10 +285,6 @@ def _validate_resume_compatibility(
             )
 
 
-def _save_run_json(path: Path, data: Any) -> None:
-    path.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
-
-
 def run_evaluation(
     *,
     config: EvaluationConfig,
@@ -184,8 +300,9 @@ def run_evaluation(
 ) -> tuple[EvaluationRunResult, AgreementReport | None]:
     """Execute one streaming evaluation run and write immutable experiment outputs.
 
-    Historical run directories are never overwritten unless ``resume=True`` is
-    explicitly requested on an incomplete checkpointed directory.
+    Historical completed directories are always protected. Resuming requires
+    matching configuration, dataset manifest, preprocessing metadata, and a
+    consistent ``checkpoint_state.json`` alongside ``checkpoint.jsonl``.
     """
     import torch
 
@@ -195,8 +312,6 @@ def run_evaluation(
             f"Evaluation run directory already exists: {run_dir}. "
             "Use a new run_id or pass resume=True for an interrupted run."
         )
-    run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "charts").mkdir(exist_ok=True)
 
     samples: list[SampleRecord] = select_profile_samples(
         manifest,
@@ -206,19 +321,64 @@ def run_evaluation(
     )
     if not samples:
         raise ValueError("Selected evaluation sample list is empty")
+    valid_samples = {s.sample_id: s for s in samples}
 
-    dataset_dir = Path(manifest.dataset_root)
     ckpt_path = run_dir / "checkpoint.jsonl"
-    prior_records = _load_checkpoint(ckpt_path) if resume else {}
+    state_path = run_dir / "checkpoint_state.json"
+    logits_chunks_dir = run_dir / "checkpoint_logits"
 
-    # Validate compatibility against any persisted headers BEFORE overwriting or resuming.
-    if resume:
+    prior_records: dict[str, dict[str, Any]] = {}
+    prior_state: dict[str, Any] | None = None
+    prior_logits_map: dict[str, np.ndarray[Any, Any]] = {}
+
+    if resume and run_dir.exists():
+        # Validate BEFORE creating/overwriting any header file or appending records.
         _validate_resume_compatibility(
             run_dir,
             config=config,
             manifest=manifest,
             preprocessing_dict=adapter.preprocessing.to_dict(),
         )
+        prior_records = _load_checkpoint(ckpt_path, valid_samples)
+        if prior_records:
+            if not state_path.exists():
+                raise ValueError(
+                    f"Cannot resume '{config.run_id}': checkpoint.jsonl has "
+                    f"{len(prior_records)} sample(s) but checkpoint_state.json is missing."
+                )
+            try:
+                prior_state = json.loads(state_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"Corrupted checkpoint_state.json for '{config.run_id}': {exc.msg}"
+                ) from exc
+            if prior_state.get("schema_version") != _CHECKPOINT_SCHEMA_VERSION:
+                raise ValueError(
+                    f"Unsupported checkpoint schema_version={prior_state.get('schema_version')}"
+                )
+            if int(prior_state["calibration"]["num_samples"]) != len(prior_records):
+                raise ValueError(
+                    "Checkpoint metadata mismatch: calibration num_samples="
+                    f"{prior_state['calibration']['num_samples']} != "
+                    f"checkpoint.jsonl records={len(prior_records)}"
+                )
+            if save_logits_npz:
+                if not prior_state.get("save_logits_npz", False):
+                    raise ValueError(
+                        f"Cannot resume '{config.run_id}' with save_logits_npz=True: "
+                        "original checkpoint did not persist logits."
+                    )
+                prior_logits_map = _load_checkpoint_logits(logits_chunks_dir)
+                missing_logits = set(prior_records.keys()) - set(prior_logits_map.keys())
+                if missing_logits:
+                    raise ValueError(
+                        f"Cannot resume '{config.run_id}': missing saved logits for "
+                        f"{len(missing_logits)} checkpointed sample(s)."
+                    )
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "charts").mkdir(exist_ok=True)
+    dataset_dir = Path(manifest.dataset_root)
 
     # Persist provenance headers immediately so interrupted runs stay traceable.
     _save_run_json(run_dir / "manifest.json", manifest.to_summary_dict())
@@ -227,157 +387,232 @@ def run_evaluation(
     hardware = _safe_load_hardware()
     _save_run_json(run_dir / "hardware.json", hardware)
 
-    adapter.load()
-    try:
-        # Optional warmup on first available image (excluded from steady-state timing).
-        if config.warmup_batches > 0:
-            first_img_path = dataset_dir / samples[0].relative_path
-            with Image.open(first_img_path) as im:
-                t_sample = adapter.preprocess_image(im)
-            warmup_batch = torch.stack([t_sample] * max(1, min(config.batch_size, len(samples))))
-            for _ in range(config.warmup_batches):
-                adapter.execute_batch(warmup_batch)
+    cls_acc = ClassificationAccumulator(num_classes=config.num_classes)
+    cal_acc = CalibrationAccumulator(
+        num_classes=config.num_classes,
+        num_bins=config.calibration_bins,
+    )
 
-        cls_acc = ClassificationAccumulator(num_classes=config.num_classes)
-        cal_acc = CalibrationAccumulator(
-            num_classes=config.num_classes,
-            num_bins=config.calibration_bins,
-        )
+    pred_rows: list[dict[str, Any]] = []
+    logits_map: dict[str, np.ndarray[Any, Any]] = dict(prior_logits_map)
 
-        # Replay any completed checkpoint rows without re-executing them.
-        pred_rows: list[dict[str, Any]] = []
-        ref_logits_map: dict[str, np.ndarray[Any, Any]] | None = None
-        if reference_logits_path is not None and reference_logits_path.exists():
-            ref_npz = np.load(reference_logits_path, allow_pickle=False)
-            ref_sids = ref_npz["sample_ids"].tolist()
-            ref_arr = ref_npz["logits"]
-            ref_logits_map = {str(s): ref_arr[i] for i, s in enumerate(ref_sids)}
+    err_abs_sum = 0.0
+    err_elem_count = 0
+    err_max_abs = 0.0
+    cos_sum = 0.0
+    cos_count = 0
 
-        logits_to_save: list[np.ndarray[Any, Any]] = []
-        logits_ids: list[str] = []
+    model_only_ms: list[float] = []
+    end_to_end_ms: list[float] = []
+    data_load_ms_list: list[float] = []
+    preprocess_ms_list: list[float] = []
+    h2d_ms_list: list[float] = []
+    d2h_ms_list: list[float] = []
+    accumulated_active_s = 0.0
+    prior_peak_alloc: float | None = None
+    prior_peak_res: float | None = None
+    next_chunk_idx = 0
 
-        err_abs_sum = 0.0
-        err_elem_count = 0
-        err_max_abs = 0.0
-        cos_sum = 0.0
-        cos_count = 0
+    pending: list[SampleRecord] = []
+    for s in samples:
+        if s.sample_id in prior_records:
+            rec = prior_records[s.sample_id]
+            pred_rows.append(rec)
+            top5_arr = np.asarray([rec["top5_indices"]], dtype=np.int64)
+            lbl = int(rec["label"])
+            pred_lbl = int(top5_arr[0, 0])
+            cls_acc.confusion_matrix[lbl, pred_lbl] += 1
+            cls_acc.num_samples += 1
+            if pred_lbl == lbl:
+                cls_acc.top1_correct += 1
+            if lbl in top5_arr[0]:
+                cls_acc.top5_correct += 1
+        else:
+            pending.append(s)
 
-        model_only_ms: list[float] = []
-        end_to_end_ms: list[float] = []
-        data_load_ms_list: list[float] = []
-        preprocess_ms_list: list[float] = []
-        h2d_ms_list: list[float] = []
-        d2h_ms_list: list[float] = []
+    if prior_state is not None:
+        _restore_calibration_state(cal_acc, prior_state["calibration"])
+        lc = prior_state["logit_comparison"]
+        err_abs_sum = float(lc["err_abs_sum"])
+        err_elem_count = int(lc["err_elem_count"])
+        err_max_abs = float(lc["err_max_abs"])
+        cos_sum = float(lc["cos_sum"])
+        cos_count = int(lc["cos_count"])
+        tm = prior_state["timings"]
+        model_only_ms = [float(x) for x in tm["model_only_ms"]]
+        end_to_end_ms = [float(x) for x in tm["end_to_end_ms"]]
+        data_load_ms_list = [float(x) for x in tm["data_load_ms"]]
+        preprocess_ms_list = [float(x) for x in tm["preprocess_ms"]]
+        h2d_ms_list = [float(x) for x in tm["h2d_ms"]]
+        d2h_ms_list = [float(x) for x in tm["d2h_ms"]]
+        accumulated_active_s = float(tm["active_elapsed_s"])
+        prior_peak_alloc = prior_state.get("peak_gpu_allocated_mib")
+        prior_peak_res = prior_state.get("peak_gpu_reserved_mib")
+        next_chunk_idx = int(prior_state.get("next_chunk_idx", 0))
 
-        pending: list[SampleRecord] = []
-        for s in samples:
-            if s.sample_id in prior_records:
-                rec = prior_records[s.sample_id]
-                pred_rows.append(rec)
-                # Update confusion/Top-K totals faithfully from checkpoint.
-                top5_arr = np.asarray([rec["top5_indices"]], dtype=np.int64)
-                lbl = int(rec["label"])
-                pred_lbl = int(top5_arr[0, 0])
-                cls_acc.confusion_matrix[lbl, pred_lbl] += 1
-                cls_acc.num_samples += 1
-                if pred_lbl == lbl:
-                    cls_acc.top1_correct += 1
-                if lbl in top5_arr[0]:
-                    cls_acc.top5_correct += 1
-            else:
-                pending.append(s)
+    ref_logits_map: dict[str, np.ndarray[Any, Any]] | None = None
+    if pending and reference_logits_path is not None and reference_logits_path.exists():
+        ref_npz = np.load(reference_logits_path, allow_pickle=False)
+        ref_sids = ref_npz["sample_ids"].tolist()
+        ref_arr = ref_npz["logits"]
+        ref_logits_map = {str(s): ref_arr[i] for i, s in enumerate(ref_sids)}
 
-        steady_start = time.perf_counter_ns()
-        ckpt_mode = "a" if resume and ckpt_path.exists() else "w"
-        with ckpt_path.open(ckpt_mode, encoding="utf-8") as ckpt_file:
-            for start in range(0, len(pending), config.batch_size):
-                batch_samples = pending[start : start + config.batch_size]
-                tensors: list[Any] = []
-                batch_labels: list[int] = []
-                t_load_0 = time.perf_counter_ns()
-                pil_images: list[Image.Image] = []
-                for s in batch_samples:
-                    with Image.open(dataset_dir / s.relative_path) as im:
-                        pil_images.append(im.convert("RGB"))
-                        batch_labels.append(s.label)
-                t_load_1 = time.perf_counter_ns()
-                for pil_im in pil_images:
-                    tensors.append(adapter.preprocess_image(pil_im))
-                t_prep_1 = time.perf_counter_ns()
+    peak_alloc_mib: float | None = prior_peak_alloc
+    peak_res_mib: float | None = prior_peak_res
+    model_load_time_s = float(prior_state.get("model_load_time_s", 0.0)) if prior_state else 0.0
 
-                load_ms = (t_load_1 - t_load_0) / 1_000_000.0
-                prep_ms = (t_prep_1 - t_load_1) / 1_000_000.0
-                batch_tensor = torch.stack(tensors)
-
-                exec_res = adapter.execute_batch(
-                    batch_tensor,
-                    data_load_ms=load_ms,
-                    preprocess_ms=prep_ms,
+    # Only load model and run when uncheckpointed samples remain (handles post-final-batch resume).
+    if pending:
+        adapter.load()
+        try:
+            model_load_time_s = adapter.model_load_time_s
+            if config.warmup_batches > 0:
+                first_img_path = dataset_dir / pending[0].relative_path
+                with Image.open(first_img_path) as im:
+                    t_sample = adapter.preprocess_image(im)
+                warmup_batch = torch.stack(
+                    [t_sample] * max(1, min(config.batch_size, len(pending)))
                 )
-                logits = exec_res.logits
-                labels_np = np.asarray(batch_labels, dtype=np.int64)
+                for _ in range(config.warmup_batches):
+                    adapter.execute_batch(warmup_batch)
 
-                cls_acc.update(logits, labels_np)
-                cal_acc.update(logits, labels_np)
+            if save_logits_npz:
+                logits_chunks_dir.mkdir(parents=True, exist_ok=True)
 
-                model_only_ms.append(exec_res.model_only_ms)
-                end_to_end_ms.append(exec_res.end_to_end_ms)
-                data_load_ms_list.append(load_ms)
-                preprocess_ms_list.append(prep_ms)
-                h2d_ms_list.append(exec_res.h2d_ms)
-                d2h_ms_list.append(exec_res.d2h_ms)
+            ckpt_mode = "a" if resume and ckpt_path.exists() else "w"
+            with ckpt_path.open(ckpt_mode, encoding="utf-8") as ckpt_file:
+                for start in range(0, len(pending), config.batch_size):
+                    batch_t0 = time.perf_counter_ns()
+                    batch_samples = pending[start : start + config.batch_size]
+                    tensors: list[Any] = []
+                    batch_labels: list[int] = []
+                    t_load_0 = time.perf_counter_ns()
+                    pil_images: list[Image.Image] = []
+                    for s in batch_samples:
+                        with Image.open(dataset_dir / s.relative_path) as im:
+                            pil_images.append(im.convert("RGB"))
+                            batch_labels.append(s.label)
+                    t_load_1 = time.perf_counter_ns()
+                    for pil_im in pil_images:
+                        tensors.append(adapter.preprocess_image(pil_im))
+                    t_prep_1 = time.perf_counter_ns()
 
-                topk = topk_from_logits(logits, k=5)
-                # Compute stable softmax top-1 confidence in FP64 for predictions.csv.
-                x64 = logits.astype(np.float64, copy=False)
-                shifted = x64 - np.max(x64, axis=1, keepdims=True)
-                exp_x = np.exp(shifted)
-                probs = exp_x / np.sum(exp_x, axis=1, keepdims=True)
+                    load_ms = (t_load_1 - t_load_0) / 1_000_000.0
+                    prep_ms = (t_prep_1 - t_load_1) / 1_000_000.0
+                    batch_tensor = torch.stack(tensors)
 
-                if ref_logits_map is not None:
-                    ref_batch = np.stack([ref_logits_map[s.sample_id] for s in batch_samples])
-                    s_abs, m_abs, s_cos = compute_batch_logit_errors(ref_batch, logits)
-                    err_abs_sum += s_abs
-                    err_elem_count += int(logits.size)
-                    err_max_abs = max(err_max_abs, m_abs)
-                    cos_sum += s_cos
-                    cos_count += int(logits.shape[0])
+                    exec_res = adapter.execute_batch(
+                        batch_tensor,
+                        data_load_ms=load_ms,
+                        preprocess_ms=prep_ms,
+                    )
+                    logits = exec_res.logits
+                    labels_np = np.asarray(batch_labels, dtype=np.int64)
 
-                for i, s in enumerate(batch_samples):
-                    top5_list = [int(v) for v in topk[i].tolist()]
-                    pred_idx = top5_list[0]
-                    conf = float(probs[i, pred_idx])
-                    rec = {
-                        "sample_id": s.sample_id,
-                        "label": int(s.label),
-                        "pred_top1": pred_idx,
-                        "top1_correct": int(pred_idx == s.label),
-                        "top5_correct": int(s.label in top5_list),
-                        "top1_confidence": round(conf, 6),
-                        "top5_indices": top5_list,
-                    }
-                    pred_rows.append(rec)
-                    ckpt_file.write(json.dumps(rec, separators=(",", ":")) + "\n")
-                    if save_logits_npz:
-                        logits_to_save.append(logits[i].astype(np.float32))
-                        logits_ids.append(s.sample_id)
-                ckpt_file.flush()
+                    cls_acc.update(logits, labels_np)
+                    cal_acc.update(logits, labels_np)
 
-        steady_elapsed_s = (time.perf_counter_ns() - steady_start) / 1_000_000_000.0
-        peak_alloc_mib, peak_res_mib = adapter.get_peak_memory_mib()
-    finally:
-        adapter.unload()
+                    model_only_ms.append(exec_res.model_only_ms)
+                    end_to_end_ms.append(exec_res.end_to_end_ms)
+                    data_load_ms_list.append(load_ms)
+                    preprocess_ms_list.append(prep_ms)
+                    h2d_ms_list.append(exec_res.h2d_ms)
+                    d2h_ms_list.append(exec_res.d2h_ms)
+
+                    topk = topk_from_logits(logits, k=5)
+                    x64 = logits.astype(np.float64, copy=False)
+                    shifted = x64 - np.max(x64, axis=1, keepdims=True)
+                    exp_x = np.exp(shifted)
+                    probs = exp_x / np.sum(exp_x, axis=1, keepdims=True)
+
+                    if ref_logits_map is not None:
+                        ref_batch = np.stack([ref_logits_map[s.sample_id] for s in batch_samples])
+                        s_abs, m_abs, s_cos = compute_batch_logit_errors(ref_batch, logits)
+                        err_abs_sum += s_abs
+                        err_elem_count += int(logits.size)
+                        err_max_abs = max(err_max_abs, m_abs)
+                        cos_sum += s_cos
+                        cos_count += int(logits.shape[0])
+
+                    chunk_ids: list[str] = []
+                    chunk_logits: list[np.ndarray[Any, Any]] = []
+                    for i, s in enumerate(batch_samples):
+                        top5_list = [int(v) for v in topk[i].tolist()]
+                        pred_idx = top5_list[0]
+                        conf = float(probs[i, pred_idx])
+                        rec = {
+                            "sample_id": s.sample_id,
+                            "label": int(s.label),
+                            "pred_top1": pred_idx,
+                            "top1_correct": int(pred_idx == s.label),
+                            "top5_correct": int(s.label in top5_list),
+                            "top1_confidence": round(conf, 6),
+                            "top5_indices": top5_list,
+                        }
+                        pred_rows.append(rec)
+                        ckpt_file.write(json.dumps(rec, separators=(",", ":")) + "\n")
+                        if save_logits_npz:
+                            vec = logits[i].astype(np.float32)
+                            logits_map[s.sample_id] = vec
+                            chunk_ids.append(s.sample_id)
+                            chunk_logits.append(vec)
+                    ckpt_file.flush()
+
+                    if save_logits_npz and chunk_logits:
+                        chunk_tmp = logits_chunks_dir / f"chunk_{next_chunk_idx:06d}.tmp.npz"
+                        chunk_dst = logits_chunks_dir / f"chunk_{next_chunk_idx:06d}.npz"
+                        with chunk_tmp.open("wb") as cf:
+                            np.savez_compressed(
+                                cf,
+                                sample_ids=np.asarray(chunk_ids),
+                                logits=np.stack(chunk_logits, axis=0),
+                            )
+                        os.replace(chunk_tmp, chunk_dst)
+                        next_chunk_idx += 1
+
+                    # Exclude interruption downtime: measure ONLY completed active batch work.
+                    accumulated_active_s += (time.perf_counter_ns() - batch_t0) / 1_000_000_000.0
+                    cur_alloc, cur_res = adapter.get_peak_memory_mib()
+                    peak_alloc_mib = _max_optional(prior_peak_alloc, cur_alloc)
+                    peak_res_mib = _max_optional(prior_peak_res, cur_res)
+
+                    _save_run_json(
+                        state_path,
+                        {
+                            "schema_version": _CHECKPOINT_SCHEMA_VERSION,
+                            "save_logits_npz": save_logits_npz,
+                            "next_chunk_idx": next_chunk_idx,
+                            "model_load_time_s": model_load_time_s,
+                            "peak_gpu_allocated_mib": peak_alloc_mib,
+                            "peak_gpu_reserved_mib": peak_res_mib,
+                            "calibration": _serialize_calibration_state(cal_acc),
+                            "logit_comparison": {
+                                "err_abs_sum": err_abs_sum,
+                                "err_elem_count": err_elem_count,
+                                "err_max_abs": err_max_abs,
+                                "cos_sum": cos_sum,
+                                "cos_count": cos_count,
+                            },
+                            "timings": {
+                                "model_only_ms": model_only_ms,
+                                "end_to_end_ms": end_to_end_ms,
+                                "data_load_ms": data_load_ms_list,
+                                "preprocess_ms": preprocess_ms_list,
+                                "h2d_ms": h2d_ms_list,
+                                "d2h_ms": d2h_ms_list,
+                                "active_elapsed_s": accumulated_active_s,
+                            },
+                        },
+                    )
+        finally:
+            adapter.unload()
 
     cls_metrics = cls_acc.finalize(include_absent_in_macro=include_absent_in_macro)
-    cal_metrics = cal_acc.finalize() if cal_acc.num_samples > 0 else None
-    if cal_metrics is None:
-        raise ValueError(
-            "Calibration metrics unavailable (resumed run had no uncheckpointed batches)"
-        )
+    cal_metrics = cal_acc.finalize()
 
     eff_metrics = compute_efficiency_metrics(
-        model_load_time_s=adapter.model_load_time_s,
-        steady_state_elapsed_s=steady_elapsed_s,
+        model_load_time_s=model_load_time_s,
+        steady_state_elapsed_s=accumulated_active_s,
         num_samples=cls_metrics.num_samples,
         top1_correct=cls_metrics.top1_correct,
         batch_size=config.batch_size,
@@ -396,7 +631,6 @@ def run_evaluation(
 
     w1_lo, w1_hi = wilson_confidence_interval(cls_metrics.top1_correct, cls_metrics.num_samples)
     w5_lo, w5_hi = wilson_confidence_interval(cls_metrics.top5_correct, cls_metrics.num_samples)
-    from evaluation.contracts import StatisticalReport
 
     stats = StatisticalReport(
         num_samples=cls_metrics.num_samples,
@@ -431,7 +665,7 @@ def run_evaluation(
         run_dir=str(run_dir),
     )
 
-    # Persist all structured outputs.
+    # Persist all structured outputs atomically on completion.
     _save_run_json(run_dir / "preprocessing.json", adapter.preprocessing.to_dict())
     _save_run_json(run_dir / "metrics.json", result.to_metrics_dict())
 
@@ -481,11 +715,13 @@ def run_evaluation(
         confusion_matrix=cls_acc.confusion_matrix,
     )
 
-    if save_logits_npz and logits_to_save:
+    if save_logits_npz:
+        ordered_ids = [s.sample_id for s in samples]
+        ordered_logits = np.stack([logits_map[sid] for sid in ordered_ids], axis=0)
         np.savez_compressed(
             run_dir / "logits.npz",
-            sample_ids=np.asarray(logits_ids),
-            logits=np.stack(logits_to_save, axis=0),
+            sample_ids=np.asarray(ordered_ids),
+            logits=ordered_logits,
         )
 
     comparison: AgreementReport | None = None
@@ -495,8 +731,6 @@ def run_evaluation(
         ref_metrics_raw = json.loads(
             (reference_run_dir / "metrics.json").read_text(encoding="utf-8")
         )
-        from evaluation.contracts import EfficiencyMetrics
-
         ref_eff = EfficiencyMetrics(**ref_metrics_raw["efficiency"])
         mean_abs_err = (err_abs_sum / err_elem_count) if err_elem_count > 0 else 0.0
         mean_cos = (cos_sum / cos_count) if cos_count > 0 else 1.0
