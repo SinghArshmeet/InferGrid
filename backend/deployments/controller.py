@@ -793,6 +793,15 @@ class DeploymentController:
         async with self._runtime_ownership_lock:
             async with session_scope(self._session_factory) as session:
                 repo = DeploymentRepository(session)
+                # Non-locking read for immutable model_id, then lock in global order:
+                # models -> model_routing -> deployments.
+                dep_probe = await repo.get_deployment(deployment_id)
+                if dep_probe is None:
+                    raise DeploymentError(
+                        DeploymentErrorCode.NOT_FOUND,
+                        f"Deployment '{deployment_id}' not found.",
+                    )
+                await repo.lock_model_routing_scope(dep_probe.model_id)
                 dep = await repo.get_deployment(deployment_id, for_update=True)
                 if dep is None:
                     raise DeploymentError(

@@ -16,6 +16,7 @@ from backend.database.models.deployments import (
     DeploymentORM,
     ModelRoutingORM,
 )
+from backend.database.models.registry import ModelORM
 from backend.deployments.contracts import (
     DeploymentEventRecord,
     DeploymentOperationRecord,
@@ -356,6 +357,20 @@ class DeploymentRepository:
         )
         return _to_deployment_record(row)
 
+    async def lock_model_routing_scope(self, model_id: UUID) -> ModelRoutingORM | None:
+        """Acquire locks in the universal global order: ``models`` -> ``model_routing``.
+
+        Locking the parent ``models`` row first anchors serialization even when
+        no ``model_routing`` row exists yet (first activation or after stop),
+        preventing AB-BA deadlocks across activation, recovery, and stop.
+        """
+        model_stmt = select(ModelORM.id).where(ModelORM.id == model_id).with_for_update()
+        await self._session.execute(model_stmt)
+        route_stmt = (
+            select(ModelRoutingORM).where(ModelRoutingORM.model_id == model_id).with_for_update()
+        )
+        return (await self._session.execute(route_stmt)).scalar_one_or_none()
+
     async def claim_for_recovery(
         self,
         deployment_id: UUID,
@@ -365,31 +380,39 @@ class DeploymentRepository:
         actor: str = "reconciler",
         correlation_id: str | None = None,
     ) -> DeploymentRecord | None:
-        """Atomically claim a deployment for recovery under ``SELECT ... FOR UPDATE``.
+        """Atomically claim a deployment for recovery under global row-lock order.
 
+        Lock order: ``models`` -> ``model_routing`` -> ``deployments``.
         Returns ``None`` (without mutating state) if an operator has changed
         ``desired_state``, bumped ``generation``, or routed the model to a
         newer active deployment since the reconciler's inventory snapshot.
         """
+        # Non-locking read to obtain immutable model_id before acquiring any row lock.
+        model_id = (
+            await self._session.execute(
+                select(DeploymentORM.model_id).where(DeploymentORM.id == deployment_id)
+            )
+        ).scalar_one_or_none()
+        if model_id is None:
+            return None
+
+        route_row = await self.lock_model_routing_scope(model_id)
+
         dep_stmt = select(DeploymentORM).where(DeploymentORM.id == deployment_id).with_for_update()
         dep_row = (await self._session.execute(dep_stmt)).scalar_one_or_none()
-        if dep_row is None:
+        if dep_row is None or dep_row.model_id != model_id:
             return None
         if (
             dep_row.desired_state != expected_desired_state.value
             or dep_row.generation != expected_generation
         ):
             return None
-
-        if expected_desired_state is DeploymentState.ACTIVE:
-            route_stmt = (
-                select(ModelRoutingORM)
-                .where(ModelRoutingORM.model_id == dep_row.model_id)
-                .with_for_update()
-            )
-            route_row = (await self._session.execute(route_stmt)).scalar_one_or_none()
-            if route_row is not None and route_row.active_deployment_id != deployment_id:
-                return None
+        if (
+            expected_desired_state is DeploymentState.ACTIVE
+            and route_row is not None
+            and route_row.active_deployment_id != deployment_id
+        ):
+            return None
 
         prev = DeploymentState(dep_row.observed_state)
         validate_transition(prev, DeploymentState.RECOVERING)
@@ -423,16 +446,14 @@ class DeploymentRepository:
         require_desired_state: DeploymentState | None = None,
         reason: str = "activation",
     ) -> tuple[ModelRouteRecord, DeploymentRecord, UUID | None]:
-        """Atomically switch ``model_routing`` under a row lock with CAS generation check.
+        """Atomically switch ``model_routing`` under global row-lock order with CAS check.
 
+        Lock order: ``models`` -> ``model_routing`` -> ``deployments`` (sorted by UUID ASC).
         Linearization point in PostgreSQL. Never called while holding GPU loads;
         the caller must already have loaded, warmed, and health-verified the new
         deployment before invoking this method.
         """
-        route_stmt = (
-            select(ModelRoutingORM).where(ModelRoutingORM.model_id == model_id).with_for_update()
-        )
-        route_row = (await self._session.execute(route_stmt)).scalar_one_or_none()
+        route_row = await self.lock_model_routing_scope(model_id)
         current_gen = route_row.activation_generation if route_row is not None else 0
         if expected_generation is not None and current_gen != expected_generation:
             raise DeploymentError(
@@ -441,10 +462,29 @@ class DeploymentRepository:
                 f"current is {current_gen}.",
             )
 
-        dep_stmt = (
-            select(DeploymentORM).where(DeploymentORM.id == new_deployment_id).with_for_update()
+        old_dep_id: UUID | None = (
+            route_row.active_deployment_id
+            if route_row is not None and route_row.active_deployment_id != new_deployment_id
+            else None
         )
-        dep_row = (await self._session.execute(dep_stmt)).scalar_one_or_none()
+        target_dep_ids = sorted(
+            {new_deployment_id} | ({old_dep_id} if old_dep_id is not None else set())
+        )
+        locked_rows = (
+            (
+                await self._session.execute(
+                    select(DeploymentORM)
+                    .where(DeploymentORM.id.in_(target_dep_ids))
+                    .order_by(DeploymentORM.id.asc())
+                    .with_for_update()
+                )
+            )
+            .scalars()
+            .all()
+        )
+        locked_by_id = {row.id: row for row in locked_rows}
+
+        dep_row = locked_by_id.get(new_deployment_id)
         if dep_row is None or dep_row.model_id != model_id:
             raise DeploymentError(
                 DeploymentErrorCode.NOT_FOUND,
@@ -483,7 +523,6 @@ class DeploymentRepository:
 
         now = _utcnow()
         next_gen = current_gen + 1
-        old_dep_id: UUID | None = None
 
         if route_row is None:
             route_row = ModelRoutingORM(
@@ -496,12 +535,8 @@ class DeploymentRepository:
             )
             self._session.add(route_row)
         else:
-            if route_row.active_deployment_id != new_deployment_id:
-                old_dep_id = route_row.active_deployment_id
-                old_stmt = (
-                    select(DeploymentORM).where(DeploymentORM.id == old_dep_id).with_for_update()
-                )
-                old_row = (await self._session.execute(old_stmt)).scalar_one_or_none()
+            if old_dep_id is not None:
+                old_row = locked_by_id.get(old_dep_id)
                 if old_row is not None and old_row.observed_state == DeploymentState.ACTIVE.value:
                     old_row.observed_state = DeploymentState.DRAINING.value
                     old_row.desired_state = DeploymentState.STOPPED.value
@@ -552,8 +587,8 @@ class DeploymentRepository:
         return _to_route_record(row) if row is not None else None
 
     async def clear_route_if_matches(self, model_id: UUID, deployment_id: UUID) -> bool:
-        stmt = select(ModelRoutingORM).where(ModelRoutingORM.model_id == model_id).with_for_update()
-        row = (await self._session.execute(stmt)).scalar_one_or_none()
+        """Delete routing row only if it points to ``deployment_id`` under global lock order."""
+        row = await self.lock_model_routing_scope(model_id)
         if row is None or row.active_deployment_id != deployment_id:
             return False
         await self._session.delete(row)
