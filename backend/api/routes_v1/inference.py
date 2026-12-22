@@ -1,8 +1,14 @@
-"""Authenticated HTTP inference endpoint with authoritative admission checks.
+"""Authenticated HTTP inference endpoint with deployment-aware routing & admission.
 
 Enforces model/version/artifact/precision eligibility inside a short-lived DB
 session closed *before* dispatching to the isolated inference worker, so no
 database transaction is ever held open during GPU execution.
+
+Routing modes (Phase 6):
+1. Explicit ``deployment_id`` -> routes strictly to that deployment's isolated runtime slot.
+2. Omitted ``version`` -> resolves the default active deployment from ``model_routing``.
+3. Explicit ``version`` -> prefers matching serving deployment when active, falling back
+   to Phase 5 direct ``LoadedModelProvenance`` for non-deployment-managed models.
 """
 
 from __future__ import annotations
@@ -33,13 +39,20 @@ from backend.api.v1_schemas import (
 from backend.auth.permissions import AuthenticatedPrincipal, Permission
 from backend.core.config import Settings
 from backend.core.logging import get_request_id
+from backend.database.repositories.deployment_repo import DeploymentRepository
 from backend.database.repositories.registry_repo import SqlAlchemyRegistryRepository
 from backend.database.session import session_scope
+from backend.deployments.contracts import DeploymentState
+from backend.deployments.exceptions import DeploymentError, DeploymentErrorCode
+from backend.deployments.routing import DeploymentRouter
 from backend.registry.contracts import ArtifactFormat, VersionStatus
 from backend.registry.exceptions import RegistryError
 from backend.registry.service import ModelRegistryService
 from backend.services.inference import InferenceGatewayService
-from backend.services.registry_adapter import select_deterministic_artifact
+from backend.services.registry_adapter import (
+    build_artifact_validation_snapshot,
+    select_deterministic_artifact,
+)
 from backend.storage.local import LocalArtifactStore
 
 router = APIRouter(prefix="/inference", tags=["inference"])
@@ -64,7 +77,7 @@ _ENGINE_ERROR_HTTP_MAP: dict[EngineErrorCode, int] = {
 @router.post(
     "/{model_id}",
     response_model=InferenceHttpResponse,
-    summary="Execute inference on a loaded registered model version",
+    summary="Execute inference on an active deployment or loaded registered model version",
 )
 async def run_inference(
     model_id: UUID,
@@ -111,9 +124,15 @@ async def run_inference(
             detail="Inference tensor payload exceeds maximum allowed size.",
         )
 
+    dep_router: DeploymentRouter | None = getattr(request.app.state, "deployment_router", None)
+    resolved_deployment_id: UUID | None = None
+    resolved_instance_id: str | None = None
+    live_snapshot = None
+
     # Short-lived read-only DB check: closed BEFORE GPU/worker inference executes.
     async with session_scope(factory) as session:
         registry = ModelRegistryService(SqlAlchemyRegistryRepository(session), store)
+        dep_repo = DeploymentRepository(session)
         try:
             model = await registry.get_model_by_id(model_id)
         except RegistryError as exc:
@@ -128,8 +147,57 @@ async def run_inference(
                 detail="Model is archived and cannot accept new inference requests.",
             )
 
+        selected_dep = None
+        if payload.deployment_id is not None:
+            selected_dep = await dep_repo.get_deployment(payload.deployment_id)
+            if selected_dep is None or selected_dep.model_id != model.id:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Deployment '{payload.deployment_id}' not found for this model.",
+                )
+            if selected_dep.observed_state not in {DeploymentState.ACTIVE, DeploymentState.READY}:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=(
+                        f"Deployment '{selected_dep.id}' is not serving "
+                        f"(state={selected_dep.observed_state.value})."
+                    ),
+                )
+        elif payload.version is None:
+            route = await dep_repo.get_route(model.id)
+            if route is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"No active deployment configured for model '{model.id}'.",
+                )
+            selected_dep = await dep_repo.get_deployment(route.active_deployment_id)
+            if selected_dep is None or selected_dep.observed_state is not DeploymentState.ACTIVE:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Active deployment is unavailable.",
+                )
+
         versions = await registry.list_versions(model.id, include_archived=True, limit=1000)
-        version = next((v for v in versions if v.version == payload.version), None)
+        if selected_dep is not None:
+            version = next((v for v in versions if v.id == selected_dep.model_version_id), None)
+            if (
+                payload.version is not None
+                and version is not None
+                and version.version != payload.version
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Requested version does not match selected deployment version.",
+                )
+            resolved_deployment_id = selected_dep.id
+            resolved_instance_id = (
+                selected_dep.runtime_instance_key.split("#", 1)[1]
+                if "#" in selected_dep.runtime_instance_key
+                else str(selected_dep.id)
+            )
+        else:
+            version = next((v for v in versions if v.version == payload.version), None)
+
         if version is None or version.model_id != model.id:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -147,6 +215,20 @@ async def run_inference(
                 f"(status={version.status.value}).",
             )
 
+        # If caller specified version only, check if a deployment owns that version's active route.
+        if selected_dep is None and dep_router is not None:
+            route = await dep_repo.get_route(model.id)
+            if route is not None:
+                cand = await dep_repo.get_deployment(route.active_deployment_id)
+                if cand is not None and cand.model_version_id == version.id:
+                    selected_dep = cand
+                    resolved_deployment_id = cand.id
+                    resolved_instance_id = (
+                        cand.runtime_instance_key.split("#", 1)[1]
+                        if "#" in cand.runtime_instance_key
+                        else str(cand.id)
+                    )
+
         artifacts = await registry.list_artifacts_for_version(version.id)
         try:
             selected_artifact = select_deterministic_artifact(
@@ -154,14 +236,48 @@ async def run_inference(
                 model=model,
                 version=version,
                 artifact_format=ArtifactFormat.PYTORCH_STATE_DICT,
-                artifact_id=payload.artifact_id,
-                artifact_sha256=payload.artifact_sha256,
+                artifact_id=(
+                    payload.artifact_id
+                    if payload.artifact_id is not None
+                    else (selected_dep.artifact_id if selected_dep is not None else None)
+                ),
+                artifact_sha256=(
+                    payload.artifact_sha256
+                    if payload.artifact_sha256 is not None
+                    else (selected_dep.artifact_sha256 if selected_dep is not None else None)
+                ),
             )
         except RegistryError as exc:
             raise_for_registry_error(exc)
 
+        # Refresh live artifact-specific snapshot from DB for deployment-managed calls
+        # so revoked or newly failed validation evidence takes effect immediately.
+        if selected_dep is not None:
+            ev_list = await registry.list_validation_records_for_version(version.id)
+            in_shape = tuple(int(d) for d in version.input_schema["shape"])
+            in_dtype = str(version.input_schema.get("dtype", "float32"))
+            sig = f"({','.join(str(d) for d in in_shape)}):{in_dtype}"
+            live_snapshot = build_artifact_validation_snapshot(
+                ev_list,
+                model=model,
+                version=version,
+                artifact=selected_artifact,
+                backend=selected_dep.backend,
+                backend_version=selected_dep.backend_version,
+                device_type=selected_dep.device_type,
+                device_hardware_identity=selected_dep.device_identity or None,
+                precision=selected_dep.precision,
+                input_signature=sig,
+                policy_version=selected_dep.validation_policy_version,
+                require_hardware_identity=(selected_dep.device_type == "cuda"),
+            )
+
     # DB session is now closed; validate loaded runtime provenance & precision eligibility.
-    prov = gateway.get_provenance(model.normalized_name, version.version)
+    prov = gateway.get_provenance(
+        model.normalized_name,
+        version.version,
+        instance_id=resolved_instance_id,
+    )
     if prov is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -190,9 +306,19 @@ async def run_inference(
                 f"loaded precision '{prov.precision}'."
             ),
         )
+
+    effective_snapshot = live_snapshot if live_snapshot is not None else prov.validation_snapshot
+    if live_snapshot is not None:
+        gateway.update_validation_snapshot(
+            model.normalized_name,
+            version.version,
+            live_snapshot,
+            instance_id=resolved_instance_id,
+        )
+
     try:
         enforce_artifact_batch_eligibility(
-            snapshot=prov.validation_snapshot,
+            snapshot=effective_snapshot,
             architecture=model.architecture,
             model_id=model.normalized_name,
             model_version=version.version,
@@ -217,6 +343,24 @@ async def run_inference(
     req_id = payload.request_id or get_request_id() or str(uuid4())
     timeout_s = (payload.timeout_ms / 1000.0) if payload.timeout_ms is not None else None
 
+    acquired_slot_dep: UUID | None = None
+    if resolved_deployment_id is not None and dep_router is not None:
+        try:
+            resolved_instance_id = await dep_router.acquire_slot(resolved_deployment_id)
+            acquired_slot_dep = resolved_deployment_id
+        except DeploymentError as exc:
+            code_status = (
+                status.HTTP_503_SERVICE_UNAVAILABLE
+                if exc.code
+                in {
+                    DeploymentErrorCode.DEPLOYMENT_DRAINING,
+                    DeploymentErrorCode.DEPLOYMENT_NOT_ACTIVE,
+                }
+                else status.HTTP_409_CONFLICT
+            )
+            raise HTTPException(status_code=code_status, detail=exc.message) from exc
+
+    succeeded = False
     try:
         infer_resp, used_prov = await gateway.execute_inference(
             normalized_name=model.normalized_name,
@@ -228,7 +372,9 @@ async def run_inference(
             raw_bytes=raw_bytes,
             precision=requested_precision,
             timeout_s=timeout_s,
+            instance_id=resolved_instance_id,
         )
+        succeeded = True
     except EngineError as exc:
         http_status = _ENGINE_ERROR_HTTP_MAP.get(exc.code, status.HTTP_500_INTERNAL_SERVER_ERROR)
         safe_msg = (
@@ -237,6 +383,9 @@ async def run_inference(
             else exc.message
         )
         raise HTTPException(status_code=http_status, detail=safe_msg) from exc
+    finally:
+        if acquired_slot_dep is not None and dep_router is not None:
+            await dep_router.release_slot(acquired_slot_dep, succeeded=succeeded)
 
     out_vals = list(
         struct.unpack(
@@ -247,10 +396,12 @@ async def run_inference(
     t = infer_resp.timing
     return InferenceHttpResponse(
         request_id=infer_resp.request_id,
+        deployment_id=str(resolved_deployment_id) if resolved_deployment_id is not None else None,
         model_id=str(model.id),
-        version=infer_resp.model.version,
+        version=version.version,
         artifact_id=str(used_prov.artifact_id) if used_prov is not None else None,
         artifact_sha256=used_prov.artifact_sha256 if used_prov is not None else None,
+        backend=infer_resp.backend,
         device=infer_resp.device,
         precision=infer_resp.precision.value,
         output_shape=list(infer_resp.output.shape),

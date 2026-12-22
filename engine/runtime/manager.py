@@ -6,7 +6,7 @@ import asyncio
 import threading
 
 from engine.contracts.configuration import ModelIdentity, ModelSpec
-from engine.contracts.metadata import ModelStatus, RuntimeHealth
+from engine.contracts.metadata import HardwareCapabilities, ModelStatus, RuntimeHealth
 from engine.contracts.requests import InferenceRequest
 from engine.contracts.responses import InferenceResponse, InferenceTiming
 from engine.runtime.exceptions import EngineError, EngineErrorCode
@@ -18,6 +18,7 @@ from engine.workers.client import WorkerClient
 from engine.workers.protocol import (
     IPCCommand,
     IPCMessage,
+    hardware_capabilities_from_dict,
     memory_usage_from_dict,
     model_identity_to_dict,
     model_spec_to_dict,
@@ -67,6 +68,7 @@ class RuntimeManager:
         self._counters = RuntimeCounters()
         self._lock = threading.Lock()
         self._active_request_ids: set[str] = set()
+        self._in_flight_by_key: dict[str, int] = {}
         self._loaded_specs: dict[str, ModelSpec] = {}
         self._started = False
 
@@ -151,6 +153,37 @@ class RuntimeManager:
         )
         return model_status_from_dict(msg.header["payload"]["status"])
 
+    def is_loaded(self, identity: ModelIdentity) -> bool:
+        """Return True if ``identity`` is currently tracked as loaded."""
+        with self._lock:
+            return identity.key in self._loaded_specs
+
+    def loaded_keys(self) -> list[str]:
+        """Return a snapshot list of loaded runtime instance keys."""
+        with self._lock:
+            return list(self._loaded_specs.keys())
+
+    def get_in_flight_count(self, identity: ModelIdentity) -> int:
+        """Return active parent-side in-flight request count for ``identity``."""
+        with self._lock:
+            return self._in_flight_by_key.get(identity.key, 0)
+
+    def get_hardware_capabilities(
+        self,
+        *,
+        device_index: int = 0,
+        probe_cuda: bool = False,
+        timeout_s: float = 10.0,
+    ) -> HardwareCapabilities:
+        """Query verified hardware and memory capabilities inside the worker process."""
+        client = self._require_client()
+        msg = client.call_sync(
+            IPCCommand.GET_HARDWARE_CAPABILITIES,
+            {"device_index": device_index, "probe_cuda": probe_cuda},
+            timeout_s=timeout_s,
+        )
+        return hardware_capabilities_from_dict(msg.header["payload"]["capabilities"])
+
     def _prepare_infer(
         self,
         request: InferenceRequest,
@@ -206,6 +239,7 @@ class RuntimeManager:
                 raise
 
             self._active_request_ids.add(request.request_id)
+            self._in_flight_by_key[key] = self._in_flight_by_key.get(key, 0) + 1
             self._counters.inc_accepted()
 
         payload: dict[str, object] = {
@@ -221,9 +255,15 @@ class RuntimeManager:
         }
         return admission_ns, payload
 
-    def _finalize_request_id(self, request_id: str) -> None:
+    def _finalize_request_id(self, request_id: str, model_key: str | None = None) -> None:
         with self._lock:
             self._active_request_ids.discard(request_id)
+            if model_key is not None:
+                rem = self._in_flight_by_key.get(model_key, 0) - 1
+                if rem <= 0:
+                    self._in_flight_by_key.pop(model_key, None)
+                else:
+                    self._in_flight_by_key[model_key] = rem
 
     def _build_inference_response(
         self,
@@ -281,7 +321,7 @@ class RuntimeManager:
         try:
             msg_id, fut = client.submit(IPCCommand.INFER, payload, request.tensor.data)
         except EngineError as exc:
-            self._finalize_request_id(request.request_id)
+            self._finalize_request_id(request.request_id, request.model.key)
             if exc.code in {EngineErrorCode.QUEUE_FULL, EngineErrorCode.WORKER_UNAVAILABLE}:
                 self._counters.rollback_accepted_to_rejected()
             else:
@@ -308,7 +348,7 @@ class RuntimeManager:
                 self._counters.mark_failed()
             raise
         finally:
-            self._finalize_request_id(request.request_id)
+            self._finalize_request_id(request.request_id, request.model.key)
 
     async def async_infer(
         self,
@@ -334,7 +374,7 @@ class RuntimeManager:
                 request.tensor.data,
             )
         except EngineError as exc:
-            self._finalize_request_id(request.request_id)
+            self._finalize_request_id(request.request_id, request.model.key)
             if exc.code in {EngineErrorCode.QUEUE_FULL, EngineErrorCode.WORKER_UNAVAILABLE}:
                 self._counters.rollback_accepted_to_rejected()
             else:
@@ -366,7 +406,7 @@ class RuntimeManager:
                 self._counters.mark_failed()
             raise
         finally:
-            self._finalize_request_id(request.request_id)
+            self._finalize_request_id(request.request_id, request.model.key)
 
     def health_check(self, timeout_s: float = 5.0) -> RuntimeHealth:
         """Inspect runtime, worker liveness, queue state, memory, and counters."""
@@ -419,6 +459,11 @@ class RuntimeManager:
                 ready_models=ready,
                 counters=self._counters.snapshot(loaded_models=loaded),
                 memory=mem,
+                device_hardware_identity=(
+                    str(body["device_hardware_identity"])
+                    if body.get("device_hardware_identity") is not None
+                    else None
+                ),
             )
         except EngineError as exc:
             return RuntimeHealth(

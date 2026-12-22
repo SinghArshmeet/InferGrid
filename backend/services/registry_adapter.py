@@ -118,37 +118,39 @@ def build_artifact_validation_snapshot(
     precision: str,
     input_signature: str,
     policy_version: str = "combined_v1",
+    require_hardware_identity: bool = False,
 ) -> ArtifactBatchValidationSnapshot:
     """Build an immutable discrete batch-eligibility snapshot strictly for one artifact.
 
     Never interpolates intermediate batch sizes between min and max. Any batch size
     with a ``VALIDATED_FAIL`` record is excluded from ``passed_batch_sizes``.
+    When ``require_hardware_identity=True``, an omitted/blank hardware identity
+    produces an empty snapshot so CUDA deployments never inherit foreign-GPU evidence.
     """
     passed: set[int] = set()
     failed: set[int] = set()
-    hw_id = device_hardware_identity or ""
+    cleaned_hw = device_hardware_identity.strip() if device_hardware_identity else None
+    hw_id = cleaned_hw or ""
 
-    for rec in evidence_list:
-        hw_ok = (
-            device_hardware_identity is None
-            or rec.device_hardware_identity == device_hardware_identity
-        )
-        if not (
-            rec.artifact_id == artifact.id
-            and rec.artifact_digest.lower() == artifact.sha256_digest.lower()
-            and rec.backend == backend
-            and rec.backend_version == backend_version
-            and rec.device_type == device_type
-            and hw_ok
-            and rec.precision == precision
-            and rec.input_signature == input_signature
-            and rec.validation_policy_version == policy_version
-        ):
-            continue
-        if rec.validation_status is ValidationOutcome.VALIDATED_PASS:
-            passed.add(rec.batch_size)
-        elif rec.validation_status is ValidationOutcome.VALIDATED_FAIL:
-            failed.add(rec.batch_size)
+    if not (require_hardware_identity and not cleaned_hw):
+        for rec in evidence_list:
+            hw_ok = cleaned_hw is None or rec.device_hardware_identity == cleaned_hw
+            if not (
+                rec.artifact_id == artifact.id
+                and rec.artifact_digest.lower() == artifact.sha256_digest.lower()
+                and rec.backend == backend
+                and rec.backend_version == backend_version
+                and rec.device_type == device_type
+                and hw_ok
+                and rec.precision == precision
+                and rec.input_signature == input_signature
+                and rec.validation_policy_version == policy_version
+            ):
+                continue
+            if rec.validation_status is ValidationOutcome.VALIDATED_PASS:
+                passed.add(rec.batch_size)
+            elif rec.validation_status is ValidationOutcome.VALIDATED_FAIL:
+                failed.add(rec.batch_size)
 
     # Fail-safe: any recorded failure overrides a passing record for the same batch size.
     passed -= failed
@@ -185,6 +187,8 @@ async def resolve_verified_model_spec(
     warmup_iterations: int = 1,
     artifact_id: UUID | None = None,
     artifact_sha256: str | None = None,
+    instance_id: str | None = None,
+    require_hardware_identity: bool | None = None,
 ) -> tuple[ModelSpec, ArtifactRecord]:
     """Deterministically resolve, verify, and translate a registered artifact into ``ModelSpec``.
 
@@ -213,7 +217,18 @@ async def resolve_verified_model_spec(
 
     evidence = None
     snapshot: ArtifactBatchValidationSnapshot | None = None
+    enforce_hw = (
+        require_hardware_identity
+        if require_hardware_identity is not None
+        else (require_validation_evidence and device is DeviceKind.CUDA)
+    )
     if require_validation_evidence:
+        if enforce_hw and not (device_hardware_identity and device_hardware_identity.strip()):
+            raise RegistryError(
+                RegistryErrorCode.PRECISION_NOT_VALIDATED,
+                "STANDARD CUDA deployments require a verified device_hardware_identity "
+                "matching validation evidence.",
+            )
         ev_list = await registry.list_validation_records_for_version(version.id)
         in_shape = tuple(int(d) for d in version.input_schema["shape"])
         in_dtype = str(version.input_schema.get("dtype", "float32"))
@@ -228,6 +243,7 @@ async def resolve_verified_model_spec(
             precision=precision.value,
             batch_size=batch_size,
             input_signature=sig,
+            require_hardware_identity=enforce_hw,
         )
         snapshot = build_artifact_validation_snapshot(
             ev_list,
@@ -240,6 +256,7 @@ async def resolve_verified_model_spec(
             device_hardware_identity=device_hardware_identity,
             precision=precision.value,
             input_signature=sig,
+            require_hardware_identity=enforce_hw,
         )
 
     resolved_path = store.get(artifact.storage_key)
@@ -257,6 +274,7 @@ async def resolve_verified_model_spec(
         max_batch_size=max_batch_size,
         warmup_iterations=warmup_iterations,
         artifact_path=str(resolved_path),
+        instance_id=instance_id,
     )
     if snapshot is not None:
         spec = replace(spec, validation_snapshot=snapshot)

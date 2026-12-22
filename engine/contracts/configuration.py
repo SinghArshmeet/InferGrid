@@ -59,20 +59,34 @@ class TensorDType(StrEnum):
 
 @dataclass(frozen=True)
 class ModelIdentity:
-    """Immutable logical identifier and version for a model instance."""
+    """Immutable logical identifier, version, and optional deployment instance key."""
 
     model_id: str
     version: str
+    instance_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.model_id.strip():
             raise ValueError("model_id must not be empty")
         if not self.version.strip():
             raise ValueError("version must not be empty")
+        if self.instance_id is not None:
+            cleaned = self.instance_id.strip()
+            if not cleaned or any(ch.isspace() for ch in cleaned):
+                raise ValueError("instance_id must be non-empty without whitespace when specified")
+            object.__setattr__(self, "instance_id", cleaned)
 
     @property
     def key(self) -> str:
-        """Canonical string key uniquely identifying ``model_id:version``."""
+        """Canonical runtime slot key.
+
+        Returns ``model_id:version`` when ``instance_id`` is omitted (preserving
+        backward compatibility) and ``model_id:version#instance_id`` for isolated
+        deployment instances so identical versions with distinct artifacts or
+        precision configurations never collide.
+        """
+        if self.instance_id is not None:
+            return f"{self.model_id}:{self.version}#{self.instance_id}"
         return f"{self.model_id}:{self.version}"
 
 

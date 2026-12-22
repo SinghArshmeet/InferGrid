@@ -10,13 +10,16 @@ from engine.contracts.requests import TensorPayload
 
 @dataclass(frozen=True)
 class MemoryUsage:
-    """Process-local memory snapshot reported by an inference backend."""
+    """Process-local and optional device-wide memory snapshot reported by a worker."""
 
     cpu_rss_mib: float | None = None
     gpu_allocated_mib: float | None = None
     gpu_reserved_mib: float | None = None
     gpu_peak_allocated_mib: float | None = None
     gpu_peak_reserved_mib: float | None = None
+    gpu_total_mib: float | None = None
+    gpu_free_mib: float | None = None
+    cpu_available_mib: float | None = None
 
 
 @dataclass(frozen=True)

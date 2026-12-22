@@ -42,18 +42,23 @@ def match_validation_evidence(
     input_signature: str,
     device_hardware_identity: str | None = None,
     policy_version: str = "combined_v1",
+    require_hardware_identity: bool = False,
 ) -> ValidationEvidenceRecord | None:
     """Return validation evidence matching exact artifact SHA-256 and runtime identity.
 
     A different artifact digest, backend version, hardware identity, precision,
     device, batch size, or input signature intentionally returns ``None`` so
     validation is never inherited across distinct artifacts or machines.
+
+    When ``require_hardware_identity=True`` (enforced for STANDARD CUDA
+    deployments), an omitted or empty ``device_hardware_identity`` returns
+    ``None`` instead of matching arbitrary GPU records.
     """
+    cleaned_hw = device_hardware_identity.strip() if device_hardware_identity else None
+    if require_hardware_identity and not cleaned_hw:
+        return None
     for rec in evidence_list:
-        hw_match = (
-            device_hardware_identity is None
-            or rec.device_hardware_identity == device_hardware_identity
-        )
+        hw_match = cleaned_hw is None or rec.device_hardware_identity == cleaned_hw
         if (
             rec.artifact_id == artifact.id
             and rec.artifact_digest == artifact.sha256_digest
@@ -145,6 +150,7 @@ def build_engine_model_spec(
     max_batch_size: int = 32,
     warmup_iterations: int = 2,
     artifact_path: str | None = None,
+    instance_id: str | None = None,
 ) -> ModelSpec:
     """Validate ownership + provenance and construct an engine ``ModelSpec``."""
     if version.model_id != model.id:
@@ -162,7 +168,11 @@ def build_engine_model_spec(
     in_schema = version.input_schema
     out_schema = version.output_schema
     return ModelSpec(
-        identity=ModelIdentity(model_id=model.normalized_name, version=version.version),
+        identity=ModelIdentity(
+            model_id=model.normalized_name,
+            version=version.version,
+            instance_id=instance_id,
+        ),
         architecture=model.architecture,
         input_spec=TensorSpec(
             name=str(in_schema.get("name", "input")),

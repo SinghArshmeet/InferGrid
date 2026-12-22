@@ -79,6 +79,22 @@ class RuntimeCountersSnapshot:
 
 
 @dataclass(frozen=True)
+class HardwareCapabilities:
+    """Verified hardware and memory capability report sampled inside the worker."""
+
+    backend_version: str
+    cuda_available: bool
+    device_index: int = 0
+    device_hardware_identity: str | None = None
+    gpu_total_mib: float | None = None
+    gpu_free_mib: float | None = None
+    gpu_allocated_mib: float | None = None
+    gpu_reserved_mib: float | None = None
+    cpu_total_mib: float | None = None
+    cpu_available_mib: float | None = None
+
+
+@dataclass(frozen=True)
 class RuntimeHealth:
     """Health snapshot describing runtime, worker, and loaded models."""
 
@@ -92,4 +108,5 @@ class RuntimeHealth:
     ready_models: int
     counters: RuntimeCountersSnapshot
     memory: MemoryUsage | None = None
+    device_hardware_identity: str | None = None
     detail: str | None = None

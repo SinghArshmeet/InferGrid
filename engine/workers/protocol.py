@@ -29,10 +29,16 @@ from engine.contracts.configuration import (
     TensorDType,
     TensorSpec,
 )
-from engine.contracts.metadata import ModelLifecycleState, ModelMetadata, ModelStatus
+from engine.contracts.metadata import (
+    HardwareCapabilities,
+    ModelLifecycleState,
+    ModelMetadata,
+    ModelStatus,
+)
 from engine.contracts.requests import TensorPayload
 from engine.contracts.responses import InferenceTiming, MemoryUsage
 from engine.runtime.exceptions import EngineError, EngineErrorCode
+from engine.runtime.precision import ArtifactBatchValidationSnapshot
 
 PROTOCOL_VERSION = "v1"
 HEADER_PREFIX_STRUCT = struct.Struct("!I")
@@ -49,6 +55,7 @@ class IPCCommand(StrEnum):
     GET_MODEL_STATUS = "get_model_status"
     INFER = "infer"
     HEALTH_CHECK = "health_check"
+    GET_HARDWARE_CAPABILITIES = "get_hardware_capabilities"
     SHUTDOWN = "shutdown"
 
 
@@ -117,11 +124,19 @@ def recv_ipc_message(conn: Connection) -> IPCMessage:
 
 
 def model_identity_to_dict(identity: ModelIdentity) -> dict[str, str]:
-    return {"model_id": identity.model_id, "version": identity.version}
+    data: dict[str, str] = {"model_id": identity.model_id, "version": identity.version}
+    if identity.instance_id is not None:
+        data["instance_id"] = identity.instance_id
+    return data
 
 
 def model_identity_from_dict(data: dict[str, Any]) -> ModelIdentity:
-    return ModelIdentity(model_id=str(data["model_id"]), version=str(data["version"]))
+    raw_instance = data.get("instance_id")
+    return ModelIdentity(
+        model_id=str(data["model_id"]),
+        version=str(data["version"]),
+        instance_id=str(raw_instance) if raw_instance is not None else None,
+    )
 
 
 def tensor_spec_to_dict(spec: TensorSpec) -> dict[str, Any]:
@@ -136,10 +151,54 @@ def tensor_spec_from_dict(data: dict[str, Any]) -> TensorSpec:
     )
 
 
+def validation_snapshot_to_dict(
+    snapshot: ArtifactBatchValidationSnapshot | None,
+) -> dict[str, Any] | None:
+    if snapshot is None:
+        return None
+    return {
+        "model_id": snapshot.model_id,
+        "model_version": snapshot.model_version,
+        "artifact_id": snapshot.artifact_id,
+        "artifact_sha256": snapshot.artifact_sha256,
+        "backend": snapshot.backend,
+        "backend_version": snapshot.backend_version,
+        "device_type": snapshot.device_type,
+        "device_hardware_identity": snapshot.device_hardware_identity,
+        "precision": snapshot.precision,
+        "input_signature": snapshot.input_signature,
+        "policy_version": snapshot.policy_version,
+        "passed_batch_sizes": sorted(snapshot.passed_batch_sizes),
+        "failed_batch_sizes": sorted(snapshot.failed_batch_sizes),
+    }
+
+
+def validation_snapshot_from_dict(
+    data: dict[str, Any] | None,
+) -> ArtifactBatchValidationSnapshot | None:
+    if data is None:
+        return None
+    return ArtifactBatchValidationSnapshot(
+        model_id=str(data["model_id"]),
+        model_version=str(data["model_version"]),
+        artifact_id=str(data["artifact_id"]),
+        artifact_sha256=str(data["artifact_sha256"]),
+        backend=str(data["backend"]),
+        backend_version=str(data["backend_version"]),
+        device_type=str(data["device_type"]),
+        device_hardware_identity=str(data["device_hardware_identity"]),
+        precision=str(data["precision"]),
+        input_signature=str(data["input_signature"]),
+        policy_version=str(data["policy_version"]),
+        passed_batch_sizes=frozenset(int(b) for b in data["passed_batch_sizes"]),
+        failed_batch_sizes=frozenset(int(b) for b in data.get("failed_batch_sizes", [])),
+    )
+
+
 def model_spec_to_dict(spec: ModelSpec) -> dict[str, Any]:
     cfg = spec.backend_config
     prec = cfg.precision
-    return {
+    out: dict[str, Any] = {
         "identity": model_identity_to_dict(spec.identity),
         "architecture": spec.architecture,
         "input_spec": tensor_spec_to_dict(spec.input_spec),
@@ -168,6 +227,9 @@ def model_spec_to_dict(spec: ModelSpec) -> dict[str, Any]:
             "artifact_sha256": cfg.artifact_sha256,
         },
     }
+    if spec.validation_snapshot is not None:
+        out["validation_snapshot"] = validation_snapshot_to_dict(spec.validation_snapshot)
+    return out
 
 
 def model_spec_from_dict(data: dict[str, Any]) -> ModelSpec:
@@ -205,6 +267,7 @@ def model_spec_from_dict(data: dict[str, Any]) -> ModelSpec:
                 str(cfg["artifact_sha256"]) if cfg.get("artifact_sha256") is not None else None
             ),
         ),
+        validation_snapshot=validation_snapshot_from_dict(data.get("validation_snapshot")),
     )
 
 
@@ -217,6 +280,9 @@ def memory_usage_to_dict(mem: MemoryUsage | None) -> dict[str, Any] | None:
         "gpu_reserved_mib": mem.gpu_reserved_mib,
         "gpu_peak_allocated_mib": mem.gpu_peak_allocated_mib,
         "gpu_peak_reserved_mib": mem.gpu_peak_reserved_mib,
+        "gpu_total_mib": mem.gpu_total_mib,
+        "gpu_free_mib": mem.gpu_free_mib,
+        "cpu_available_mib": mem.cpu_available_mib,
     }
 
 
@@ -229,6 +295,43 @@ def memory_usage_from_dict(data: dict[str, Any] | None) -> MemoryUsage | None:
         gpu_reserved_mib=data.get("gpu_reserved_mib"),
         gpu_peak_allocated_mib=data.get("gpu_peak_allocated_mib"),
         gpu_peak_reserved_mib=data.get("gpu_peak_reserved_mib"),
+        gpu_total_mib=data.get("gpu_total_mib"),
+        gpu_free_mib=data.get("gpu_free_mib"),
+        cpu_available_mib=data.get("cpu_available_mib"),
+    )
+
+
+def hardware_capabilities_to_dict(caps: HardwareCapabilities) -> dict[str, Any]:
+    return {
+        "backend_version": caps.backend_version,
+        "cuda_available": caps.cuda_available,
+        "device_index": caps.device_index,
+        "device_hardware_identity": caps.device_hardware_identity,
+        "gpu_total_mib": caps.gpu_total_mib,
+        "gpu_free_mib": caps.gpu_free_mib,
+        "gpu_allocated_mib": caps.gpu_allocated_mib,
+        "gpu_reserved_mib": caps.gpu_reserved_mib,
+        "cpu_total_mib": caps.cpu_total_mib,
+        "cpu_available_mib": caps.cpu_available_mib,
+    }
+
+
+def hardware_capabilities_from_dict(data: dict[str, Any]) -> HardwareCapabilities:
+    return HardwareCapabilities(
+        backend_version=str(data["backend_version"]),
+        cuda_available=bool(data["cuda_available"]),
+        device_index=int(data.get("device_index", 0)),
+        device_hardware_identity=(
+            str(data["device_hardware_identity"])
+            if data.get("device_hardware_identity") is not None
+            else None
+        ),
+        gpu_total_mib=data.get("gpu_total_mib"),
+        gpu_free_mib=data.get("gpu_free_mib"),
+        gpu_allocated_mib=data.get("gpu_allocated_mib"),
+        gpu_reserved_mib=data.get("gpu_reserved_mib"),
+        cpu_total_mib=data.get("cpu_total_mib"),
+        cpu_available_mib=data.get("cpu_available_mib"),
     )
 
 
