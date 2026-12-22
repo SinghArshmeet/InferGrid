@@ -2,7 +2,7 @@
 
 InferGrid is a self-hosted, single-GPU AI inference and model deployment platform inspired by NVIDIA Triton Inference Server and NVIDIA TensorRT.
 
-> **Current Status:** Through **Phase 5** (branch `feat/api-authentication`) — FastAPI control-plane REST API, Argon2id + JWT auth, RBAC, scoped API keys, Redis 7.4 atomic sliding-window rate limiting, PostgreSQL 16.16 model registry + ownership, verified artifact-to-inference loading, spawn-isolated PyTorch CPU/CUDA worker, and benchmark/audit suite.
+> **Current Status:** **Phase 6** (`feat/deployment-manager`, building on `v0.3.0-api`) — Persistent PostgreSQL-backed deployment orchestration, atomic version activation, graceful request draining, rollback, restart reconciliation, hardware-verified CUDA validation, RBAC REST API, Redis 7.4 rate limiting, isolated PyTorch CPU/CUDA worker, and benchmark/audit suite.
 
 ## Implemented Capabilities
 
@@ -10,13 +10,12 @@ InferGrid is a self-hosted, single-GPU AI inference and model deployment platfor
 - **Verified Artifact-to-Inference (`backend/services/`, `engine/backends/pytorch.py`):** Explicit startup model loading (`INFERGRID_STARTUP_MODELS`, disabled by default), deterministic artifact selection (`artifact_id` / `artifact_sha256`), authoritative pre-dispatch eligibility checks (non-archived `READY` version + provenance match), and `weights_only=True` SHA-256-verified loading with no silent fallback to torchvision defaults.
 - **Benchmark & Numerical Audit Suite (`benchmarks/`):** Reproducible CPU FP32, CUDA FP32 (strict `allow_tf32=False`), and CUDA FP16 benchmarking with CUDA event timing, NVML/process memory separation, `combined_v1` diagnostic validation, JSON/CSV/Markdown exports, and PNG/SVG charts.
 - **Core Inference Engine (`engine/`):** Backend-neutral contracts, `InferenceBackend` ABC, `PyTorchBackend` (`tiny_conv`, `resnet18`, `resnet50`), explicit lifecycle state machine, Phase 2.5 precision eligibility gate, zero-pickle binary IPC over a `spawn`-isolated worker, bounded end-to-end admission (`QUEUE_FULL`), crash recovery, and async `RuntimeManager`.
+- **Persistent Model Deployment Manager (`backend/deployments/`, `backend/api/routes_v1/deployments.py`):** PostgreSQL 16 schema (`0003_deployment_management`: `deployments`, `deployment_events`, `model_routing`, `deployment_operations`), explicit lifecycle state machine, tracked async operations with `Idempotency-Key`, serialized resource admission, two-step CAS atomic activation, per-deployment request draining, rollback, restart reconciliation, and worker-verified CUDA hardware identity matching.
 - **Model Registry & Artifact Storage (`backend/registry/`, `backend/database/`, `backend/storage/`):** PostgreSQL 16 schema (SQLAlchemy 2.x async + Alembic), strict `MAJOR.MINOR.PATCH` immutable versioning, digest-pinned validation provenance, append-only `registry_events`, and hardened content-addressed `LocalArtifactStore` (S3/R2-ready interface).
 
 ## Planned (Not Yet Implemented)
 
-- Live REST API endpoints for model registration/deployment/inference
-- Authentication & rate limiting
-- Dynamic batching & GPU admission scheduling
+- Dynamic batching & advanced GPU admission scheduling
 - ONNX Runtime & TensorRT backends
 - Custom C++17 / CUDA kernels (CMake + Pybind11)
 - Prometheus metrics & React/TypeScript admin dashboard
