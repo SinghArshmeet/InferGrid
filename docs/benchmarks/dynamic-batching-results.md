@@ -91,29 +91,40 @@
 
 ### Authenticated HTTP End-to-End Benchmarks (Uvicorn + JWT + PostgreSQL 16 + Redis 7 + Deployment Routing)
 
-*Isolated benchmark rate limit `rate_limit_inference_per_min=100000`; production defaults unchanged. Client pre-encoded JSON payloads (`150,528` floats/image); client JSON encode measured separately (`94.4–109.8 ms`/req).*
+*Isolated benchmark rate limit `rate_limit_inference_per_min=100000`; production defaults unchanged. JSON request payloads (`150,528` float32 elements, `~2.82 MiB` JSON) were **pre-encoded offline before the timed loop** (`client_json_encode_mean_ms=94.4–109.8 ms` is an **offline client cost**, NOT inside timed HTTP latency). All latency percentiles below cover **successful requests only** (`errors=0`, `rejected=0`). Sample sizes are small (`N=12–64` per point), so P99 values should be treated as indicative single-run observations rather than statistically tight tail bounds.*
 
-| Model | Concurrency | Seq rps | Dyn rps | Δ rps | Seq P50 / P99 ms | Dyn P50 / P99 ms | Dyn avgBS | Batched Reqs | Errors / Rej | Top-1 Agree | Max Err |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| ResNet-18 FP32 | 1 | 9.38 | 9.61 | +2.5% | 100.0 / 131.0 | 102.6 / 110.5 | 1.00 | 0 / 16 | 0 / 0 | 1.00 | `0.0` |
-| ResNet-18 FP32 | 4 | 10.39 | 10.71 | +3.1% | 346.6 / 514.4 | 348.6 / 559.5 | 1.13 | 2 / 16 | 0 / 0 | 1.00 | `9.54e-07` |
-| ResNet-18 FP32 | 8 | 10.08 | 10.05 | -0.3% | 672.5 / 1215.9 | 724.6 / 1007.9 | 1.00 | 0 / 16 | 0 / 0 | 1.00 | `0.0` |
-| ResNet-18 FP32 | 16 | 10.11 | 10.32 | +2.1% | 1468.8 / 2670.0 | 1393.8 / 2529.5 | 1.25 | 8 / 32 | 0 / 0 | 1.00 | `9.54e-07` |
-| ResNet-18 FP32 | 32 | 9.28 | 9.99 | +7.7% | 2673.3 / 6865.3 | 2291.3 / 6359.3 | 1.09 | 6 / 64 | 0 / 0 | 1.00 | `9.54e-07` |
-| ResNet-50 FP32 | 1 | 7.53 | 7.39 | -1.9% | 131.3 / 135.4 | 131.5 / 154.5 | 1.00 | 0 / 12 | 0 / 0 | 1.00 | `0.0` |
-| ResNet-50 FP32 | 4 | 10.42 | 9.53 | -8.5% | 364.0 / 514.4 | 423.6 / 551.4 | 1.33 | 4 / 12 | 0 / 0 | 1.00 | `7.15e-07` |
-| ResNet-50 FP32 | 8 | 9.89 | 10.35 | +4.7% | 669.5 / 1313.8 | 639.8 / 1164.9 | 1.13 | 2 / 16 | 0 / 0 | 1.00 | `7.15e-07` |
-| ResNet-50 FP32 | 16 | 10.07 | 10.29 | +2.2% | 1450.6 / 2457.5 | 1351.5 / 2788.4 | 1.06 | 2 / 32 | 0 / 0 | 1.00 | `4.77e-07` |
-| ResNet-50 FP32 | 32 | 9.74 | 9.73 | -0.1% | 2866.9 / 4900.8 | 2271.9 / 4872.1 | 1.21 | 10 / 48 | 0 / 0 | 1.00 | `7.15e-07` |
+| Model | Concurrency | `N` (OK) | Seq rps | Dyn rps | Δ rps | Seq P50 / P99 ms | Dyn P50 / P99 ms | Dyn avgBS | Batched Reqs | Err / Rej | Top-1 Agree | Max Err |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| ResNet-18 FP32 | 1 | 16 | 9.38 | 9.61 | +2.5% | 100.0 / 131.0 | 102.6 / 110.5 | 1.00 | 0 / 16 | 0 / 0 | 1.00 | `0.0` |
+| ResNet-18 FP32 | 4 | 16 | 10.39 | 10.71 | +3.1% | 346.6 / 514.4 | 348.6 / 559.5 | 1.13 | 2 / 16 | 0 / 0 | 1.00 | `9.54e-07` |
+| ResNet-18 FP32 | 8 | 16 | 10.08 | 10.05 | -0.3% | 672.5 / 1215.9 | 724.6 / 1007.9 | 1.00 | 0 / 16 | 0 / 0 | 1.00 | `0.0` |
+| ResNet-18 FP32 | 16 | 32 | 10.11 | 10.32 | +2.1% | 1468.8 / 2670.0 | 1393.8 / 2529.5 | 1.25 | 8 / 32 | 0 / 0 | 1.00 | `9.54e-07` |
+| ResNet-18 FP32 | 32 | 64 | 9.28 | 9.99 | +7.7% | 2673.3 / 6865.3 | 2291.3 / 6359.3 | 1.09 | 6 / 64 | 0 / 0 | 1.00 | `9.54e-07` |
+| ResNet-50 FP32 | 1 | 12 | 7.53 | 7.39 | -1.9% | 131.3 / 135.4 | 131.5 / 154.5 | 1.00 | 0 / 12 | 0 / 0 | 1.00 | `0.0` |
+| ResNet-50 FP32 | 4 | 12 | 10.42 | 9.53 | -8.5% | 364.0 / 514.4 | 423.6 / 551.4 | 1.33 | 4 / 12 | 0 / 0 | 1.00 | `7.15e-07` |
+| ResNet-50 FP32 | 8 | 16 | 9.89 | 10.35 | +4.7% | 669.5 / 1313.8 | 639.8 / 1164.9 | 1.13 | 2 / 16 | 0 / 0 | 1.00 | `7.15e-07` |
+| ResNet-50 FP32 | 16 | 32 | 10.07 | 10.29 | +2.2% | 1450.6 / 2457.5 | 1351.5 / 2788.4 | 1.06 | 2 / 32 | 0 / 0 | 1.00 | `4.77e-07` |
+| ResNet-50 FP32 | 32 | 48 | 9.74 | 9.73 | -0.1% | 2866.9 / 4900.8 | 2271.9 / 4872.1 | 1.21 | 10 / 48 | 0 / 0 | 1.00 | `7.15e-07` |
 
 **Verified Scheduler Entry:** `GET /api/v1/runtime/status` reported `scheduler_total_batches` increasing continuously from `20` to `255` across HTTP dynamic runs, with multi-request batching observed (`batched_requests_count` up to `8/32` on R18 `c=16` and `10/48` on R50 `c=32`), `0` errors, `0` rejections, and `100.0%` Top-1 agreement.
 
-### Measured Findings vs Profiling Hypotheses
+### Isolated HTTP Codec Stage Micro-Profile (`N=10`, `2,954,796` JSON bytes / `150,528` float32)
 
-- **Measured (not assumed):**
+| Stage | Location | Mean ms | Share of Server Codec |
+|---|---|---:|---:|
+| Client `json.dumps()` | **Offline** (outside timed HTTP loop) | 106.63 | — |
+| Server `json.loads()` | **Timed server path** | 56.09 | 87.0% |
+| Server `InferenceHttpRequest.model_validate()` | **Timed server path** | 4.25 | 6.6% |
+| Server `struct.pack()` | **Timed server path** | 3.83 | 5.9% |
+| Server response `json.dumps()` (`1,000` logits) | **Timed server path** | 0.31 | 0.5% |
+| **Total measured server codec CPU** | **Timed server path** | **64.48** | **100.0%** |
+
+### Measured Findings vs Remaining Hypotheses (Phase 7.2 Correction)
+
+- **Correction to Phase 7.1 wording:** The earlier summary loosely associated the `~9.3–10.7 rps` HTTP ceiling with client JSON encoding (`94.4–109.8 ms`). Because [bench_phase71_http_and_pipeline.py](../../scripts/bench_phase71_http_and_pipeline.py) pre-encodes JSON payloads **before** the timed HTTP loop, client encoding does **not** execute inside timed HTTP requests.
+- **Measured (verified):**
   1. Direct runtime IPC overhead (`ipc_overhead_mean_ms`) is **`0.61–0.98 ms`** — NOT the dominant runtime bottleneck.
-  2. Authenticated HTTP throughput for `150,528`-float JSON payloads caps at **`~9.3–10.7 rps`** identically across **both** ResNet-18 and ResNet-50 and **both** sequential and dynamic modes (`~95–105 ms`/req). Client JSON encoding alone measured **`94.4–109.8 ms`/req**.
-  3. Because requests arrive at the scheduler spaced apart by event-loop request handling, `max_queue_delay_ms=2.0 ms` rarely observes multiple simultaneous requests (`avgBS=1.00–1.33`).
+  2. Server-side JSON decoding/validation/packing alone consumes **`64.48 ms`/req** (`json.loads=56.09 ms`), while response serialization is only `0.31 ms`. The remaining `~30–40 ms`/req gap to the `~93–107 ms`/req observed HTTP service time spans HTTP body transfer/reading, JWT auth, Redis rate limiting, PostgreSQL read-only admission, scheduler queue wait (`2.5–4.8 ms`), IPC (`0.6–1.0 ms`), and GPU execution (`4.6–20.8 ms`) — not yet individually traced under `cProfile`/`py-spy`.
+  3. Because requests finish server-side decoding sequentially on the single asyncio event loop spaced ~`95 ms` apart, `max_queue_delay_ms=2.0 ms` rarely observes multiple simultaneous requests (`avgBS=1.00–1.33`).
   4. Pipelining (`max_in_flight_batches=4`) measurably improves ResNet-50 dynamic throughput by **`+18.3%` to `+29.6%`** and cuts queue wait from `69.4 ms` to `0.88 ms`.
-- **Remaining hypothesis (requires future `cProfile` / `py-spy` + binary HTTP transport experiment):**
-  - Moving the HTTP inference endpoint from JSON float arrays (`list[float]`) to raw binary octet-stream / multipart tensor upload should remove the `~95 ms`/req parsing/validation ceiling on the asyncio event loop and allow real HTTP traffic to realize the `4–5×` runtime batching speedup measured directly on `RuntimeManager`.
+- **Remaining hypothesis (for future Phase 7.3):** Replacing JSON float arrays with raw binary tensor HTTP upload should remove the measured `64.48 ms`/req server codec cost and allow concurrent HTTP traffic to batch heavily.

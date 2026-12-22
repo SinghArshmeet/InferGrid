@@ -69,6 +69,7 @@ stateDiagram-v2
 
 - **Bounded hidden backlog**: dispatch pauses when `in_flight_batches >= max_in_flight_batches` or `WorkerClient` has no free outstanding slot.
 - **No unsafe unload**: `RuntimeManager.unload_model()` rejects unloading while batched requests are queued or executing for that runtime key.
+- **Physical execution ownership on timeout/shutdown (Phase 7.2):** `_execute_scheduled_batch()` forwards an exactly-once thread-safe `batch_exec_done` callback into `RuntimeManager._async_infer_direct()`. On `REQUEST_TIMEOUT` or forced `asyncio.CancelledError` during shutdown, caller futures are resolved promptly, while execution leases and `in_flight_batches` remain held by `WorkerClient` until the late worker reply arrives or worker termination is confirmed.
 - **Queue replacement during deployment switches**: new active routes get distinct `instance_id`s inside `BatchCompatibilityKey`, so old queued requests can never silently execute against a newer model version.
 - **Shared timing honesty**: `InferenceResponse` reports `batch_id`, `batch_size`, `batch_queue_wait_ms`, `batch_exec_ms`, and `is_batched` so shared batch GPU time is never misrepresented as exclusive single-request execution time.
 

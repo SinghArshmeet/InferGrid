@@ -85,6 +85,7 @@ class RuntimeManager:
                 self._execute_scheduled_batch,
                 snapshot_provider=self._get_live_validation_snapshot,
                 worker_slot_available=self._has_worker_queue_slot,
+                has_execution_hook=True,
             )
             if self._batching_config.enabled
             else None
@@ -120,8 +121,14 @@ class RuntimeManager:
         batch_request: InferenceRequest,
         _spec: ModelSpec,
         timeout_s: float | None,
+        *,
+        on_execution_complete: Callable[[], None] | None = None,
     ) -> InferenceResponse:
-        return await self._async_infer_direct(batch_request, timeout_s=timeout_s)
+        return await self._async_infer_direct(
+            batch_request,
+            timeout_s=timeout_s,
+            on_execution_complete=on_execution_complete,
+        )
 
     def update_validation_snapshot(
         self,

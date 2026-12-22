@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import math
+import threading
 import time
 import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from typing import Any
 
 from engine.batching.contracts import (
     BatchCompatibilityKey,
@@ -32,9 +34,7 @@ from engine.workers.protocol import MAX_FRAME_BYTES
 _IPC_HEADER_MARGIN_BYTES = 1024 * 1024  # 1 MiB margin for JSON headers
 _STARVATION_SKIP_LIMIT = 4
 
-BatchExecutorFn = Callable[
-    [InferenceRequest, ModelSpec, float | None], Awaitable[InferenceResponse]
-]
+BatchExecutorFn = Callable[..., Awaitable[InferenceResponse]]
 SnapshotProviderFn = Callable[[str], ArtifactBatchValidationSnapshot | None]
 WorkerSlotCheckFn = Callable[[], bool]
 
@@ -65,6 +65,7 @@ class DynamicBatchScheduler:
         snapshot_provider: SnapshotProviderFn | None = None,
         worker_slot_available: WorkerSlotCheckFn | None = None,
         max_frame_bytes: int = MAX_FRAME_BYTES,
+        has_execution_hook: bool = False,
     ) -> None:
         self._config = config
         self._executor = executor
@@ -72,6 +73,8 @@ class DynamicBatchScheduler:
         self._snapshot_provider = snapshot_provider
         self._worker_slot_available = worker_slot_available
         self._max_frame_bytes = max_frame_bytes
+        self._has_execution_hook = has_execution_hook
+        self._state_lock = threading.Lock()
         self._telemetry = BatchSchedulerTelemetry(config, start_ns=self._clock_ns())
 
         self._queues: dict[BatchCompatibilityKey, deque[QueuedInferenceRequest]] = {}
@@ -741,21 +744,59 @@ class DynamicBatchScheduler:
                 return True
         return False
 
+    def _make_batch_exec_done_hook(self, batch: ScheduledBatch) -> Callable[[], None]:
+        """Create an exactly-once thread-safe physical execution completion hook."""
+        fired = False
+        guard = threading.Lock()
+        loop = self._loop
+        rkey = batch.compat_key.runtime_key
+        item_count = len(batch.items)
+
+        def _release_counters() -> None:
+            with self._state_lock:
+                self._in_flight_batches = max(0, self._in_flight_batches - 1)
+                self._decrement_in_flight(rkey, item_count)
+            self._wakeup.set()
+
+        def _done() -> None:
+            nonlocal fired
+            with guard:
+                if fired:
+                    return
+                fired = True
+            for item in batch.items:
+                item.fire_exec_complete_once()
+            if loop is not None and not loop.is_closed():
+                try:
+                    cur_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+                except RuntimeError:
+                    cur_loop = None
+                if cur_loop is loop:
+                    _release_counters()
+                else:
+                    with contextlib.suppress(RuntimeError):
+                        loop.call_soon_threadsafe(_release_counters)
+            else:
+                with self._state_lock:
+                    self._in_flight_batches = max(0, self._in_flight_batches - 1)
+                    self._decrement_in_flight(rkey, item_count)
+
+        return _done
+
     async def _execute_batch(self, batch: ScheduledBatch) -> None:
         """Execute one merged batch outside any queue lock and split outputs by offset."""
         compat = batch.compat_key
+        batch_exec_done = self._make_batch_exec_done_hook(batch)
         if all(it.future.done() for it in batch.items):
             # Every caller cancelled/timed out before worker dispatch; avoid wasted GPU work.
-            self._complete_batch_failure(
+            self._resolve_batch_callers_failure(
                 batch,
                 EngineError(
                     EngineErrorCode.REQUEST_CANCELLED,
                     "All callers cancelled before batch dispatch.",
                 ),
             )
-            self._in_flight_batches = max(0, self._in_flight_batches - 1)
-            self._decrement_in_flight(compat.runtime_key, len(batch.items))
-            self._wakeup.set()
+            batch_exec_done()
             return
 
         merged_shape = (batch.total_samples, *compat.input_non_batch_shape)
@@ -783,24 +824,45 @@ class DynamicBatchScheduler:
             max_dl = max(int(d) for d in deadlines if d is not None)
             batch_timeout_s = max(0.05, (max_dl - now_ns) / 1_000_000_000.0)
 
+        release_now = True
         try:
-            response = await self._executor(batch_req, batch.spec, batch_timeout_s)
+            exec_kwargs: dict[str, Any] = {}
+            if self._has_execution_hook:
+                exec_kwargs["on_execution_complete"] = batch_exec_done
+            response = await self._executor(batch_req, batch.spec, batch_timeout_s, **exec_kwargs)
             self._validate_batch_response(batch, response)
-            self._complete_batch_success(batch, response)
+            self._resolve_batch_callers_success(batch, response)
+        except asyncio.CancelledError:
+            # Forced shutdown cancellation: fail every unresolved caller future cleanly.
+            # When executor owns the physical execution hook, retain leases & in-flight
+            # counters until the worker actually replies or terminates!
+            self._resolve_batch_callers_failure(
+                batch,
+                EngineError(
+                    EngineErrorCode.SCHEDULER_UNAVAILABLE,
+                    "Batch execution cancelled during scheduler shutdown.",
+                    retryable=True,
+                ),
+            )
+            release_now = not self._has_execution_hook
+            raise
+        except EngineError as exc:
+            self._resolve_batch_callers_failure(batch, exc)
+            if exc.code is EngineErrorCode.REQUEST_TIMEOUT and self._has_execution_hook:
+                # Worker may still be executing: keep leases & in_flight_batches owned
+                # by WorkerClient until late reply or confirmed worker termination.
+                release_now = False
         except Exception as exc:
-            err = (
-                exc
-                if isinstance(exc, EngineError)
-                else EngineError(
+            self._resolve_batch_callers_failure(
+                batch,
+                EngineError(
                     EngineErrorCode.BACKEND_ERROR,
                     f"Batch execution failed: {exc}",
-                )
+                ),
             )
-            self._complete_batch_failure(batch, err)
         finally:
-            self._in_flight_batches = max(0, self._in_flight_batches - 1)
-            self._decrement_in_flight(compat.runtime_key, len(batch.items))
-            self._wakeup.set()
+            if release_now:
+                batch_exec_done()
 
     def _validate_batch_response(self, batch: ScheduledBatch, response: InferenceResponse) -> None:
         out = response.output
@@ -818,7 +880,9 @@ class DynamicBatchScheduler:
                 f"Batch output shape mismatch: expected {expected_shape}, got {out.shape}.",
             )
 
-    def _complete_batch_success(self, batch: ScheduledBatch, response: InferenceResponse) -> None:
+    def _resolve_batch_callers_success(
+        self, batch: ScheduledBatch, response: InferenceResponse
+    ) -> None:
         done_ns = self._clock_ns()
         out = response.output
         compat = batch.compat_key
@@ -883,9 +947,8 @@ class DynamicBatchScheduler:
                     queue_wait_ms=queue_wait_ms,
                     latency_ms=total_ms,
                 )
-            item.fire_exec_complete_once()
 
-    def _complete_batch_failure(self, batch: ScheduledBatch, error: EngineError) -> None:
+    def _resolve_batch_callers_failure(self, batch: ScheduledBatch, error: EngineError) -> None:
         for item in batch.items:
             self._active_request_ids.discard(item.request.request_id)
             self._outstanding_requests = max(0, self._outstanding_requests - 1)
@@ -895,7 +958,6 @@ class DynamicBatchScheduler:
                     self._telemetry.inc_timed_out()
                 else:
                     self._telemetry.inc_failed()
-            item.fire_exec_complete_once()
 
     def fail_all_queued(self, error: EngineError) -> int:
         """Fail all currently queued (not yet dispatched) requests and release their leases."""

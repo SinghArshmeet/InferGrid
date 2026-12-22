@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -181,6 +182,7 @@ class QueuedInferenceRequest:
     """
 
     __slots__ = (
+        "_exec_lock",
         "admission_ns",
         "batch_deadline_ns",
         "bytes_size",
@@ -225,14 +227,17 @@ class QueuedInferenceRequest:
         self.bytes_size = request.tensor.byte_size
         self.cancelled_before_dispatch = False
         self.exec_hook_fired = False
+        self._exec_lock = threading.Lock()
 
     def fire_exec_complete_once(self) -> None:
-        """Invoke ``on_execution_complete`` strictly once."""
-        if self.exec_hook_fired:
-            return
-        self.exec_hook_fired = True
-        if self.on_execution_complete is not None:
-            self.on_execution_complete()
+        """Invoke ``on_execution_complete`` strictly once across all threads."""
+        with self._exec_lock:
+            if self.exec_hook_fired:
+                return
+            self.exec_hook_fired = True
+            hook = self.on_execution_complete
+        if hook is not None:
+            hook()
 
     @property
     def effective_deadline_ns(self) -> int:
