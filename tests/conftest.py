@@ -30,4 +30,7 @@ def test_settings() -> Settings:
         api_host="127.0.0.1",
         api_port=8000,
         api_prefix="/api/v1",
+        database_url=None,
+        redis_url=None,
+        inference_enabled=False,
     )

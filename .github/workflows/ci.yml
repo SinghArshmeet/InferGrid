@@ -33,10 +33,21 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
 
     env:
       INFERGRID_DATABASE_URL: postgresql+asyncpg://infergrid_ci:ci-ephemeral-password@127.0.0.1:5432/infergrid_ci
+      INFERGRID_REDIS_URL: redis://127.0.0.1:6379/15
       INFERGRID_RUN_POSTGRES_TESTS: "1"
+      INFERGRID_RUN_REDIS_TESTS: "1"
 
     steps:
       - name: Checkout repository
