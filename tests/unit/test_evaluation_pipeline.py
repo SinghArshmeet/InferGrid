@@ -8,12 +8,25 @@ import tarfile
 from pathlib import Path
 
 import pytest
-from evaluation.adapters.pytorch import PyTorchEvaluationAdapter, extract_preprocessing_config
+
+pytest.importorskip("numpy")
+pytest.importorskip("PIL")
+
+from evaluation.adapters.pytorch import (
+    PyTorchEvaluationAdapter,
+    extract_preprocessing_config,
+)
 from evaluation.adapters.runtime import InferGridRuntimeAdapter
 from evaluation.contracts import EvaluationConfig, EvaluationProfile
-from evaluation.datasets.base import select_profile_samples, validate_numeric_class_mapping
+from evaluation.datasets.base import (
+    select_profile_samples,
+    validate_numeric_class_mapping,
+)
 from evaluation.datasets.fixtures import build_synthetic_image_fixture
-from evaluation.datasets.imagenet_v2 import build_imagenet_v2_manifest, extract_tar_safely
+from evaluation.datasets.imagenet_v2 import (
+    build_imagenet_v2_manifest,
+    extract_tar_safely,
+)
 from evaluation.runner import run_evaluation
 from evaluation.scorecard import build_scorecard
 from evaluation.visualization import generate_evaluation_charts

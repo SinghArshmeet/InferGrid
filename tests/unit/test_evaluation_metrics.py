@@ -4,27 +4,29 @@ from __future__ import annotations
 
 import math
 
-import numpy as np
 import pytest
-from evaluation.config import DEFAULT_QUALITY_POLICY_V1
-from evaluation.contracts import PolicyVerdict, QualityThresholdPolicy
-from evaluation.metrics.agreement import (
+
+np = pytest.importorskip("numpy")
+
+from evaluation.config import DEFAULT_QUALITY_POLICY_V1  # noqa: E402
+from evaluation.contracts import PolicyVerdict, QualityThresholdPolicy  # noqa: E402
+from evaluation.metrics.agreement import (  # noqa: E402
     align_paired_samples,
     compare_predictions,
     compute_batch_logit_errors,
     topk_from_logits,
 )
-from evaluation.metrics.calibration import compute_calibration_metrics
-from evaluation.metrics.classification import (
+from evaluation.metrics.calibration import compute_calibration_metrics  # noqa: E402
+from evaluation.metrics.classification import (  # noqa: E402
     ClassificationAccumulator,
     compute_classification_metrics,
     deterministic_topk_indices,
 )
-from evaluation.metrics.efficiency import (
+from evaluation.metrics.efficiency import (  # noqa: E402
     compute_efficiency_comparison,
     compute_efficiency_metrics,
 )
-from evaluation.metrics.statistics import (
+from evaluation.metrics.statistics import (  # noqa: E402
     mcnemar_test,
     paired_stratified_bootstrap_ci,
     wilson_confidence_interval,
