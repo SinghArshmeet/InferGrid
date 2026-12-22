@@ -31,6 +31,10 @@ class ModelORM(Base):
     """Logical model family (`models` table)."""
 
     __tablename__ = "models"
+    __table_args__ = (
+        CheckConstraint("visibility IN ('private', 'shared')", name="valid_model_visibility"),
+        Index("ix_models_owner_visibility", "owner_user_id", "visibility"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -38,6 +42,17 @@ class ModelORM(Base):
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     task_type: Mapped[str] = mapped_column(String(64), nullable=False)
     architecture: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    owner_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    visibility: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="private",
+        server_default="private",
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow
     )
