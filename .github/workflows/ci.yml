@@ -69,6 +69,9 @@ jobs:
       - name: Run unit, ASGI, CPU engine, and PostgreSQL tests with coverage
         run: uv run pytest --cov=backend --cov=engine --cov=benchmarks --cov-report=term-missing --cov-report=xml
 
+      - name: Enforce exact coverage threshold (>= 85.00%)
+        run: uv run coverage report --fail-under=85 --precision=2
+
       - name: Upload coverage artifact
         if: always()
         uses: actions/upload-artifact@v4

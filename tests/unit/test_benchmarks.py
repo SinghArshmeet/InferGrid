@@ -485,3 +485,128 @@ def test_generate_charts_covers_cpu_and_cuda_series(tmp_path: Path) -> None:
     for prefix in ("01_", "02_", "03_", "04_", "05_", "06_", "07_"):
         assert any(n.startswith(prefix) and n.endswith(".png") for n in names)
         assert any(n.startswith(prefix) and n.endswith(".svg") for n in names)
+
+
+@pytest.mark.unit
+def test_hardware_telemetry_fallbacks_and_nvml_error_handling() -> None:
+    import builtins
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    from benchmarks.hardware import (
+        capture_nvml_snapshot,
+        check_vram_available,
+        get_git_revision,
+        read_system_memory,
+    )
+
+    # 1. git revision failure returns None gracefully
+    with patch("benchmarks.hardware.subprocess.run", side_effect=OSError("no git")):
+        assert get_git_revision() is None
+    with patch(
+        "benchmarks.hardware.subprocess.run",
+        return_value=SimpleNamespace(returncode=128, stdout=""),
+    ):
+        assert get_git_revision() is None
+
+    # 2. /proc/meminfo OSError & missing keys return None fields
+    with patch("builtins.open", side_effect=OSError("unreadable")):
+        mem = read_system_memory()
+        assert mem.total_mib is None and mem.available_mib is None
+    from io import StringIO
+
+    with patch("builtins.open", return_value=StringIO("SwapTotal: 1024 kB\n")):
+        mem_missing = read_system_memory()
+        assert mem_missing.total_mib is None
+
+    # 3. NVML ImportError (e.g., stripped environment without nvidia-ml-py)
+    real_import = builtins.__import__
+
+    def fake_import(name: str, *args: object, **kwargs: object) -> object:
+        if name == "pynvml":
+            raise ImportError("no pynvml")
+        return real_import(name, *args, **kwargs)  # type: ignore[arg-type]
+
+    with patch.dict(sys.modules, {"pynvml": None}), patch("builtins.__import__", fake_import):
+        snap_missing = capture_nvml_snapshot()
+        assert snap_missing.available is False
+        assert snap_missing.reason == "nvidia-ml-py not installed"
+
+    # 4. NVML initialization failure (mirrors CPU-only CI runner with no NVIDIA driver)
+    fake_init_fail = types.SimpleNamespace(
+        nvmlInit=lambda: (_ for _ in ()).throw(RuntimeError("Driver Not Loaded"))
+    )
+    with patch.dict(sys.modules, {"pynvml": fake_init_fail}):
+        snap_init_err = capture_nvml_snapshot()
+        assert snap_init_err.available is False
+        assert snap_init_err.reason is not None and "nvmlInit failed" in snap_init_err.reason
+
+    # 5. NVML query failure still calls nvmlShutdown safely
+    shutdown_called = {"count": 0}
+
+    def _shutdown() -> None:
+        shutdown_called["count"] += 1
+
+    fake_query_fail = types.SimpleNamespace(
+        nvmlInit=lambda: None,
+        nvmlSystemGetDriverVersion=lambda: (_ for _ in ()).throw(RuntimeError("query boom")),
+        nvmlShutdown=_shutdown,
+    )
+    with patch.dict(sys.modules, {"pynvml": fake_query_fail}):
+        snap_q_err = capture_nvml_snapshot()
+        assert snap_q_err.available is False
+        assert snap_q_err.reason is not None and "NVML query failed" in snap_q_err.reason
+        assert shutdown_called["count"] == 1
+
+    # 6. NVML partial metric failures (util/temp/power unavailable -> None fields)
+    fake_partial = types.SimpleNamespace(
+        NVML_TEMPERATURE_GPU=0,
+        nvmlInit=lambda: None,
+        nvmlSystemGetDriverVersion=lambda: b"570.00",
+        nvmlDeviceGetHandleByIndex=lambda _i: object(),
+        nvmlDeviceGetMemoryInfo=lambda _h: SimpleNamespace(
+            total=8192 * 1024 * 1024,
+            used=1024 * 1024 * 1024,
+            free=7168 * 1024 * 1024,
+        ),
+        nvmlDeviceGetUtilizationRates=lambda _h: (_ for _ in ()).throw(RuntimeError("unsupported")),
+        nvmlDeviceGetTemperature=lambda _h, _s: (_ for _ in ()).throw(RuntimeError("unsupported")),
+        nvmlDeviceGetPowerUsage=lambda _h: (_ for _ in ()).throw(RuntimeError("unsupported")),
+        nvmlShutdown=lambda: None,
+    )
+    with patch.dict(sys.modules, {"pynvml": fake_partial}):
+        snap_partial = capture_nvml_snapshot()
+        assert snap_partial.available is True
+        assert snap_partial.driver_version == "570.00"
+        assert snap_partial.free_mib == pytest.approx(7168.0)
+        assert snap_partial.gpu_util_pct is None
+        assert snap_partial.temperature_c is None
+        assert snap_partial.power_w is None
+
+    # 7. check_vram_available with mocked NVML + fallback torch.cuda.mem_get_info
+    with patch.dict(sys.modules, {"pynvml": fake_partial}):
+        ok, free, msg = check_vram_available(estimated_required_mib=500.0, headroom_mib=512)
+        assert ok is True and free == pytest.approx(7168.0) and "free" in msg
+        ok_low, free_low, msg_low = check_vram_available(
+            estimated_required_mib=7000.0, headroom_mib=1024
+        )
+        assert ok_low is False and free_low == pytest.approx(7168.0)
+        assert "Insufficient" in msg_low
+
+    with (
+        patch.dict(sys.modules, {"pynvml": fake_init_fail}),
+        patch("torch.cuda.is_available", return_value=True),
+        patch("torch.cuda.mem_get_info", return_value=(2048 * 1024 * 1024, 8192 * 1024 * 1024)),
+    ):
+        ok_fb, free_fb, _ = check_vram_available(estimated_required_mib=512.0, headroom_mib=512)
+        assert ok_fb is True and free_fb == pytest.approx(2048.0)
+
+    with (
+        patch.dict(sys.modules, {"pynvml": fake_init_fail}),
+        patch("torch.cuda.is_available", return_value=False),
+    ):
+        ok_none, free_none, msg_none = check_vram_available(
+            estimated_required_mib=512.0, headroom_mib=512
+        )
+        assert ok_none is False and free_none is None and "Unable" in msg_none

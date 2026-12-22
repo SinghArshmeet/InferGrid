@@ -547,3 +547,253 @@ def test_pytorch_backend_direct_validation_and_normalization() -> None:
         mem = be.get_memory_usage()
         assert mem.gpu_allocated_mib is not None and mem.gpu_allocated_mib > 0.0
         be.unload()
+
+
+@pytest.mark.unit
+def test_invalid_contract_configurations_rejected() -> None:
+    with pytest.raises(ValueError, match="model_id"):
+        ModelIdentity(model_id="  ", version="1.0")
+    with pytest.raises(ValueError, match="version"):
+        ModelIdentity(model_id="resnet", version="")
+    with pytest.raises(ValueError, match="tensor name"):
+        TensorSpec(name=" ", shape=(1, 3), dtype=TensorDType.FLOAT32)
+    with pytest.raises(ValueError, match="tensor shape"):
+        TensorSpec(name="x", shape=(), dtype=TensorDType.FLOAT32)
+    with pytest.raises(ValueError, match="invalid tensor dimension"):
+        TensorSpec(name="x", shape=(0, 3), dtype=TensorDType.FLOAT32)
+    with pytest.raises(ValueError, match="invalid tensor dimension"):
+        TensorSpec(name="x", shape=(-2, 3), dtype=TensorDType.FLOAT32)
+
+    with pytest.raises(ValueError, match="device_index"):
+        BackendConfig(device_index=-1)
+    with pytest.raises(ValueError, match="warmup_iterations"):
+        BackendConfig(warmup_iterations=-1)
+    with pytest.raises(ValueError, match="cpu_threads"):
+        BackendConfig(cpu_threads=0)
+
+    ts = TensorSpec(name="input", shape=(-1, 3, 8, 8), dtype=TensorDType.FLOAT32)
+    out = TensorSpec(name="logits", shape=(-1, 10), dtype=TensorDType.FLOAT32)
+    ident = ModelIdentity(model_id="m", version="1")
+    with pytest.raises(ValueError, match="architecture"):
+        ModelSpec(identity=ident, architecture="  ", input_spec=ts, output_spec=out)
+    with pytest.raises(ValueError, match="batch size"):
+        ModelSpec(
+            identity=ident,
+            architecture="tiny_conv",
+            input_spec=ts,
+            output_spec=out,
+            min_batch_size=4,
+            max_batch_size=2,
+        )
+    with pytest.raises(ValueError, match="max_input_bytes"):
+        ModelSpec(
+            identity=ident,
+            architecture="tiny_conv",
+            input_spec=ts,
+            output_spec=out,
+            max_input_bytes=0,
+        )
+    with pytest.raises(ValueError, match="required"):
+        ModelSpec(
+            identity=ident,
+            architecture="tiny_conv",
+            input_spec=ts,
+            output_spec=out,
+            normalize_input=True,
+        )
+    with pytest.raises(ValueError, match="same length"):
+        ModelSpec(
+            identity=ident,
+            architecture="tiny_conv",
+            input_spec=ts,
+            output_spec=out,
+            normalize_input=True,
+            input_mean=(0.5,),
+            input_std=(0.2, 0.2),
+        )
+    with pytest.raises(ValueError, match="strictly positive"):
+        ModelSpec(
+            identity=ident,
+            architecture="tiny_conv",
+            input_spec=ts,
+            output_spec=out,
+            normalize_input=True,
+            input_mean=(0.5,),
+            input_std=(0.0,),
+        )
+
+
+@pytest.mark.unit
+def test_validation_error_paths_and_pure_python_fallback() -> None:
+    import builtins
+    import sys
+    from unittest.mock import patch
+
+    from engine.runtime.validation import validate_output_payload
+
+    spec = ModelSpec(
+        identity=ModelIdentity(model_id="tiny", version="1"),
+        architecture="tiny_conv",
+        input_spec=TensorSpec(name="input", shape=(-1, 3, 4, 4), dtype=TensorDType.FLOAT32),
+        output_spec=TensorSpec(name="logits", shape=(-1, 5), dtype=TensorDType.FLOAT32),
+        min_batch_size=1,
+        max_batch_size=4,
+        max_input_bytes=1024,
+    )
+
+    # Oversized payload rejected before inference
+    with pytest.raises(EngineError) as exc_big:
+        validate_input_payload(spec, _make_payload((4, 3, 4, 4)))  # 768 bytes ok
+        validate_input_payload(
+            ModelSpec(
+                identity=spec.identity,
+                architecture=spec.architecture,
+                input_spec=spec.input_spec,
+                output_spec=spec.output_spec,
+                max_input_bytes=16,
+            ),
+            _make_payload((1, 3, 4, 4)),
+        )
+    assert exc_big.value.code is EngineErrorCode.INVALID_INPUT
+
+    # Rank mismatch and dimension mismatch rejected
+    with pytest.raises(EngineError) as exc_rank:
+        validate_input_payload(spec, _make_payload((1, 3, 4)))
+    assert exc_rank.value.code is EngineErrorCode.INVALID_SHAPE
+    with pytest.raises(EngineError) as exc_dim:
+        validate_input_payload(spec, _make_payload((1, 2, 4, 4)))
+    assert exc_dim.value.code is EngineErrorCode.INVALID_SHAPE
+
+    # Output validation catches dtype and shape/batch mismatch
+    with pytest.raises(EngineError) as exc_odtype:
+        bad_dt = TensorPayload(
+            name="logits",
+            shape=(2, 5),
+            dtype=TensorDType.FLOAT16,
+            data=struct.pack("<10e", *([0.0] * 10)),
+        )
+        validate_output_payload(spec.output_spec, 2, bad_dt)
+    assert exc_odtype.value.code is EngineErrorCode.BACKEND_ERROR
+    with pytest.raises(EngineError) as exc_oshape:
+        bad_shape = TensorPayload(
+            name="logits",
+            shape=(1, 5),
+            dtype=TensorDType.FLOAT32,
+            data=struct.pack("<5f", *([0.0] * 5)),
+        )
+        validate_output_payload(spec.output_spec, 2, bad_shape)
+    assert exc_oshape.value.code is EngineErrorCode.BACKEND_ERROR
+
+    # Pure-Python fallback finiteness check when NumPy is unavailable
+    real_import = builtins.__import__
+
+    def fake_no_numpy(name: str, *args: object, **kwargs: object) -> object:
+        if name == "numpy":
+            raise ImportError("no numpy")
+        return real_import(name, *args, **kwargs)  # type: ignore[arg-type]
+
+    nan_payload = TensorPayload(
+        name="input",
+        shape=(1, 3, 4, 4),
+        dtype=TensorDType.FLOAT32,
+        data=struct.pack("<48f", *([float("nan")] + [0.0] * 47)),
+    )
+    with patch.dict(sys.modules, {"numpy": None}), patch("builtins.__import__", fake_no_numpy):
+        with pytest.raises(EngineError) as exc_nan:
+            validate_input_payload(spec, nan_payload)
+        assert exc_nan.value.code is EngineErrorCode.INVALID_INPUT
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_runtime_manager_stopped_errors_and_counter_accounting() -> None:
+    import asyncio
+    from concurrent.futures import Future
+    from unittest.mock import MagicMock
+
+    from engine.contracts.requests import InferenceRequest
+    from engine.runtime.manager import RuntimeManager, _unwrap_response
+    from engine.workers.protocol import IPCMessage
+
+    # _unwrap_response preserves known error codes and maps unknown codes to BACKEND_ERROR
+    err_known = IPCMessage(
+        header={"ok": False, "error": {"code": "QUEUE_FULL", "message": "full", "retryable": True}}
+    )
+    with pytest.raises(EngineError) as exc_k:
+        _unwrap_response(err_known)
+    assert exc_k.value.code is EngineErrorCode.QUEUE_FULL
+    assert exc_k.value.retryable is True
+
+    err_unknown = IPCMessage(
+        header={"ok": False, "error": {"code": "FUTURE_UNKNOWN_CODE", "message": "boom"}}
+    )
+    with pytest.raises(EngineError) as exc_u:
+        _unwrap_response(err_unknown)
+    assert exc_u.value.code is EngineErrorCode.BACKEND_ERROR
+
+    mgr = RuntimeManager(max_queue_size=2, default_timeout_s=0.1)
+    # Stopped runtime health_check & _require_client error
+    stopped_health = mgr.health_check()
+    assert stopped_health.status == "stopped"
+    assert stopped_health.worker_alive is False
+    with pytest.raises(EngineError) as exc_unavail:
+        mgr.list_models()
+    assert exc_unavail.value.code is EngineErrorCode.WORKER_UNAVAILABLE
+
+    # Deterministic cancellation & queue-full accounting in async_infer without worker sleeps
+    spec = ModelSpec(
+        identity=ModelIdentity(model_id="acct", version="1"),
+        architecture="tiny_conv",
+        input_spec=TensorSpec(name="input", shape=(-1, 3, 4, 4), dtype=TensorDType.FLOAT32),
+        output_spec=TensorSpec(name="logits", shape=(-1, 5), dtype=TensorDType.FLOAT32),
+    )
+    fake_client = MagicMock()
+    fake_client.queue_depth = 0
+    fake_client.queue_capacity = 2
+    pending_fut: Future[IPCMessage] = Future()
+    fake_client.submit.return_value = ("msg-cancel", pending_fut)
+    mgr._supervisor._client = fake_client
+    mgr._supervisor.is_alive = lambda: True  # type: ignore[method-assign]
+    mgr._started = True
+    mgr._loaded_specs[spec.identity.key] = spec
+
+    req_cancel = InferenceRequest(
+        request_id="req-c1", model=spec.identity, tensor=_make_payload((1, 3, 4, 4))
+    )
+    task = asyncio.create_task(mgr.async_infer(req_cancel, timeout_s=5.0))
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    fake_client.cancel_pending.assert_called_with("msg-cancel")
+    assert mgr._counters.snapshot(loaded_models=1).cancelled == 1
+
+    # Queue-full rolls accepted back to rejected
+    fake_client.submit.side_effect = EngineError(EngineErrorCode.QUEUE_FULL, "full")
+    req_full = InferenceRequest(
+        request_id="req-q1", model=spec.identity, tensor=_make_payload((1, 3, 4, 4))
+    )
+    with pytest.raises(EngineError) as exc_qf:
+        await mgr.async_infer(req_full, timeout_s=1.0)
+    assert exc_qf.value.code is EngineErrorCode.QUEUE_FULL
+    snap = mgr._counters.snapshot(loaded_models=1)
+    assert snap.rejected == 1
+    assert snap.failed == 0
+    mgr._supervisor._client = None
+    mgr._started = False
+    mgr._loaded_specs.clear()
+
+    # Degraded health_check when started but worker is dead or health call fails
+    mgr._started = True
+    mgr._supervisor.is_alive = lambda: False  # type: ignore[method-assign]
+    degraded = mgr.health_check()
+    assert degraded.status == "degraded"
+    assert degraded.worker_alive is False
+
+    mgr._supervisor._client = fake_client
+    mgr._supervisor.is_alive = lambda: True  # type: ignore[method-assign]
+    fake_client.call_sync.side_effect = EngineError(EngineErrorCode.REQUEST_TIMEOUT, "timeout")
+    degraded_timeout = mgr.health_check()
+    assert degraded_timeout.status == "degraded"
+    mgr._supervisor._client = None
+    mgr._started = False
