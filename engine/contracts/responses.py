@@ -57,3 +57,8 @@ class InferenceResponse:
     output: TensorPayload
     timing: InferenceTiming
     worker_pid: int | None = None
+    batch_id: str | None = None
+    batch_size: int = 1
+    batch_queue_wait_ms: float | None = None
+    batch_exec_ms: float | None = None
+    is_batched: bool = False
