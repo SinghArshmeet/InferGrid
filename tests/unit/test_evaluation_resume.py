@@ -7,6 +7,7 @@ import math
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -341,9 +342,13 @@ def test_resume_rejects_corrupted_duplicate_and_missing_metadata(tmp_path: Path)
     state = run_dir / "checkpoint_state.json"
     orig_state = state.read_text(encoding="utf-8")
 
-    # 1. Duplicate record in checkpoint.jsonl
+    # 1. Duplicate record INSIDE the committed prefix
     first_line = orig_ckpt.splitlines()[0]
-    ckpt.write_text(orig_ckpt + first_line + "\n", encoding="utf-8")
+    dup_bytes = (orig_ckpt + first_line + "\n").encode("utf-8")
+    ckpt.write_bytes(dup_bytes)
+    dup_state = json.loads(orig_state)
+    dup_state["committed_ckpt_bytes"] = len(dup_bytes)
+    state.write_text(json.dumps(dup_state), encoding="utf-8")
     with pytest.raises(ValueError, match="Duplicate"):
         run_evaluation(
             config=cfg,
@@ -354,8 +359,12 @@ def test_resume_rejects_corrupted_duplicate_and_missing_metadata(tmp_path: Path)
             save_logits_npz=True,
         )
 
-    # 2. Corrupted JSON line in checkpoint.jsonl
-    ckpt.write_text(orig_ckpt + "{not-json\n", encoding="utf-8")
+    # 2. Corrupted JSON line INSIDE the committed prefix
+    corrupt_bytes = (orig_ckpt + "{not-json\n").encode("utf-8")
+    ckpt.write_bytes(corrupt_bytes)
+    corrupt_state = json.loads(orig_state)
+    corrupt_state["committed_ckpt_bytes"] = len(corrupt_bytes)
+    state.write_text(json.dumps(corrupt_state), encoding="utf-8")
     with pytest.raises(ValueError, match="Corrupted"):
         run_evaluation(
             config=cfg,
@@ -366,6 +375,7 @@ def test_resume_rejects_corrupted_duplicate_and_missing_metadata(tmp_path: Path)
             save_logits_npz=True,
         )
     ckpt.write_text(orig_ckpt, encoding="utf-8")
+    state.write_text(orig_state, encoding="utf-8")
 
     # 3. Missing checkpoint_state.json
     state.unlink()
@@ -379,11 +389,11 @@ def test_resume_rejects_corrupted_duplicate_and_missing_metadata(tmp_path: Path)
             save_logits_npz=True,
         )
 
-    # 4. Missing logit chunk when save_logits_npz=True
+    # 4. Missing committed logit chunk when save_logits_npz=True
     state.write_text(orig_state, encoding="utf-8")
     chunk_file = next((run_dir / "checkpoint_logits").glob("chunk_*.npz"))
     chunk_file.unlink()
-    with pytest.raises(ValueError, match="missing saved logits"):
+    with pytest.raises(ValueError, match="Missing committed logit chunk"):
         run_evaluation(
             config=cfg,
             manifest=manifest,
@@ -392,3 +402,174 @@ def test_resume_rejects_corrupted_duplicate_and_missing_metadata(tmp_path: Path)
             resume=True,
             save_logits_npz=True,
         )
+
+
+def test_fault_injection_crash_consistent_recovery_and_atomic_completion(tmp_path: Path) -> None:
+    """Covers all 5 Phase 6.7 fault-injection scenarios against an uninterrupted baseline."""
+    manifest = build_synthetic_image_fixture(tmp_path / "fx", num_classes=5, samples_per_class=2)
+    root = tmp_path / "results"
+    base_res, _ = run_evaluation(
+        config=_make_cfg("baseline", manifest, batch_size=4),
+        manifest=manifest,
+        adapter=_DeterministicAdapter(num_classes=5),
+        results_root=root,
+        save_logits_npz=True,
+    )
+    base_npz = np.load(root / "baseline" / "logits.npz", allow_pickle=False)
+
+    # Fault 1: interruption during JSONL append (partial truncated line beyond committed_bytes).
+    cfg1 = _make_cfg("fault_partial_jsonl", manifest, batch_size=4)
+    with pytest.raises(_SimulatedCrash):
+        run_evaluation(
+            config=cfg1,
+            manifest=manifest,
+            adapter=_DeterministicAdapter(num_classes=5, crash_after_batches=1),
+            results_root=root,
+            save_logits_npz=True,
+        )
+    d1 = root / cfg1.run_id
+    ckpt1 = d1 / "checkpoint.jsonl"
+    committed_bytes = json.loads((d1 / "checkpoint_state.json").read_text())["committed_ckpt_bytes"]
+    with ckpt1.open("ab") as f:
+        f.write(b'{"sample_id":"partial_uncommitted')
+    res1, _ = run_evaluation(
+        config=cfg1,
+        manifest=manifest,
+        adapter=_DeterministicAdapter(num_classes=5),
+        results_root=root,
+        resume=True,
+        save_logits_npz=True,
+    )
+    assert res1.classification.num_samples == 10
+    assert res1.calibration.num_samples == 10
+    assert res1.classification.top1_correct == base_res.classification.top1_correct
+    assert math.isclose(
+        res1.calibration.negative_log_likelihood,
+        base_res.calibration.negative_log_likelihood,
+        rel_tol=1e-12,
+    )
+    npz1 = np.load(d1 / "logits.npz", allow_pickle=False)
+    assert npz1["sample_ids"].tolist() == base_npz["sample_ids"].tolist()
+    assert np.allclose(npz1["logits"], base_npz["logits"], atol=1e-6)
+    assert committed_bytes > 0
+
+    # Fault 2: uncommitted complete JSONL line appended BEFORE state commit.
+    cfg2 = _make_cfg("fault_uncommitted_line", manifest, batch_size=4)
+    with pytest.raises(_SimulatedCrash):
+        run_evaluation(
+            config=cfg2,
+            manifest=manifest,
+            adapter=_DeterministicAdapter(num_classes=5, crash_after_batches=1),
+            results_root=root,
+            save_logits_npz=True,
+        )
+    d2 = root / cfg2.run_id
+    ckpt2 = d2 / "checkpoint.jsonl"
+    with ckpt2.open("ab") as f:
+        f.write(
+            b'{"sample_id":"0002/img_00.png","label":2,"pred_top1":0,'
+            b'"top1_correct":0,"top5_correct":1,"top1_confidence":0.5,"top5_indices":[0,1,2,3,4]}\n'
+        )
+    res2, _ = run_evaluation(
+        config=cfg2,
+        manifest=manifest,
+        adapter=_DeterministicAdapter(num_classes=5),
+        results_root=root,
+        resume=True,
+        save_logits_npz=True,
+    )
+    assert res2.classification.num_samples == 10
+    assert res2.classification.top1_correct == base_res.classification.top1_correct
+
+    # Fault 3: orphan logits chunk + .tmp chunk written BEFORE checkpoint_state commit.
+    cfg3 = _make_cfg("fault_orphan_chunk", manifest, batch_size=4)
+    with pytest.raises(_SimulatedCrash):
+        run_evaluation(
+            config=cfg3,
+            manifest=manifest,
+            adapter=_DeterministicAdapter(num_classes=5, crash_after_batches=1),
+            results_root=root,
+            save_logits_npz=True,
+        )
+    d3 = root / cfg3.run_id
+    chunks3 = d3 / "checkpoint_logits"
+    orphan = chunks3 / "chunk_000001.npz"
+    tmp_orphan = chunks3 / "chunk_000002.tmp.npz"
+    np.savez_compressed(
+        orphan,
+        sample_ids=np.asarray(["orphan"]),
+        logits=np.zeros((1, 5), dtype=np.float32),
+    )
+    tmp_orphan.write_bytes(b"partial")
+    res3, _ = run_evaluation(
+        config=cfg3,
+        manifest=manifest,
+        adapter=_DeterministicAdapter(num_classes=5),
+        results_root=root,
+        resume=True,
+        save_logits_npz=True,
+    )
+    assert not tmp_orphan.exists()
+    assert res3.classification.num_samples == 10
+    npz3 = np.load(d3 / "logits.npz", allow_pickle=False)
+    assert np.allclose(npz3["logits"], base_npz["logits"], atol=1e-6)
+
+    # Fault 4: genuine corruption INSIDE committed prefix MUST be rejected.
+    cfg4 = _make_cfg("fault_committed_corrupt", manifest, batch_size=4)
+    with pytest.raises(_SimulatedCrash):
+        run_evaluation(
+            config=cfg4,
+            manifest=manifest,
+            adapter=_DeterministicAdapter(num_classes=5, crash_after_batches=1),
+            results_root=root,
+            save_logits_npz=True,
+        )
+    d4 = root / cfg4.run_id
+    ckpt4 = d4 / "checkpoint.jsonl"
+    raw4 = ckpt4.read_bytes()
+    ckpt4.write_bytes(b"X" + raw4[1:])  # corrupt byte 0 inside committed prefix
+    with pytest.raises(ValueError, match="Corrupted checkpoint JSON"):
+        run_evaluation(
+            config=cfg4,
+            manifest=manifest,
+            adapter=_DeterministicAdapter(num_classes=5),
+            results_root=root,
+            resume=True,
+            save_logits_npz=True,
+        )
+
+    # Fault 5: crash during report generation -> metrics.json NOT published yet, resumable cleanly.
+    cfg5 = _make_cfg("fault_report_write", manifest, batch_size=4)
+    with (
+        patch("evaluation.runner.build_scorecard", side_effect=RuntimeError("disk full")),
+        pytest.raises(RuntimeError, match="disk full"),
+    ):
+        run_evaluation(
+            config=cfg5,
+            manifest=manifest,
+            adapter=_DeterministicAdapter(num_classes=5),
+            results_root=root,
+            save_logits_npz=True,
+        )
+    d5 = root / cfg5.run_id
+    assert not (d5 / "metrics.json").exists()  # completion marker MUST NOT be published yet!
+    no_op = _DeterministicAdapter(num_classes=5)
+    res5, _ = run_evaluation(
+        config=cfg5,
+        manifest=manifest,
+        adapter=no_op,
+        results_root=root,
+        resume=True,
+        save_logits_npz=True,
+    )
+    assert no_op.load_called is False
+    assert no_op.batches_executed == 0
+    assert (d5 / "metrics.json").exists()
+    assert (d5 / "report.md").exists()
+    assert (d5 / "scorecard.json").exists()
+    assert res5.classification.num_samples == 10
+    assert math.isclose(
+        res5.calibration.expected_calibration_error,
+        base_res.calibration.expected_calibration_error,
+        rel_tol=1e-12,
+    )

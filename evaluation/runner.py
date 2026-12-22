@@ -37,7 +37,7 @@ from evaluation.metrics.calibration import CalibrationAccumulator
 from evaluation.metrics.classification import ClassificationAccumulator
 from evaluation.metrics.efficiency import compute_efficiency_metrics
 from evaluation.metrics.statistics import wilson_confidence_interval
-from evaluation.reporting import write_run_report
+from evaluation.reporting import render_run_report
 from evaluation.scorecard import build_scorecard
 
 _CHECKPOINT_SCHEMA_VERSION = 1
@@ -95,54 +95,113 @@ def _load_predictions_csv(
 
 
 def _load_checkpoint(
-    ckpt_path: Path, valid_samples: dict[str, SampleRecord]
+    ckpt_path: Path,
+    valid_samples: dict[str, SampleRecord],
+    *,
+    max_bytes: int | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Load and strictly validate ``checkpoint.jsonl``, rejecting corruption and duplicates."""
+    """Load and strictly validate committed prefix ``[0, max_bytes)`` of ``checkpoint.jsonl``."""
     done: dict[str, dict[str, Any]] = {}
     if not ckpt_path.exists():
+        if max_bytes is not None and max_bytes > 0:
+            raise ValueError(
+                f"Committed checkpoint file missing: {ckpt_path} (expected {max_bytes} bytes)"
+            )
         return done
-    with ckpt_path.open("r", encoding="utf-8") as f:
-        for line_no, raw_line in enumerate(f, start=1):
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise ValueError(
-                    f"Corrupted checkpoint JSON at {ckpt_path}:{line_no}: {exc.msg}"
-                ) from exc
-            if not isinstance(rec, dict) or not _REQUIRED_CKPT_KEYS.issubset(rec.keys()):
-                raise ValueError(
-                    f"Incomplete checkpoint record at {ckpt_path}:{line_no}; "
-                    f"required keys: {sorted(_REQUIRED_CKPT_KEYS)}"
-                )
-            sid = str(rec["sample_id"])
-            if sid in done:
-                raise ValueError(f"Duplicate checkpoint sample_id '{sid}' at {ckpt_path}:{line_no}")
-            if sid not in valid_samples:
-                raise ValueError(
-                    f"Checkpoint sample_id '{sid}' at {ckpt_path}:{line_no} "
-                    "does not belong to current evaluation profile"
-                )
-            expected_label = valid_samples[sid].label
-            if int(rec["label"]) != expected_label:
-                raise ValueError(
-                    f"Checkpoint label mismatch for '{sid}': "
-                    f"got {rec['label']}, expected {expected_label}"
-                )
-            top5 = rec["top5_indices"]
-            if not isinstance(top5, list) or not top5:
-                raise ValueError(f"Invalid top5_indices for checkpoint sample '{sid}'")
-            done[sid] = rec
+    file_size = ckpt_path.stat().st_size
+    if max_bytes is not None:
+        if file_size < max_bytes:
+            raise ValueError(
+                f"Committed checkpoint truncated at {ckpt_path}: "
+                f"size={file_size} < committed_ckpt_bytes={max_bytes}"
+            )
+        with ckpt_path.open("rb") as fb:
+            raw_bytes = fb.read(max_bytes)
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Corrupted UTF-8 in committed checkpoint {ckpt_path}: {exc}") from exc
+        lines = text.splitlines()
+    else:
+        lines = ckpt_path.read_text(encoding="utf-8").splitlines()
+
+    for line_no, raw_line in enumerate(lines, start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"Corrupted checkpoint JSON at {ckpt_path}:{line_no}: {exc.msg}"
+            ) from exc
+        if not isinstance(rec, dict) or not _REQUIRED_CKPT_KEYS.issubset(rec.keys()):
+            raise ValueError(
+                f"Incomplete checkpoint record at {ckpt_path}:{line_no}; "
+                f"required keys: {sorted(_REQUIRED_CKPT_KEYS)}"
+            )
+        sid = str(rec["sample_id"])
+        if sid in done:
+            raise ValueError(f"Duplicate checkpoint sample_id '{sid}' at {ckpt_path}:{line_no}")
+        if sid not in valid_samples:
+            raise ValueError(
+                f"Checkpoint sample_id '{sid}' at {ckpt_path}:{line_no} "
+                "does not belong to current evaluation profile"
+            )
+        expected_label = valid_samples[sid].label
+        if int(rec["label"]) != expected_label:
+            raise ValueError(
+                f"Checkpoint label mismatch for '{sid}': "
+                f"got {rec['label']}, expected {expected_label}"
+            )
+        top5 = rec["top5_indices"]
+        if not isinstance(top5, list) or not top5:
+            raise ValueError(f"Invalid top5_indices for checkpoint sample '{sid}'")
+        done[sid] = rec
     return done
 
 
 def _save_run_json(path: Path, data: Any) -> None:
-    """Atomically write JSON via temp file + ``os.replace`` to avoid partial files."""
+    """Atomically write JSON via temp file + ``fsync`` + ``os.replace``."""
     tmp_path = path.with_suffix(path.suffix + ".tmp")
-    tmp_path.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
+    with tmp_path.open("w", encoding="utf-8") as f:
+        f.write(json.dumps(data, indent=2, default=str))
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp_path, path)
+
+
+def _save_run_text(path: Path, content: str) -> None:
+    """Atomically write text via temp file + ``fsync`` + ``os.replace``."""
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    with tmp_path.open("w", encoding="utf-8") as f:
+        f.write(content)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_path, path)
+
+
+def _save_run_npz(path: Path, **arrays: Any) -> None:
+    """Atomically write compressed NPZ via temp file + ``fsync`` + ``os.replace``."""
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    with tmp_path.open("wb") as f:
+        np.savez_compressed(f, **arrays)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_path, path)
+
+
+def _cleanup_uncommitted_chunks(chunks_dir: Path, committed_chunk_count: int) -> None:
+    """Remove temporary or uncommitted logit chunks above ``committed_chunk_count``."""
+    if not chunks_dir.exists():
+        return
+    for tmp_file in chunks_dir.glob("*.tmp*"):
+        tmp_file.unlink(missing_ok=True)
+    for chunk_file in chunks_dir.glob("chunk_*.npz"):
+        stem = chunk_file.stem  # chunk_000000
+        parts = stem.split("_", 1)
+        if len(parts) == 2 and parts[1].isdigit() and int(parts[1]) >= committed_chunk_count:
+            chunk_file.unlink(missing_ok=True)
 
 
 def _serialize_calibration_state(cal_acc: CalibrationAccumulator) -> dict[str, Any]:
@@ -178,11 +237,14 @@ def _restore_calibration_state(
 
 def _load_checkpoint_logits(
     chunks_dir: Path,
+    *,
+    committed_chunk_count: int,
 ) -> dict[str, np.ndarray[Any, Any]]:
     logits_map: dict[str, np.ndarray[Any, Any]] = {}
-    if not chunks_dir.exists():
-        return logits_map
-    for chunk_path in sorted(chunks_dir.glob("chunk_*.npz")):
+    for idx in range(committed_chunk_count):
+        chunk_path = chunks_dir / f"chunk_{idx:06d}.npz"
+        if not chunk_path.exists():
+            raise ValueError(f"Missing committed logit chunk: {chunk_path}")
         data = np.load(chunk_path, allow_pickle=False)
         sids = data["sample_ids"].tolist()
         arr = data["logits"]
@@ -330,6 +392,7 @@ def run_evaluation(
     prior_records: dict[str, dict[str, Any]] = {}
     prior_state: dict[str, Any] | None = None
     prior_logits_map: dict[str, np.ndarray[Any, Any]] = {}
+    committed_ckpt_bytes = 0
 
     if resume and run_dir.exists():
         # Validate BEFORE creating/overwriting any header file or appending records.
@@ -339,13 +402,7 @@ def run_evaluation(
             manifest=manifest,
             preprocessing_dict=adapter.preprocessing.to_dict(),
         )
-        prior_records = _load_checkpoint(ckpt_path, valid_samples)
-        if prior_records:
-            if not state_path.exists():
-                raise ValueError(
-                    f"Cannot resume '{config.run_id}': checkpoint.jsonl has "
-                    f"{len(prior_records)} sample(s) but checkpoint_state.json is missing."
-                )
+        if state_path.exists():
             try:
                 prior_state = json.loads(state_path.read_text(encoding="utf-8"))
             except json.JSONDecodeError as exc:
@@ -356,25 +413,51 @@ def run_evaluation(
                 raise ValueError(
                     f"Unsupported checkpoint schema_version={prior_state.get('schema_version')}"
                 )
+            if "committed_ckpt_bytes" not in prior_state:
+                raise ValueError(
+                    f"Incomplete checkpoint_state.json for '{config.run_id}': "
+                    "missing 'committed_ckpt_bytes'."
+                )
+            committed_ckpt_bytes = int(prior_state["committed_ckpt_bytes"])
+            committed_chunks = int(prior_state.get("next_chunk_idx", 0))
+            prior_records = _load_checkpoint(
+                ckpt_path, valid_samples, max_bytes=committed_ckpt_bytes
+            )
             if int(prior_state["calibration"]["num_samples"]) != len(prior_records):
                 raise ValueError(
                     "Checkpoint metadata mismatch: calibration num_samples="
                     f"{prior_state['calibration']['num_samples']} != "
-                    f"checkpoint.jsonl records={len(prior_records)}"
+                    f"committed checkpoint.jsonl records={len(prior_records)}"
                 )
-            if save_logits_npz:
+            # Safely discard uncommitted trailing bytes and uncommitted/temp logit chunks.
+            if ckpt_path.exists() and ckpt_path.stat().st_size > committed_ckpt_bytes:
+                with ckpt_path.open("r+b") as fb:
+                    fb.truncate(committed_ckpt_bytes)
+                    fb.flush()
+                    os.fsync(fb.fileno())
+            _cleanup_uncommitted_chunks(logits_chunks_dir, committed_chunks)
+            if save_logits_npz and prior_records:
                 if not prior_state.get("save_logits_npz", False):
                     raise ValueError(
                         f"Cannot resume '{config.run_id}' with save_logits_npz=True: "
                         "original checkpoint did not persist logits."
                     )
-                prior_logits_map = _load_checkpoint_logits(logits_chunks_dir)
+                prior_logits_map = _load_checkpoint_logits(
+                    logits_chunks_dir, committed_chunk_count=committed_chunks
+                )
                 missing_logits = set(prior_records.keys()) - set(prior_logits_map.keys())
                 if missing_logits:
                     raise ValueError(
                         f"Cannot resume '{config.run_id}': missing saved logits for "
                         f"{len(missing_logits)} checkpointed sample(s)."
                     )
+        elif ckpt_path.exists() and ckpt_path.stat().st_size > 0:
+            raise ValueError(
+                f"Cannot resume '{config.run_id}': checkpoint.jsonl is non-empty "
+                "but checkpoint_state.json is missing."
+            )
+        else:
+            _cleanup_uncommitted_chunks(logits_chunks_dir, 0)
 
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "charts").mkdir(exist_ok=True)
@@ -479,8 +562,41 @@ def run_evaluation(
             if save_logits_npz:
                 logits_chunks_dir.mkdir(parents=True, exist_ok=True)
 
-            ckpt_mode = "a" if resume and ckpt_path.exists() else "w"
-            with ckpt_path.open(ckpt_mode, encoding="utf-8") as ckpt_file:
+            # Establish initial empty commit anchor before batch 0 so mid-batch-0 crashes recover.
+            if prior_state is None:
+                _save_run_json(
+                    state_path,
+                    {
+                        "schema_version": _CHECKPOINT_SCHEMA_VERSION,
+                        "save_logits_npz": save_logits_npz,
+                        "committed_ckpt_bytes": 0,
+                        "committed_samples": 0,
+                        "next_chunk_idx": 0,
+                        "model_load_time_s": model_load_time_s,
+                        "peak_gpu_allocated_mib": None,
+                        "peak_gpu_reserved_mib": None,
+                        "calibration": _serialize_calibration_state(cal_acc),
+                        "logit_comparison": {
+                            "err_abs_sum": 0.0,
+                            "err_elem_count": 0,
+                            "err_max_abs": 0.0,
+                            "cos_sum": 0.0,
+                            "cos_count": 0,
+                        },
+                        "timings": {
+                            "model_only_ms": [],
+                            "end_to_end_ms": [],
+                            "data_load_ms": [],
+                            "preprocess_ms": [],
+                            "h2d_ms": [],
+                            "d2h_ms": [],
+                            "active_elapsed_s": 0.0,
+                        },
+                    },
+                )
+
+            ckpt_mode = "ab" if prior_state is not None and ckpt_path.exists() else "wb"
+            with ckpt_path.open(ckpt_mode) as ckpt_file:
                 for start in range(0, len(pending), config.batch_size):
                     batch_t0 = time.perf_counter_ns()
                     batch_samples = pending[start : start + config.batch_size]
@@ -550,13 +666,17 @@ def run_evaluation(
                             "top5_indices": top5_list,
                         }
                         pred_rows.append(rec)
-                        ckpt_file.write(json.dumps(rec, separators=(",", ":")) + "\n")
+                        ckpt_file.write(
+                            (json.dumps(rec, separators=(",", ":")) + "\n").encode("utf-8")
+                        )
                         if save_logits_npz:
                             vec = logits[i].astype(np.float32)
                             logits_map[s.sample_id] = vec
                             chunk_ids.append(s.sample_id)
                             chunk_logits.append(vec)
                     ckpt_file.flush()
+                    os.fsync(ckpt_file.fileno())
+                    committed_ckpt_bytes = ckpt_file.tell()
 
                     if save_logits_npz and chunk_logits:
                         chunk_tmp = logits_chunks_dir / f"chunk_{next_chunk_idx:06d}.tmp.npz"
@@ -567,6 +687,8 @@ def run_evaluation(
                                 sample_ids=np.asarray(chunk_ids),
                                 logits=np.stack(chunk_logits, axis=0),
                             )
+                            cf.flush()
+                            os.fsync(cf.fileno())
                         os.replace(chunk_tmp, chunk_dst)
                         next_chunk_idx += 1
 
@@ -576,11 +698,14 @@ def run_evaluation(
                     peak_alloc_mib = _max_optional(prior_peak_alloc, cur_alloc)
                     peak_res_mib = _max_optional(prior_peak_res, cur_res)
 
+                    # Authoritative atomic commit point for the completed batch.
                     _save_run_json(
                         state_path,
                         {
                             "schema_version": _CHECKPOINT_SCHEMA_VERSION,
                             "save_logits_npz": save_logits_npz,
+                            "committed_ckpt_bytes": committed_ckpt_bytes,
+                            "committed_samples": len(pred_rows),
                             "next_chunk_idx": next_chunk_idx,
                             "model_load_time_s": model_load_time_s,
                             "peak_gpu_allocated_mib": peak_alloc_mib,
@@ -665,11 +790,11 @@ def run_evaluation(
         run_dir=str(run_dir),
     )
 
-    # Persist all structured outputs atomically on completion.
+    # Persist all structured outputs atomically FIRST; publish completed metrics.json LAST.
     _save_run_json(run_dir / "preprocessing.json", adapter.preprocessing.to_dict())
-    _save_run_json(run_dir / "metrics.json", result.to_metrics_dict())
 
-    with (run_dir / "predictions.csv").open("w", encoding="utf-8", newline="") as f:
+    preds_tmp = run_dir / "predictions.csv.tmp"
+    with preds_tmp.open("w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(
             [
@@ -694,8 +819,12 @@ def run_evaluation(
                     "|".join(str(x) for x in rec["top5_indices"]),
                 ]
             )
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(preds_tmp, run_dir / "predictions.csv")
 
-    with (run_dir / "per_class_metrics.csv").open("w", encoding="utf-8", newline="") as f:
+    pc_tmp = run_dir / "per_class_metrics.csv.tmp"
+    with pc_tmp.open("w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(["class_idx", "support", "accuracy", "precision", "recall", "f1"])
         for c in range(config.num_classes):
@@ -709,16 +838,16 @@ def run_evaluation(
                     round(cls_metrics.per_class_f1[c], 6),
                 ]
             )
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(pc_tmp, run_dir / "per_class_metrics.csv")
 
-    np.savez_compressed(
-        run_dir / "confusion_matrix.npz",
-        confusion_matrix=cls_acc.confusion_matrix,
-    )
+    _save_run_npz(run_dir / "confusion_matrix.npz", confusion_matrix=cls_acc.confusion_matrix)
 
     if save_logits_npz:
         ordered_ids = [s.sample_id for s in samples]
         ordered_logits = np.stack([logits_map[sid] for sid in ordered_ids], axis=0)
-        np.savez_compressed(
+        _save_run_npz(
             run_dir / "logits.npz",
             sample_ids=np.asarray(ordered_ids),
             logits=ordered_logits,
@@ -755,5 +884,9 @@ def run_evaluation(
 
     scorecard = build_scorecard(result, comparison=comparison)
     _save_run_json(run_dir / "scorecard.json", scorecard.to_dict())
-    write_run_report(result, run_dir / "report.md", comparison=comparison)
+
+    _save_run_text(run_dir / "report.md", render_run_report(result, comparison=comparison))
+
+    # Completion marker published LAST after every required artifact is durably on disk.
+    _save_run_json(run_dir / "metrics.json", result.to_metrics_dict())
     return result, comparison
