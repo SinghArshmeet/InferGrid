@@ -178,6 +178,22 @@ class Settings(BaseSettings):
     batching_max_queue_requests: int = Field(default=256, ge=1)
     batching_max_queue_tensor_bytes: int = Field(default=268_435_456, ge=1)
     batching_max_in_flight_batches: int = Field(default=4, ge=1)
+    # --- Phase 8: GPU Memory Management ---
+    memory_management_enabled: bool = Field(
+        default=False,
+        description="Enable memory-aware dynamic batch sizing and profile-based admission.",
+    )
+    memory_eviction_enabled: bool = Field(
+        default=False,
+        description="Enable optional LRU eviction of explicitly evictable idle models.",
+    )
+    memory_snapshot_max_age_ms: float = Field(default=5000.0, gt=0.0, le=60000.0)
+    memory_elevated_threshold: float = Field(default=0.70, gt=0.0, lt=1.0)
+    memory_high_threshold: float = Field(default=0.85, gt=0.0, lt=1.0)
+    memory_critical_threshold: float = Field(default=0.93, gt=0.0, le=1.0)
+    memory_max_oom_retries: int = Field(default=1, ge=0, le=1)
+    memory_max_pending_reservations: int = Field(default=16, ge=1, le=256)
+    memory_profile_store_max_entries: int = Field(default=256, ge=1, le=4096)
 
     @field_validator("app_name", "app_version", "api_host")
     @classmethod

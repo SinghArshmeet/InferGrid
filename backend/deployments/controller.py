@@ -490,6 +490,8 @@ class DeploymentController:
                 capabilities=caps,
                 estimated_required_mib=est_mib,
                 require_telemetry=dep_cfg.require_memory_telemetry,
+                worker_generation=int(getattr(self._gateway.runtime, "worker_generation", 0)),
+                owner_id=str(deployment_id),
             )
             reservation_id = admission.reservation_id
 
@@ -531,6 +533,7 @@ class DeploymentController:
                     ) from exc
 
                 loaded_into_worker = True
+                await self._admission.mark_reflected_in_device_free(reservation_id)
                 if status.state is not ModelLifecycleState.READY:
                     raise DeploymentError(
                         DeploymentErrorCode.LOAD_FAILED,
