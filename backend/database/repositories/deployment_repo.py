@@ -285,6 +285,33 @@ class DeploymentRepository:
 
         return results
 
+    async def _lock_deployment_row_for_update(self, deployment_id: UUID) -> DeploymentORM | None:
+        """Lock one deployment row using the universal global order.
+
+        Order: ``models`` -> ``model_routing`` -> ``deployments``.
+        Prevents AB-BA deadlocks between explicit ``FOR UPDATE`` locks and
+        PostgreSQL's implicit foreign-key ``FOR KEY SHARE`` check on ``models``
+        triggered by ``UPDATE deployments``.
+        """
+        model_id = (
+            await self._session.execute(
+                select(DeploymentORM.model_id).where(DeploymentORM.id == deployment_id)
+            )
+        ).scalar_one_or_none()
+        if model_id is None:
+            return None
+        await self.lock_model_routing_scope(model_id)
+        stmt = select(DeploymentORM).where(DeploymentORM.id == deployment_id).with_for_update()
+        row = (await self._session.execute(stmt)).scalar_one_or_none()
+        if row is None or row.model_id != model_id:
+            return None
+        return row
+
+    async def lock_deployment_for_update(self, deployment_id: UUID) -> DeploymentRecord | None:
+        """Acquire global lock scope and return the locked deployment record."""
+        row = await self._lock_deployment_row_for_update(deployment_id)
+        return _to_deployment_record(row) if row is not None else None
+
     async def transition_state(
         self,
         deployment_id: UUID,
@@ -304,9 +331,13 @@ class DeploymentRepository:
         increment_retry: bool = False,
         reset_retry: bool = False,
         mark_health_check: bool = False,
+        scope_locked: bool = False,
     ) -> DeploymentRecord:
-        stmt = select(DeploymentORM).where(DeploymentORM.id == deployment_id).with_for_update()
-        row = (await self._session.execute(stmt)).scalar_one_or_none()
+        if scope_locked:
+            stmt = select(DeploymentORM).where(DeploymentORM.id == deployment_id).with_for_update()
+            row = (await self._session.execute(stmt)).scalar_one_or_none()
+        else:
+            row = await self._lock_deployment_row_for_update(deployment_id)
         if row is None:
             raise DeploymentError(
                 DeploymentErrorCode.NOT_FOUND,

@@ -1,27 +1,185 @@
-"""Async SQLAlchemy engine and session lifecycle management."""
+"""Async SQLAlchemy engine, bounded pool diagnostics, and session lifecycle management."""
 
 from __future__ import annotations
 
+import logging
+import threading
+import time
+from collections import deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
+from weakref import WeakKeyDictionary
 
+from sqlalchemy import event
+from sqlalchemy.exc import TimeoutError as SATimeoutError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
     async_sessionmaker,
     create_async_engine,
 )
+from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 from backend.database.configuration import DatabaseSettings
 
+_DEFAULT_SAMPLE_WINDOW = 4096
+
+
+def _percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, round((pct / 100.0) * (len(ordered) - 1))))
+    return round(ordered[idx], 4)
+
+
+class PoolDiagnostics:
+    """Thread-safe, bounded, credential-free SQLAlchemy connection pool telemetry."""
+
+    def __init__(self, sample_window: int = _DEFAULT_SAMPLE_WINDOW) -> None:
+        self._lock = threading.Lock()
+        self._sample_window = sample_window
+        self._total_checkouts = 0
+        self._total_checkins = 0
+        self._total_connects = 0
+        self._total_timeouts = 0
+        self._active_checked_out = 0
+        self._peak_checked_out = 0
+        self._active_sessions = 0
+        self._peak_sessions = 0
+        self._checkout_ts: dict[int, float] = {}
+        self._acquire_ms: deque[float] = deque(maxlen=sample_window)
+        self._hold_ms: deque[float] = deque(maxlen=sample_window)
+
+    def record_connect(self) -> None:
+        with self._lock:
+            self._total_connects += 1
+
+    def record_acquire(self, latency_ms: float) -> None:
+        with self._lock:
+            self._acquire_ms.append(max(0.0, latency_ms))
+
+    def record_timeout(self) -> None:
+        with self._lock:
+            self._total_timeouts += 1
+
+    def record_checkout(self, conn_record_id: int) -> None:
+        now = time.perf_counter()
+        with self._lock:
+            self._total_checkouts += 1
+            self._active_checked_out += 1
+            if self._active_checked_out > self._peak_checked_out:
+                self._peak_checked_out = self._active_checked_out
+            self._checkout_ts[conn_record_id] = now
+
+    def record_checkin(self, conn_record_id: int) -> None:
+        now = time.perf_counter()
+        with self._lock:
+            self._total_checkins += 1
+            if self._active_checked_out > 0:
+                self._active_checked_out -= 1
+            start = self._checkout_ts.pop(conn_record_id, None)
+            if start is not None:
+                self._hold_ms.append(max(0.0, (now - start) * 1000.0))
+
+    def record_invalidate(self, conn_record_id: int) -> None:
+        with self._lock:
+            self._checkout_ts.pop(conn_record_id, None)
+
+    def enter_session(self) -> None:
+        with self._lock:
+            self._active_sessions += 1
+            if self._active_sessions > self._peak_sessions:
+                self._peak_sessions = self._active_sessions
+
+    def exit_session(self) -> None:
+        with self._lock:
+            if self._active_sessions > 0:
+                self._active_sessions -= 1
+
+    def reset(self) -> None:
+        with self._lock:
+            self._total_checkouts = 0
+            self._total_checkins = 0
+            self._total_connects = 0
+            self._total_timeouts = 0
+            # Keep active counters aligned with live checkouts/sessions.
+            self._peak_checked_out = self._active_checked_out
+            self._peak_sessions = self._active_sessions
+            self._acquire_ms.clear()
+            self._hold_ms.clear()
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            acq = list(self._acquire_ms)
+            hold = list(self._hold_ms)
+            return {
+                "total_checkouts": self._total_checkouts,
+                "total_checkins": self._total_checkins,
+                "total_connects": self._total_connects,
+                "total_timeouts": self._total_timeouts,
+                "active_checked_out": self._active_checked_out,
+                "peak_checked_out": self._peak_checked_out,
+                "active_sessions": self._active_sessions,
+                "peak_sessions": self._peak_sessions,
+                "acquire_samples": len(acq),
+                "acquire_p50_ms": _percentile(acq, 50.0),
+                "acquire_p95_ms": _percentile(acq, 95.0),
+                "acquire_p99_ms": _percentile(acq, 99.0),
+                "acquire_max_ms": round(max(acq), 4) if acq else 0.0,
+                "hold_samples": len(hold),
+                "hold_p50_ms": _percentile(hold, 50.0),
+                "hold_p95_ms": _percentile(hold, 95.0),
+                "hold_p99_ms": _percentile(hold, 99.0),
+                "hold_max_ms": round(max(hold), 4) if hold else 0.0,
+            }
+
+
+_ENGINE_DIAGNOSTICS: WeakKeyDictionary[AsyncEngine, PoolDiagnostics] = WeakKeyDictionary()
+_FACTORY_DIAGNOSTICS: WeakKeyDictionary[async_sessionmaker[AsyncSession], PoolDiagnostics] = (
+    WeakKeyDictionary()
+)
+
+
+def _make_instrumented_pool_class(diag: PoolDiagnostics) -> type[AsyncAdaptedQueuePool]:
+    class _InstrumentedAsyncQueuePool(AsyncAdaptedQueuePool):
+        logger = logging.getLogger("sqlalchemy.pool.impl.AsyncAdaptedQueuePool")
+
+        def _do_get(self) -> Any:
+            t0 = time.perf_counter()
+            try:
+                conn = super()._do_get()
+            except SATimeoutError:
+                diag.record_timeout()
+                diag.record_acquire((time.perf_counter() - t0) * 1000.0)
+                raise
+            diag.record_acquire((time.perf_counter() - t0) * 1000.0)
+            return conn
+
+    return _InstrumentedAsyncQueuePool
+
+
+def get_pool_diagnostics(
+    target: AsyncEngine | async_sessionmaker[AsyncSession] | None,
+) -> PoolDiagnostics | None:
+    """Return bounded ``PoolDiagnostics`` attached to an engine or session factory."""
+    if isinstance(target, AsyncEngine):
+        return _ENGINE_DIAGNOSTICS.get(target)
+    if target is not None:
+        return _FACTORY_DIAGNOSTICS.get(target)
+    return None
+
 
 def create_engine_from_settings(settings: DatabaseSettings) -> AsyncEngine:
-    """Create a pooled async PostgreSQL engine from typed settings."""
+    """Create a pooled async PostgreSQL engine with bounded diagnostic counters."""
     url = settings.database_url
     if url.startswith("postgresql://"):
         url = url.replace("postgresql://", "postgresql+asyncpg://", 1)
-    return create_async_engine(
+    diag = PoolDiagnostics()
+    engine = create_async_engine(
         url,
+        poolclass=_make_instrumented_pool_class(diag),
         pool_size=settings.db_pool_size,
         max_overflow=settings.db_max_overflow,
         pool_timeout=settings.db_pool_timeout_s,
@@ -29,15 +187,38 @@ def create_engine_from_settings(settings: DatabaseSettings) -> AsyncEngine:
         echo=settings.db_echo,
     )
 
+    @event.listens_for(engine.sync_engine, "connect")
+    def _on_connect(_dbapi_conn: Any, _conn_record: Any) -> None:
+        diag.record_connect()
+
+    @event.listens_for(engine.sync_engine, "checkout")
+    def _on_checkout(_dbapi_conn: Any, conn_record: Any, _conn_proxy: Any) -> None:
+        diag.record_checkout(id(conn_record))
+
+    @event.listens_for(engine.sync_engine, "checkin")
+    def _on_checkin(_dbapi_conn: Any, conn_record: Any) -> None:
+        diag.record_checkin(id(conn_record))
+
+    @event.listens_for(engine.sync_engine, "invalidate")
+    def _on_invalidate(_dbapi_conn: Any, conn_record: Any, _exc: Any) -> None:
+        diag.record_invalidate(id(conn_record))
+
+    _ENGINE_DIAGNOSTICS[engine] = diag
+    return engine
+
 
 def create_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
     """Create an async session maker with ``expire_on_commit=False``."""
-    return async_sessionmaker(
+    factory = async_sessionmaker(
         bind=engine,
         class_=AsyncSession,
         expire_on_commit=False,
         autoflush=False,
     )
+    diag = _ENGINE_DIAGNOSTICS.get(engine)
+    if diag is not None:
+        _FACTORY_DIAGNOSTICS[factory] = diag
+    return factory
 
 
 @asynccontextmanager
@@ -45,10 +226,17 @@ async def session_scope(
     factory: async_sessionmaker[AsyncSession],
 ) -> AsyncIterator[AsyncSession]:
     """Provide a transactional async session scope (commit on success, rollback on error)."""
-    async with factory() as session:
-        try:
-            yield session
-            await session.commit()
-        except Exception:
-            await session.rollback()
-            raise
+    diag = _FACTORY_DIAGNOSTICS.get(factory)
+    if diag is not None:
+        diag.enter_session()
+    try:
+        async with factory() as session:
+            try:
+                yield session
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                raise
+    finally:
+        if diag is not None:
+            diag.exit_session()

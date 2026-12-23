@@ -97,6 +97,16 @@ class InferenceGatewayService:
         prov = self.get_provenance(normalized_name, version, instance_id=instance_id)
         if prov is not None:
             self._provenance[prov.runtime_key] = replace(prov, validation_snapshot=snapshot)
+        update_fn = getattr(self._runtime, "update_validation_snapshot", None)
+        if callable(update_fn):
+            update_fn(
+                ModelIdentity(
+                    model_id=normalized_name,
+                    version=version,
+                    instance_id=instance_id,
+                ),
+                snapshot,
+            )
 
     async def execute_inference(
         self,

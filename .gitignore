@@ -49,6 +49,7 @@ data/
 benchmarks/cache/
 benchmarks/weights/
 benchmarks/results/**/raw_*.json
+benchmarks/results/phase-07/
 evaluation/results/
 evaluation/datasets_cache/
 

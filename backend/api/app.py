@@ -24,7 +24,11 @@ from backend.api.schemas import ComponentStatus
 from backend.core.config import Settings, get_settings
 from backend.core.logging import configure_logging, get_logger
 from backend.database.configuration import DatabaseSettings
-from backend.database.session import create_engine_from_settings, create_session_factory
+from backend.database.session import (
+    create_engine_from_settings,
+    create_session_factory,
+    get_pool_diagnostics,
+)
 from backend.deployments.admission import ResourceAdmissionController
 from backend.deployments.controller import DeploymentController
 from backend.deployments.reconciliation import DeploymentReconciler
@@ -73,6 +77,7 @@ def _build_lifespan(
                 db_engine = create_engine_from_settings(db_settings)
                 app.state.db_engine = db_engine
                 app.state.db_session_factory = create_session_factory(db_engine)
+                app.state.db_pool_diagnostics = get_pool_diagnostics(db_engine)
                 readiness["database"] = ComponentStatus(
                     status="ready",
                     detail="PostgreSQL async pool initialized.",
@@ -101,9 +106,19 @@ def _build_lifespan(
                 )
 
             if settings.inference_enabled and app.state.inference_gateway.runtime is None:
+                from engine.batching.contracts import BatchingConfig
                 from engine.runtime.manager import RuntimeManager
 
-                rt = RuntimeManager()
+                batch_cfg = BatchingConfig(
+                    enabled=settings.batching_enabled,
+                    max_batch_size=settings.batching_max_batch_size,
+                    preferred_batch_sizes=tuple(settings.batching_preferred_batch_sizes),
+                    max_queue_delay_ms=settings.batching_max_queue_delay_ms,
+                    max_queue_requests=settings.batching_max_queue_requests,
+                    max_queue_tensor_bytes=settings.batching_max_queue_tensor_bytes,
+                    max_in_flight_batches=settings.batching_max_in_flight_batches,
+                )
+                rt = RuntimeManager(batching_config=batch_cfg)
                 rt.start()
                 owned_runtime = rt
                 app.state.inference_gateway = InferenceGatewayService(rt)
@@ -214,6 +229,8 @@ def _build_lifespan(
                 await dep_controller.shutdown()
             gateway: InferenceGatewayService = app.state.inference_gateway
             if gateway.runtime is not None and settings.inference_enabled:
+                if gateway.runtime.batch_scheduler is not None:
+                    await gateway.runtime.batch_scheduler.shutdown()
                 gateway.runtime.shutdown()
                 gateway.clear_provenance()
             if redis_mgr is not None:
