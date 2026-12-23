@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import TimeoutError as SATimeoutError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from backend.api.schemas import ErrorDetail, ErrorResponse
@@ -102,8 +103,26 @@ async def _handle_unhandled_exception(request: Request, exc: Exception) -> JSONR
     )
 
 
+async def _handle_db_pool_timeout(request: Request, exc: Exception) -> JSONResponse:
+    request_id = _resolve_request_id(request)
+    logger.warning(
+        "db_pool_timeout",
+        method=request.method,
+        path=request.url.path,
+        error_type=type(exc).__name__,
+        request_id=request_id,
+    )
+    return _build_error_response(
+        request,
+        status.HTTP_503_SERVICE_UNAVAILABLE,
+        "service_unavailable",
+        "Database service is temporarily busy. Please retry later.",
+    )
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     """Attach consistent structured error handlers to ``app``."""
     app.add_exception_handler(StarletteHTTPException, _handle_http_exception)
     app.add_exception_handler(RequestValidationError, _handle_validation_exception)
+    app.add_exception_handler(SATimeoutError, _handle_db_pool_timeout)
     app.add_exception_handler(Exception, _handle_unhandled_exception)

@@ -382,7 +382,7 @@ class DeploymentController:
             # 1. Mark VALIDATING & load persisted deployment metadata (short DB tx).
             async with session_scope(self._session_factory) as session:
                 dep_repo = DeploymentRepository(session)
-                current = await dep_repo.get_deployment(deployment_id, for_update=True)
+                current = await dep_repo.lock_deployment_for_update(deployment_id)
                 if current is None:
                     raise DeploymentError(
                         DeploymentErrorCode.NOT_FOUND,
@@ -412,6 +412,7 @@ class DeploymentController:
                     event_type="deployment.validating",
                     actor=actor,
                     correlation_id=correlation_id,
+                    scope_locked=True,
                 )
                 dep_cfg = DeploymentConfig.from_dict(dep.deployment_config)
                 registry = ModelRegistryService(SqlAlchemyRegistryRepository(session), self._store)
@@ -563,16 +564,17 @@ class DeploymentController:
                     activation_generation=dep.generation,
                 )
 
-            # Transition LOADING -> WARMING -> READY for faithful lifecycle audit trail.
+            # Transition LOADING -> WARMING -> READY under global lock order:
+            # models -> model_routing -> deployments.
             async with session_scope(self._session_factory) as session:
                 repo = DeploymentRepository(session)
+                current_pre_ready = await repo.lock_deployment_for_update(deployment_id)
+                if current_pre_ready is None:
+                    raise DeploymentError(
+                        DeploymentErrorCode.NOT_FOUND,
+                        f"Deployment '{deployment_id}' not found.",
+                    )
                 if expected_desired_states is not None:
-                    current_pre_ready = await repo.get_deployment(deployment_id, for_update=True)
-                    if current_pre_ready is None:
-                        raise DeploymentError(
-                            DeploymentErrorCode.NOT_FOUND,
-                            f"Deployment '{deployment_id}' not found.",
-                        )
                     if current_pre_ready.desired_state not in expected_desired_states:
                         raise DeploymentError(
                             DeploymentErrorCode.ACTIVATION_CONFLICT,
@@ -596,6 +598,7 @@ class DeploymentController:
                     actor=actor,
                     correlation_id=correlation_id,
                     metadata={"warmup_duration_ms": status.warmup_duration_ms},
+                    scope_locked=True,
                 )
                 await repo.transition_state(
                     deployment_id,
@@ -610,6 +613,7 @@ class DeploymentController:
                         "load_duration_ms": status.load_duration_ms,
                         "warmup_duration_ms": status.warmup_duration_ms,
                     },
+                    scope_locked=True,
                 )
 
             # 6. Activate atomically if requested.
@@ -822,6 +826,7 @@ class DeploymentController:
                         event_type="deployment.draining",
                         actor=actor,
                         correlation_id=correlation_id,
+                        scope_locked=True,
                     )
                 elif dep.observed_state not in {DeploymentState.STOPPED, DeploymentState.DRAINING}:
                     await repo.transition_state(
@@ -832,6 +837,7 @@ class DeploymentController:
                         actor=actor,
                         correlation_id=correlation_id,
                         clear_failure=True,
+                        scope_locked=True,
                     )
                 elif dep.desired_state is not DeploymentState.STOPPED:
                     await repo.transition_state(
@@ -841,6 +847,7 @@ class DeploymentController:
                         event_type="deployment.stop_requested",
                         actor=actor,
                         correlation_id=correlation_id,
+                        scope_locked=True,
                     )
             await self._router.begin_drain(deployment_id)
 

@@ -24,7 +24,11 @@ from backend.api.schemas import ComponentStatus
 from backend.core.config import Settings, get_settings
 from backend.core.logging import configure_logging, get_logger
 from backend.database.configuration import DatabaseSettings
-from backend.database.session import create_engine_from_settings, create_session_factory
+from backend.database.session import (
+    create_engine_from_settings,
+    create_session_factory,
+    get_pool_diagnostics,
+)
 from backend.deployments.admission import ResourceAdmissionController
 from backend.deployments.controller import DeploymentController
 from backend.deployments.reconciliation import DeploymentReconciler
@@ -73,6 +77,7 @@ def _build_lifespan(
                 db_engine = create_engine_from_settings(db_settings)
                 app.state.db_engine = db_engine
                 app.state.db_session_factory = create_session_factory(db_engine)
+                app.state.db_pool_diagnostics = get_pool_diagnostics(db_engine)
                 readiness["database"] = ComponentStatus(
                     status="ready",
                     detail="PostgreSQL async pool initialized.",

@@ -138,11 +138,19 @@ async def enforce_rate_limit(
 async def get_current_principal(
     request: Request,
     response: Response,
-    auth_service: Annotated[AuthService, Depends(get_auth_service)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
     authorization: Annotated[str | None, Header()] = None,
     x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
 ) -> AuthenticatedPrincipal:
-    """Authenticate caller via ``X-API-Key`` or ``Authorization: Bearer <token|key>``."""
+    """Authenticate caller in a short-lived DB transaction and release immediately.
+
+    Unlike injecting ``get_auth_service`` (which holds a FastAPI ``yield`` DB
+    session open for the entire request/response lifetime), this helper opens
+    an isolated ``session_scope``, validates live JWT/API-key state against
+    PostgreSQL, materializes an immutable ``AuthenticatedPrincipal``, commits
+    (e.g. ``last_used_at`` for API keys), and returns the connection to the pool
+    *before* rate limiting, body decoding, admission, scheduling, or GPU work.
+    """
     raw_api_key: str | None = x_api_key.strip() if x_api_key else None
     bearer_token: str | None = None
 
@@ -160,18 +168,39 @@ async def get_current_principal(
                 detail="Invalid authorization header scheme.",
             )
 
+    if not raw_api_key and not bearer_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required.",
+        )
+
+    cfg = get_auth_config(settings)
+    factory = getattr(request.app.state, "db_session_factory", None)
+    if factory is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database is not configured or unavailable.",
+        )
+
+    # Short-lived DB transaction: closed before rate limiting, body decode, admission, or GPU work.
     try:
-        if raw_api_key:
-            principal = await auth_service.authenticate_api_key(raw_api_key)
-            subject = f"apikey:{principal.api_key_id}"
-        elif bearer_token:
-            principal = await auth_service.authenticate_access_token(bearer_token)
-            subject = f"user:{principal.user_id}"
-        else:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Authentication required.",
+        async with session_scope(factory) as auth_session:
+            auth_service = AuthService(
+                AuthRepository(auth_session),
+                cfg,
+                security_session_factory=factory,
             )
+            if raw_api_key:
+                principal = await auth_service.authenticate_api_key(raw_api_key)
+                subject = f"apikey:{principal.api_key_id}"
+            elif bearer_token:
+                principal = await auth_service.authenticate_access_token(bearer_token)
+                subject = f"user:{principal.user_id}"
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Authentication required.",
+                )
     except AuthError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
