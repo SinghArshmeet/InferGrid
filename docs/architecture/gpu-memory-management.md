@@ -1,0 +1,66 @@
+# Phase 8 GPU Memory Management Architecture
+
+InferGrid Phase 8 extends the single-worker, single-GPU architecture with measured memory profiling, non-overlapping telemetry, safe admission reservations, memory-aware dynamic batching, optional eligibility-aware LRU eviction, and structured OOM recovery.
+
+## 1. Ownership & Process Isolation
+
+```mermaid
+flowchart LR
+    API["FastAPI Control/Data Plane<br/>(NO CUDA context initialized)"]
+    ADM["ResourceAdmissionController<br/>(backend/deployments/admission.py)"]
+    PROF["ModelMemoryProfileStore<br/>(LRU-bounded, provenance-keyed)"]
+    RT["RuntimeManager<br/>(cached GpuMemorySnapshot)"]
+    SCHED["DynamicBatchScheduler<br/>(memory_budget_check, no IPC)"]
+    WRK["Spawned Worker Process<br/>(owns CUDA context, NVML & PyTorch)"]
+
+    API --> ADM
+    ADM --> PROF
+    API --> RT
+    RT --> PROF
+    RT --> SCHED
+    RT <-->|IPC: GET_GPU_MEMORY_SNAPSHOT / RESET_PEAK_MEMORY| WRK
+```
+
+- **Zero CUDA context in parent:** FastAPI never calls `torch.cuda.*` directly. All allocator and device probes run strictly inside the spawned worker process (`engine/workers/process.py`).
+- **Single reservation authority:** All deployment load reservations flow through the existing `ResourceAdmissionController` (extended with byte-based accounting, snapshot freshness, worker-generation reconciliation, and optional eviction).
+- **Zero database migrations:** Measured profiles live in a bounded LRU in-memory store keyed strictly by artifact digest, architecture, backend/version, device/GPU architecture, precision, input shape/dtype, batch size, and TF32 setting.
+
+## 2. Memory Accounting Invariants
+
+All internal accounting uses integer **bytes**; display helpers convert to MiB (`1,048,576` bytes). Overlapping categories are **never** summed together:
+
+1. `allocator_allocated_bytes <= allocator_reserved_bytes`
+2. `device_used_bytes = device_total_bytes - device_free_bytes` (when both are known)
+3. `external_used_bytes ~= max(0, device_used_bytes - allocator_reserved_bytes)` (approximate; captures CUDA runtime context overhead and external GPU processes)
+4. `effective_free_bytes = max(0, device_free_bytes - pending_load_reserved_bytes - pending_workspace_reserved_bytes)`
+5. **No double counting:** Once a load completes inside the worker, `DeploymentController` marks its load reservation `reflected_in_device_free=True`, preventing it from being subtracted twice alongside the updated `device_free_bytes`.
+6. **Worker generation safety:** Every reservation records `worker_generation`. When the worker restarts, `reconcile_worker_generation()` clears stale reservations from exited generations.
+7. **Isolated peak windows:** `RESET_PEAK_MEMORY` refuses with `INVALID_STATE_TRANSITION` if any request is currently executing inside the worker.
+8. **Explicit unavailability:** Unsupported or failed telemetry fields return `None` rather than fabricated zeroes.
+
+## 3. Admission, Pressure Thresholds & Eviction Policy
+
+| Parameter | Default (RTX 4060 8 GB) | Notes |
+|---|---|---|
+| `memory_management_enabled` | `False` | Opt-in for memory-aware dynamic batch reduction |
+| `deployment_gpu_headroom_mib` | `512.0` | Reserved safety headroom |
+| `memory_elevated_threshold` | `0.70` | Derived pressure band |
+| `memory_high_threshold` | `0.85` | Derived pressure band |
+| `memory_critical_threshold` | `0.93` | Derived pressure band |
+| `memory_snapshot_max_age_ms` | `5000.0` | Freshness gate |
+| `memory_max_pending_reservations` | `16` | Bounded concurrent load reservations |
+| `memory_eviction_enabled` | `False` | Disabled by default |
+| `max_eviction_attempts` | `2` | Bounded per admission |
+| `memory_profile_store_max_entries` | `256` | Bounded LRU profile store |
+| `memory_max_oom_retries` | `1` | At most one controlled retry |
+
+**Eviction Safety Rules (all 9 mandatory):** An instance is eligible **only** when `explicitly_evictable=True`, `ownership_certain=True`, `is_active=False`, `is_required_ready=False`, `is_pinned=False`, `is_reserved_for_transition=False`, `queued_requests==0`, `active_leases==0`, `physical_in_flight==0`, and `lifecycle_state=="ready"`.
+
+> **Current Phase 6 Persistence Limitation:** Because every persisted deployment has desired state `ACTIVE` or `READY`, no persisted deployment is currently flagged `explicitly_evictable=True`. The policy safely rejects admission rather than weakening persistence or evicting an active/required-ready deployment.
+
+## 4. OOM Recovery & API Endpoints
+
+- **OOM Recovery:** `PyTorchBackend` catches `torch.OutOfMemoryError` in `load()`, `warmup()`, and `infer()`, runs `gc.collect()` + `torch.cuda.synchronize()` + `torch.cuda.empty_cache()` **strictly on unload or OOM recovery** (never per normal request), records `_oom_count`, preserves unaffected loaded models, refreshes worker memory telemetry, and surfaces structured `EngineError(OUT_OF_MEMORY, retryable=True)`. No silent CPU or precision fallback.
+- **Protected API Endpoints:**
+  - `GET /api/v1/runtime/status` (`runtime:read`): adds optional `memory_management` summary.
+  - `GET /api/v1/runtime/memory?refresh=false` (`runtime:read`): returns `GpuMemorySnapshot`, pressure level, allocator diagnostics (`inactive_split_bytes`, `allocation_retries`, `allocator_oom_count`), admission metrics, runtime metrics, and safe public profile summaries (zero local paths or secrets).
