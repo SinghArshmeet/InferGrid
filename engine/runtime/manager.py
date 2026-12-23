@@ -3,15 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import threading
 from collections.abc import Callable
+from dataclasses import replace
 
-from engine.batching.contracts import BatchingConfig, BatchSchedulerMetrics
+from engine.batching.contracts import BatchCompatibilityKey, BatchingConfig, BatchSchedulerMetrics
 from engine.batching.scheduler import DynamicBatchScheduler
-from engine.contracts.configuration import ModelIdentity, ModelSpec
+from engine.contracts.configuration import DeviceKind, ModelIdentity, ModelSpec
 from engine.contracts.metadata import HardwareCapabilities, ModelStatus, RuntimeHealth
 from engine.contracts.requests import InferenceRequest
 from engine.contracts.responses import InferenceResponse, InferenceTiming
+from engine.memory.contracts import (
+    GpuMemorySnapshot,
+    MemoryManagementConfig,
+    MemoryManagementMetrics,
+    MemoryPressureLevel,
+    ModelMemoryProfileKey,
+)
+from engine.memory.profiles import ModelMemoryProfileStore
+from engine.memory.telemetry import estimate_incremental_workspace_bytes
 from engine.runtime.exceptions import EngineError, EngineErrorCode
 from engine.runtime.precision import (
     ArtifactBatchValidationSnapshot,
@@ -24,6 +35,7 @@ from engine.workers.client import WorkerClient
 from engine.workers.protocol import (
     IPCCommand,
     IPCMessage,
+    gpu_memory_snapshot_from_dict,
     hardware_capabilities_from_dict,
     memory_usage_from_dict,
     model_identity_to_dict,
@@ -66,6 +78,8 @@ class RuntimeManager:
         default_timeout_s: float = 30.0,
         startup_timeout_s: float = 15.0,
         batching_config: BatchingConfig | None = None,
+        memory_config: MemoryManagementConfig | None = None,
+        memory_profile_store: ModelMemoryProfileStore | None = None,
     ) -> None:
         self._supervisor = WorkerSupervisor(
             max_queue_size=max_queue_size,
@@ -77,7 +91,22 @@ class RuntimeManager:
         self._active_request_ids: set[str] = set()
         self._in_flight_by_key: dict[str, int] = {}
         self._loaded_specs: dict[str, ModelSpec] = {}
+        self._last_used_ns: dict[str, int] = {}
         self._started = False
+        self._memory_config = (
+            memory_config if memory_config is not None else MemoryManagementConfig()
+        )
+        self._memory_profile_store = (
+            memory_profile_store
+            if memory_profile_store is not None
+            else ModelMemoryProfileStore(max_entries=self._memory_config.profile_store_max_entries)
+        )
+        self._cached_gpu_snapshot: GpuMemorySnapshot | None = None
+        self._oom_events = 0
+        self._oom_recovered = 0
+        self._oom_unrecovered = 0
+        self._oom_retries_attempted = 0
+        self._active_workspace_bytes = 0
         self._batching_config = batching_config if batching_config is not None else BatchingConfig()
         self._batch_scheduler: DynamicBatchScheduler | None = (
             DynamicBatchScheduler(
@@ -85,11 +114,192 @@ class RuntimeManager:
                 self._execute_scheduled_batch,
                 snapshot_provider=self._get_live_validation_snapshot,
                 worker_slot_available=self._has_worker_queue_slot,
+                memory_budget_check=(
+                    self._check_batch_memory_budget if self._memory_config.enabled else None
+                ),
                 has_execution_hook=True,
             )
             if self._batching_config.enabled
             else None
         )
+
+    @property
+    def worker_generation(self) -> int:
+        return self._supervisor.generation
+
+    @property
+    def memory_config(self) -> MemoryManagementConfig:
+        return self._memory_config
+
+    @property
+    def memory_profile_store(self) -> ModelMemoryProfileStore:
+        return self._memory_profile_store
+
+    def get_last_used_ns(self, runtime_key: str) -> int:
+        with self._lock:
+            return self._last_used_ns.get(runtime_key, 0)
+
+    def get_gpu_memory_snapshot(
+        self,
+        *,
+        device_index: int = 0,
+        refresh: bool = False,
+        probe_cuda: bool = False,
+        timeout_s: float = 5.0,
+    ) -> GpuMemorySnapshot:
+        """Return a bounded cached GPU snapshot or refresh strictly inside the worker."""
+        with self._lock:
+            cached = self._cached_gpu_snapshot
+            gen = self._supervisor.generation
+        if (
+            not refresh
+            and cached is not None
+            and cached.worker_generation == gen
+            and cached.is_fresh(self._memory_config.snapshot_max_age_ms)
+        ):
+            return cached
+        client = self._require_client()
+        msg = client.call_sync(
+            IPCCommand.GET_GPU_MEMORY_SNAPSHOT,
+            {"device_index": device_index, "probe_cuda": probe_cuda},
+            timeout_s=timeout_s,
+        )
+        raw = gpu_memory_snapshot_from_dict(msg.header["payload"]["snapshot"])
+        with self._lock:
+            ws = self._active_workspace_bytes
+            snap = replace(
+                raw,
+                worker_generation=self._supervisor.generation,
+                pending_workspace_reserved_bytes=ws,
+            )
+            self._cached_gpu_snapshot = snap
+            return snap
+
+    def reset_peak_memory(self, *, device_index: int = 0, timeout_s: float = 5.0) -> bool:
+        """Reset worker CUDA peak stats only when no inference is executing."""
+        client = self._require_client()
+        msg = client.call_sync(
+            IPCCommand.RESET_PEAK_MEMORY,
+            {"device_index": device_index},
+            timeout_s=timeout_s,
+        )
+        return bool(msg.header["payload"].get("reset", False))
+
+    def get_memory_management_metrics(self) -> MemoryManagementMetrics:
+        """Return bounded memory-management metrics snapshot."""
+        bs_metrics = self.get_batch_scheduler_metrics()
+        p_count, p_hits, p_misses = self._memory_profile_store.stats()
+        with self._lock:
+            cached = self._cached_gpu_snapshot
+            pressure = cached.pressure_level if cached is not None else MemoryPressureLevel.UNKNOWN
+            return MemoryManagementMetrics(
+                enabled=self._memory_config.enabled,
+                eviction_enabled=self._memory_config.eviction_enabled,
+                pressure_level=pressure,
+                worker_generation=self._supervisor.generation,
+                admissions_accepted=0,
+                admissions_rejected=0,
+                telemetry_unavailable_rejections=0,
+                stale_snapshot_rejections=0,
+                active_reservations=0,
+                total_reserved_load_bytes=0,
+                total_reserved_workspace_bytes=self._active_workspace_bytes,
+                batch_reductions=bs_metrics.memory_batch_reductions if bs_metrics else 0,
+                batch_memory_rejections=bs_metrics.memory_batch_rejections if bs_metrics else 0,
+                oom_events=self._oom_events,
+                oom_recovered=self._oom_recovered,
+                oom_unrecovered=self._oom_unrecovered,
+                oom_retries_attempted=self._oom_retries_attempted,
+                evictions_attempted=0,
+                evictions_succeeded=0,
+                evictions_skipped_ineligible=0,
+                profile_hits=p_hits,
+                profile_misses=p_misses,
+                profile_count=p_count,
+            )
+
+    def _lookup_profile_for_batch(
+        self,
+        compat_key: BatchCompatibilityKey,
+        spec: ModelSpec,
+        batch_size: int,
+    ) -> ModelMemoryProfileKey:
+        with self._lock:
+            cached = self._cached_gpu_snapshot
+        dev_hw = (
+            cached.device_name or compat_key.device
+            if cached is not None and compat_key.device == DeviceKind.CUDA.value
+            else compat_key.device
+        )
+        return ModelMemoryProfileKey(
+            architecture=spec.architecture,
+            artifact_sha256=compat_key.artifact_sha256,
+            backend=compat_key.backend,
+            backend_version="unknown",
+            device_type=compat_key.device,
+            device_hardware_identity=dev_hw,
+            gpu_architecture=dev_hw,
+            precision=compat_key.precision,
+            input_shape=(batch_size, *compat_key.input_non_batch_shape),
+            input_dtype=compat_key.input_dtype.value,
+            batch_size=batch_size,
+            allow_tf32=compat_key.allow_tf32,
+        )
+
+    def _check_batch_memory_budget(
+        self,
+        compat_key: BatchCompatibilityKey,
+        spec: ModelSpec,
+        batch_size: int,
+        input_bytes: int,
+    ) -> tuple[bool, str]:
+        """Fast non-IPC memory feasibility check for candidate dynamic batches."""
+        if not self._memory_config.enabled:
+            return True, ""
+        # CPU runs ignore CUDA headroom unless a synthetic budget is configured.
+        if (
+            compat_key.device != DeviceKind.CUDA.value
+            and self._memory_config.synthetic_budget_bytes is None
+        ):
+            return True, ""
+        profile_key = self._lookup_profile_for_batch(compat_key, spec, batch_size)
+        profile = self._memory_profile_store.get(profile_key)
+        est_ws = estimate_incremental_workspace_bytes(
+            architecture=spec.architecture,
+            precision=compat_key.precision,
+            batch_size=batch_size,
+            input_tensor_bytes=input_bytes,
+            profile=profile,
+            safety_multiplier=self._memory_config.workspace_safety_multiplier,
+        )
+        with self._lock:
+            cached = self._cached_gpu_snapshot
+            in_flight_ws = self._active_workspace_bytes
+
+        if self._memory_config.synthetic_budget_bytes is not None:
+            avail = max(0, self._memory_config.synthetic_budget_bytes - in_flight_ws)
+            if est_ws > avail:
+                return (
+                    False,
+                    f"Batch workspace {est_ws} B exceeds synthetic memory budget {avail} B.",
+                )
+            return True, ""
+
+        if cached is None or not cached.is_fresh(self._memory_config.snapshot_max_age_ms):
+            # Avoid blocking normal batching solely due to cold cache; admission enforces hard cap.
+            return True, ""
+        if cached.effective_free_bytes is None:
+            return True, ""
+        usable = max(
+            0,
+            cached.effective_free_bytes - self._memory_config.gpu_headroom_bytes - in_flight_ws,
+        )
+        if est_ws > usable:
+            return (
+                False,
+                f"Batch workspace {est_ws} B exceeds usable GPU budget {usable} B.",
+            )
+        return True, ""
 
     @property
     def batch_scheduler(self) -> DynamicBatchScheduler | None:
@@ -173,8 +383,11 @@ class RuntimeManager:
             )
         with self._lock:
             self._loaded_specs.clear()
+            self._last_used_ns.clear()
             self._active_request_ids.clear()
             self._in_flight_by_key.clear()
+            self._cached_gpu_snapshot = None
+            self._active_workspace_bytes = 0
             self._supervisor.restart()
             self._started = True
 
@@ -206,6 +419,14 @@ class RuntimeManager:
         status = model_status_from_dict(msg.header["payload"]["status"])
         with self._lock:
             self._loaded_specs[spec.identity.key] = spec
+            self._last_used_ns[spec.identity.key] = now_ns()
+        if spec.backend_config.device is DeviceKind.CUDA:
+            with contextlib.suppress(EngineError):
+                self.get_gpu_memory_snapshot(
+                    device_index=spec.backend_config.device_index,
+                    refresh=True,
+                    timeout_s=5.0,
+                )
         return status
 
     def unload_model(self, identity: ModelIdentity, timeout_s: float | None = None) -> bool:
@@ -226,8 +447,17 @@ class RuntimeManager:
             timeout_s=timeout_s if timeout_s is not None else self._default_timeout_s,
         )
         with self._lock:
-            self._loaded_specs.pop(identity.key, None)
-        return bool(msg.header["payload"].get("unloaded", False))
+            removed_spec = self._loaded_specs.pop(identity.key, None)
+            self._last_used_ns.pop(identity.key, None)
+        unloaded = bool(msg.header["payload"].get("unloaded", False))
+        if removed_spec is not None and removed_spec.backend_config.device is DeviceKind.CUDA:
+            with contextlib.suppress(EngineError):
+                self.get_gpu_memory_snapshot(
+                    device_index=removed_spec.backend_config.device_index,
+                    refresh=True,
+                    timeout_s=5.0,
+                )
+        return unloaded
 
     def list_models(self, timeout_s: float | None = None) -> list[ModelStatus]:
         """List all model instances currently tracked by the worker."""
@@ -352,6 +582,7 @@ class RuntimeManager:
 
             self._active_request_ids.add(request.request_id)
             self._in_flight_by_key[key] = self._in_flight_by_key.get(key, 0) + 1
+            self._last_used_ns[key] = admission_ns
             self._counters.inc_accepted()
 
         payload: dict[str, object] = {
@@ -490,7 +721,14 @@ class RuntimeManager:
                 retryable=True,
             ) from exc
         except EngineError as exc:
-            if exc.code is EngineErrorCode.REQUEST_TIMEOUT:
+            if exc.code is EngineErrorCode.OUT_OF_MEMORY:
+                with self._lock:
+                    self._oom_events += 1
+                    self._oom_unrecovered += 1
+                self._counters.mark_failed()
+                with contextlib.suppress(EngineError):
+                    self.get_gpu_memory_snapshot(refresh=True, timeout_s=3.0)
+            elif exc.code is EngineErrorCode.REQUEST_TIMEOUT:
                 self._counters.mark_timed_out()
             else:
                 self._counters.mark_failed()
@@ -595,7 +833,14 @@ class RuntimeManager:
             self._counters.mark_cancelled()
             raise
         except EngineError as exc:
-            if exc.code is EngineErrorCode.REQUEST_TIMEOUT:
+            if exc.code is EngineErrorCode.OUT_OF_MEMORY:
+                with self._lock:
+                    self._oom_events += 1
+                    self._oom_unrecovered += 1
+                self._counters.mark_failed()
+                with contextlib.suppress(EngineError):
+                    self.get_gpu_memory_snapshot(refresh=True, timeout_s=3.0)
+            elif exc.code is EngineErrorCode.REQUEST_TIMEOUT:
                 self._counters.mark_timed_out()
             else:
                 self._counters.mark_failed()

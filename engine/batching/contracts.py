@@ -301,3 +301,5 @@ class BatchSchedulerMetrics:
     max_queue_requests: int
     max_queue_tensor_bytes: int
     uptime_s: float
+    memory_batch_reductions: int = 0
+    memory_batch_rejections: int = 0

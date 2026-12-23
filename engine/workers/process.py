@@ -17,6 +17,7 @@ from engine.contracts.backend import InferenceBackend
 from engine.contracts.configuration import ExecutionMode, ModelSpec
 from engine.contracts.metadata import HardwareCapabilities, ModelLifecycleState, ModelStatus
 from engine.contracts.responses import MemoryUsage
+from engine.memory.telemetry import collect_cuda_memory_snapshot
 from engine.runtime.exceptions import EngineError, EngineErrorCode
 from engine.runtime.lifecycle import ModelLifecycleController
 from engine.runtime.precision import enforce_artifact_batch_eligibility
@@ -24,6 +25,7 @@ from engine.telemetry.timing import elapsed_ms, now_ns
 from engine.workers.protocol import (
     PROTOCOL_VERSION,
     IPCCommand,
+    gpu_memory_snapshot_to_dict,
     hardware_capabilities_to_dict,
     memory_usage_to_dict,
     model_identity_from_dict,
@@ -162,6 +164,7 @@ class _WorkerState:
     def __init__(self) -> None:
         self.slots: dict[str, _ModelSlot] = {}
         self.pid = os.getpid()
+        self.oom_count = 0
 
     def handle_load_model(self, payload: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
         spec = model_spec_from_dict(payload["spec"])
@@ -204,6 +207,12 @@ class _WorkerState:
             slot.warmup_duration_ms = slot.backend.warmup(spec.backend_config.warmup_iterations)
 
             slot.lifecycle.transition(ModelLifecycleState.READY)
+        except EngineError as exc:
+            if exc.code is EngineErrorCode.OUT_OF_MEMORY:
+                self.oom_count += 1
+            slot.backend.unload()
+            slot.lifecycle.transition(ModelLifecycleState.FAILED, error=str(exc))
+            raise
         except Exception as exc:
             slot.backend.unload()
             slot.lifecycle.transition(ModelLifecycleState.FAILED, error=str(exc))
@@ -318,6 +327,10 @@ class _WorkerState:
                 },
                 out_payload.data,
             )
+        except EngineError as exc:
+            if exc.code is EngineErrorCode.OUT_OF_MEMORY:
+                self.oom_count += 1
+            raise
         finally:
             slot.in_flight_requests = max(0, slot.in_flight_requests - 1)
 
@@ -390,6 +403,38 @@ class _WorkerState:
             cpu_available_mib=cpu_avail,
         )
         return {"capabilities": hardware_capabilities_to_dict(caps)}
+
+    def handle_get_gpu_memory_snapshot(self, payload: dict[str, Any]) -> dict[str, Any]:
+        device_index = int(payload.get("device_index", 0))
+        probe_cuda = bool(payload.get("probe_cuda", False))
+        snap = collect_cuda_memory_snapshot(
+            device_index=device_index,
+            probe_cuda=probe_cuda,
+            extra_oom_count=self.oom_count,
+        )
+        return {"snapshot": gpu_memory_snapshot_to_dict(snap)}
+
+    def handle_reset_peak_memory(self, payload: dict[str, Any]) -> dict[str, Any]:
+        active = sum(s.in_flight_requests for s in self.slots.values())
+        if active > 0:
+            raise EngineError(
+                EngineErrorCode.INVALID_STATE_TRANSITION,
+                f"Cannot reset peak GPU memory stats while {active} request(s) are executing.",
+                retryable=True,
+            )
+        device_index = int(payload.get("device_index", 0))
+        reset_done = False
+        try:
+            import sys
+
+            torch = sys.modules.get("torch")
+            if torch is not None and torch.cuda.is_initialized() and torch.cuda.is_available():
+                torch.cuda.synchronize(device_index)
+                torch.cuda.reset_peak_memory_stats(device_index)
+                reset_done = True
+        except Exception:  # noqa: S110
+            pass
+        return {"reset": reset_done, "device_index": device_index}
 
     def shutdown_all(self) -> None:
         for key in list(self.slots.keys()):
@@ -483,6 +528,10 @@ def worker_main(conn: Connection) -> None:
                     res_payload, res_bin = state.handle_health_check(), b""
                 elif cmd is IPCCommand.GET_HARDWARE_CAPABILITIES:
                     res_payload, res_bin = state.handle_get_hardware_capabilities(payload), b""
+                elif cmd is IPCCommand.GET_GPU_MEMORY_SNAPSHOT:
+                    res_payload, res_bin = state.handle_get_gpu_memory_snapshot(payload), b""
+                elif cmd is IPCCommand.RESET_PEAK_MEMORY:
+                    res_payload, res_bin = state.handle_reset_peak_memory(payload), b""
                 else:
                     raise EngineError(
                         EngineErrorCode.INVALID_INPUT,

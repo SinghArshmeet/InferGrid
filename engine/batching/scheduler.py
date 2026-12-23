@@ -37,6 +37,7 @@ _STARVATION_SKIP_LIMIT = 4
 BatchExecutorFn = Callable[..., Awaitable[InferenceResponse]]
 SnapshotProviderFn = Callable[[str], ArtifactBatchValidationSnapshot | None]
 WorkerSlotCheckFn = Callable[[], bool]
+MemoryBudgetCheckFn = Callable[[BatchCompatibilityKey, ModelSpec, int, int], tuple[bool, str]]
 
 
 def _default_clock_ns() -> int:
@@ -64,6 +65,7 @@ class DynamicBatchScheduler:
         clock_ns: Callable[[], int] | None = None,
         snapshot_provider: SnapshotProviderFn | None = None,
         worker_slot_available: WorkerSlotCheckFn | None = None,
+        memory_budget_check: MemoryBudgetCheckFn | None = None,
         max_frame_bytes: int = MAX_FRAME_BYTES,
         has_execution_hook: bool = False,
     ) -> None:
@@ -72,6 +74,7 @@ class DynamicBatchScheduler:
         self._clock_ns = clock_ns if clock_ns is not None else _default_clock_ns
         self._snapshot_provider = snapshot_provider
         self._worker_slot_available = worker_slot_available
+        self._memory_budget_check = memory_budget_check
         self._max_frame_bytes = max_frame_bytes
         self._has_execution_hook = has_execution_hook
         self._state_lock = threading.Lock()
@@ -478,6 +481,7 @@ class DynamicBatchScheduler:
         eligible_prefixes: list[tuple[int, int]] = []  # (prefix_len, total_samples)
         stopped_by_cap = False
         stopped_by_ineligibility = False
+        stopped_by_memory = False
 
         for idx, item in enumerate(items_list):
             next_samples = total_samples + item.sample_count
@@ -512,6 +516,30 @@ class DynamicBatchScheduler:
                 stopped_by_ineligibility = True
                 break
 
+            if self._memory_budget_check is not None:
+                mem_ok, mem_reason = self._memory_budget_check(
+                    key, head_spec, next_samples, next_bytes
+                )
+                if not mem_ok:
+                    if idx == 0:
+                        if self._in_flight_batches > 0:
+                            # Wait boundedly for in-flight batch work to release headroom.
+                            return False, 0, "memory_wait", None
+                        self._telemetry.inc_memory_batch_rejection()
+                        return (
+                            False,
+                            0,
+                            "memory_exhausted",
+                            EngineError(
+                                EngineErrorCode.OUT_OF_MEMORY,
+                                mem_reason or "Insufficient GPU memory budget for request.",
+                                retryable=True,
+                            ),
+                        )
+                    stopped_by_memory = True
+                    self._telemetry.inc_memory_batch_reduction()
+                    break
+
             total_samples = next_samples
             total_bytes = next_bytes
             snaps.append(cur_snap)
@@ -532,9 +560,14 @@ class DynamicBatchScheduler:
             ln, _bs = pref_matches[-1]
             return True, ln, "preferred_batch_size", None
 
-        # If next queued item cannot fit due to cap or precision policy, dispatch now.
-        if stopped_by_cap or stopped_by_ineligibility:
-            reason = "precision_split" if stopped_by_ineligibility else "size_cap"
+        # If next queued item cannot fit due to cap, precision, or memory budget, dispatch now.
+        if stopped_by_cap or stopped_by_ineligibility or stopped_by_memory:
+            if stopped_by_memory:
+                reason = "memory_budget_reduction"
+            elif stopped_by_ineligibility:
+                reason = "precision_split"
+            else:
+                reason = "size_cap"
             return True, best_len, reason, None
 
         # Low-latency / deadline expiry check on oldest queued request.
