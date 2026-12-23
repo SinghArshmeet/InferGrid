@@ -1,14 +1,10 @@
-"""Authenticated HTTP inference endpoint with deployment-aware routing & admission.
+"""Authenticated HTTP inference endpoints (JSON + binary tensor transport).
 
-Enforces model/version/artifact/precision eligibility inside a short-lived DB
-session closed *before* dispatching to the isolated inference worker, so no
-database transaction is ever held open during GPU execution.
-
-Routing modes (Phase 6):
-1. Explicit ``deployment_id`` -> routes strictly to that deployment's isolated runtime slot.
-2. Omitted ``version`` -> resolves the default active deployment from ``model_routing``.
-3. Explicit ``version`` -> prefers matching serving deployment when active, falling back
-   to Phase 5 direct ``LoadedModelProvenance`` for non-deployment-managed models.
+Both ``POST /{model_id}`` (JSON) and ``POST /{model_id}/binary`` (contiguous
+little-endian octet-stream) share one authoritative admission and execution
+pipeline so auth, RBAC, Redis rate limiting, deployment resolution, artifact
+provenance, precision eligibility, execution leases, dynamic batching, and
+error mapping remain strictly identical.
 """
 
 from __future__ import annotations
@@ -20,10 +16,20 @@ from typing import Annotated
 from uuid import UUID, uuid4
 
 from engine.contracts.configuration import DeviceKind, ExecutionMode, PrecisionKind, TensorDType
+from engine.contracts.responses import InferenceResponse
 from engine.runtime.exceptions import EngineError, EngineErrorCode
 from engine.runtime.precision import enforce_artifact_batch_eligibility
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
+from backend.api.binary_protocol import (
+    BINARY_CONTENT_TYPE,
+    build_binary_response,
+    parse_binary_metadata,
+    read_exact_binary_body,
+    validate_binary_content_type,
+    validate_binary_finite,
+    wants_binary_response,
+)
 from backend.api.dependencies import (
     enforce_rate_limit,
     get_app_settings,
@@ -49,7 +55,7 @@ from backend.deployments.routing import DeploymentRouter, ExecutionLease
 from backend.registry.contracts import ArtifactFormat, VersionStatus
 from backend.registry.exceptions import RegistryError
 from backend.registry.service import ModelRegistryService
-from backend.services.inference import InferenceGatewayService
+from backend.services.inference import InferenceGatewayService, LoadedModelProvenance
 from backend.services.registry_adapter import (
     build_artifact_validation_snapshot,
     select_deterministic_artifact,
@@ -78,54 +84,31 @@ _ENGINE_ERROR_HTTP_MAP: dict[EngineErrorCode, int] = {
 }
 
 
-@router.post(
-    "/{model_id}",
-    response_model=InferenceHttpResponse,
-    summary="Execute inference on an active deployment or loaded registered model version",
-)
-async def run_inference(
-    model_id: UUID,
-    payload: InferenceHttpRequest,
+async def _execute_admitted_inference(
+    *,
     request: Request,
-    response: Response,
-    principal: Annotated[
-        AuthenticatedPrincipal, Depends(require_permission(Permission.INFERENCE_EXECUTE))
-    ],
-    store: Annotated[LocalArtifactStore, Depends(get_artifact_store)],
-    gateway: Annotated[InferenceGatewayService, Depends(get_inference_gateway)],
-    settings: Annotated[Settings, Depends(get_app_settings)],
-) -> InferenceHttpResponse:
-    await enforce_rate_limit(request, response, "inference", principal.actor_label)
-
+    model_id: UUID,
+    principal: AuthenticatedPrincipal,
+    store: LocalArtifactStore,
+    gateway: InferenceGatewayService,
+    shape_tuple: tuple[int, ...],
+    dtype: TensorDType,
+    tensor_name: str,
+    raw_bytes: bytes,
+    version_selector: str | None,
+    deployment_id_selector: UUID | None,
+    artifact_id_selector: UUID | None,
+    artifact_sha256_selector: str | None,
+    precision_selector: str | None,
+    request_id_selector: str | None,
+    timeout_ms: int | None,
+) -> tuple[InferenceResponse, LoadedModelProvenance | None, str, UUID | None]:
+    """Shared admission, DB eligibility, lease acquisition & worker dispatch path."""
     factory = getattr(request.app.state, "db_session_factory", None)
     if factory is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Database is not configured or unavailable.",
-        )
-
-    # Pre-validate element count and byte size before DB work or tensor packing.
-    shape_tuple = tuple(int(d) for d in payload.shape)
-    if any(d <= 0 for d in shape_tuple):
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="All input shape dimensions must be positive integers.",
-        )
-    elem_count = math.prod(shape_tuple)
-    if elem_count != len(payload.data):
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=(
-                f"Input data length ({len(payload.data)}) does not match "
-                f"shape product ({elem_count})."
-            ),
-        )
-    dtype = TensorDType(payload.dtype)
-    byte_size = elem_count * dtype.itemsize
-    if byte_size > settings.max_inference_bytes:
-        raise HTTPException(
-            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-            detail="Inference tensor payload exceeds maximum allowed size.",
         )
 
     dep_router: DeploymentRouter | None = getattr(request.app.state, "deployment_router", None)
@@ -152,12 +135,12 @@ async def run_inference(
             )
 
         selected_dep = None
-        if payload.deployment_id is not None:
-            selected_dep = await dep_repo.get_deployment(payload.deployment_id)
+        if deployment_id_selector is not None:
+            selected_dep = await dep_repo.get_deployment(deployment_id_selector)
             if selected_dep is None or selected_dep.model_id != model.id:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Deployment '{payload.deployment_id}' not found for this model.",
+                    detail=f"Deployment '{deployment_id_selector}' not found for this model.",
                 )
             if selected_dep.observed_state not in {DeploymentState.ACTIVE, DeploymentState.READY}:
                 raise HTTPException(
@@ -167,7 +150,7 @@ async def run_inference(
                         f"(state={selected_dep.observed_state.value})."
                     ),
                 )
-        elif payload.version is None:
+        elif version_selector is None:
             route = await dep_repo.get_route(model.id)
             if route is None:
                 raise HTTPException(
@@ -185,9 +168,9 @@ async def run_inference(
         if selected_dep is not None:
             version = next((v for v in versions if v.id == selected_dep.model_version_id), None)
             if (
-                payload.version is not None
+                version_selector is not None
                 and version is not None
-                and version.version != payload.version
+                and version.version != version_selector
             ):
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
@@ -200,12 +183,12 @@ async def run_inference(
                 else str(selected_dep.id)
             )
         else:
-            version = next((v for v in versions if v.version == payload.version), None)
+            version = next((v for v in versions if v.version == version_selector), None)
 
         if version is None or version.model_id != model.id:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Model version '{payload.version}' not found for this model.",
+                detail=f"Model version '{version_selector}' not found for this model.",
             )
         if version.archived_at is not None or version.status is VersionStatus.ARCHIVED:
             raise HTTPException(
@@ -219,7 +202,6 @@ async def run_inference(
                 f"(status={version.status.value}).",
             )
 
-        # If caller specified version only, check if a deployment owns that version's active route.
         if selected_dep is None and dep_router is not None:
             route = await dep_repo.get_route(model.id)
             if route is not None:
@@ -241,21 +223,19 @@ async def run_inference(
                 version=version,
                 artifact_format=ArtifactFormat.PYTORCH_STATE_DICT,
                 artifact_id=(
-                    payload.artifact_id
-                    if payload.artifact_id is not None
+                    artifact_id_selector
+                    if artifact_id_selector is not None
                     else (selected_dep.artifact_id if selected_dep is not None else None)
                 ),
                 artifact_sha256=(
-                    payload.artifact_sha256
-                    if payload.artifact_sha256 is not None
+                    artifact_sha256_selector
+                    if artifact_sha256_selector is not None
                     else (selected_dep.artifact_sha256 if selected_dep is not None else None)
                 ),
             )
         except RegistryError as exc:
             raise_for_registry_error(exc)
 
-        # Refresh live artifact-specific snapshot from DB for deployment-managed calls
-        # so revoked or newly failed validation evidence takes effect immediately.
         if selected_dep is not None:
             ev_list = await registry.list_validation_records_for_version(version.id)
             in_shape = tuple(int(d) for d in version.input_schema["shape"])
@@ -297,7 +277,7 @@ async def run_inference(
         )
 
     requested_precision = (
-        PrecisionKind(payload.precision) if payload.precision is not None else None
+        PrecisionKind(precision_selector) if precision_selector is not None else None
     )
     effective_precision = (
         requested_precision if requested_precision is not None else PrecisionKind(prov.precision)
@@ -336,16 +316,8 @@ async def run_inference(
         http_status = _ENGINE_ERROR_HTTP_MAP.get(exc.code, status.HTTP_409_CONFLICT)
         raise HTTPException(status_code=http_status, detail=exc.message) from exc
 
-    try:
-        raw_bytes = struct.pack(f"<{elem_count}{dtype.struct_format}", *payload.data)
-    except (OverflowError, struct.error) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Input tensor values cannot be encoded into requested dtype.",
-        ) from exc
-
-    req_id = payload.request_id or get_request_id() or str(uuid4())
-    timeout_s = (payload.timeout_ms / 1000.0) if payload.timeout_ms is not None else None
+    req_id = request_id_selector or get_request_id() or str(uuid4())
+    timeout_s = (timeout_ms / 1000.0) if timeout_ms is not None else None
 
     lease: ExecutionLease | None = None
     on_exec_done = None
@@ -354,7 +326,6 @@ async def run_inference(
             lease = await dep_router.acquire_lease(resolved_deployment_id)
             resolved_instance_id = lease.runtime_instance_id
             loop = asyncio.get_running_loop()
-
             acquired_lease = lease
 
             def _release_exec_from_worker() -> None:
@@ -381,7 +352,7 @@ async def run_inference(
             normalized_name=model.normalized_name,
             version=version.version,
             request_id=req_id,
-            tensor_name=payload.tensor_name,
+            tensor_name=tensor_name,
             shape=shape_tuple,
             dtype=dtype,
             raw_bytes=raw_bytes,
@@ -407,7 +378,6 @@ async def run_inference(
             EngineErrorCode.UNSUPPORTED_PRECISION,
             EngineErrorCode.PRECISION_NOT_VALIDATED,
         }:
-            # Request was never dispatched into worker execution -> release immediately.
             submitted_to_runtime = False
         http_status = _ENGINE_ERROR_HTTP_MAP.get(exc.code, status.HTTP_500_INTERNAL_SERVER_ERROR)
         safe_msg = (
@@ -418,12 +388,21 @@ async def run_inference(
         raise HTTPException(status_code=http_status, detail=safe_msg) from exc
     finally:
         if lease is not None:
-            # Caller wait ended: release caller slot now. Execution lease stays owned
-            # by WorkerClient completion hook if request was dispatched to the worker.
             await lease.release_caller(succeeded=succeeded)
             if not submitted_to_runtime:
                 await lease.release_execution()
 
+    return infer_resp, used_prov, version.version, resolved_deployment_id
+
+
+def _build_json_response(
+    *,
+    infer_resp: InferenceResponse,
+    used_prov: LoadedModelProvenance | None,
+    model_id: UUID,
+    version: str,
+    deployment_id: UUID | None,
+) -> InferenceHttpResponse:
     out_vals = list(
         struct.unpack(
             f"<{infer_resp.output.element_count}{infer_resp.output.dtype.struct_format}",
@@ -433,9 +412,9 @@ async def run_inference(
     t = infer_resp.timing
     return InferenceHttpResponse(
         request_id=infer_resp.request_id,
-        deployment_id=str(resolved_deployment_id) if resolved_deployment_id is not None else None,
-        model_id=str(model.id),
-        version=version.version,
+        deployment_id=str(deployment_id) if deployment_id is not None else None,
+        model_id=str(model_id),
+        version=version,
         artifact_id=str(used_prov.artifact_id) if used_prov is not None else None,
         artifact_sha256=used_prov.artifact_sha256 if used_prov is not None else None,
         backend=infer_resp.backend,
@@ -457,4 +436,149 @@ async def run_inference(
             batch_exec_ms=infer_resp.batch_exec_ms,
             is_batched=infer_resp.is_batched,
         ),
+    )
+
+
+@router.post(
+    "/{model_id}",
+    response_model=InferenceHttpResponse,
+    summary="Execute inference using JSON float-array input (backward compatible)",
+)
+async def run_inference(
+    model_id: UUID,
+    payload: InferenceHttpRequest,
+    request: Request,
+    response: Response,
+    principal: Annotated[
+        AuthenticatedPrincipal, Depends(require_permission(Permission.INFERENCE_EXECUTE))
+    ],
+    store: Annotated[LocalArtifactStore, Depends(get_artifact_store)],
+    gateway: Annotated[InferenceGatewayService, Depends(get_inference_gateway)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> InferenceHttpResponse:
+    await enforce_rate_limit(request, response, "inference", principal.actor_label)
+
+    shape_tuple = tuple(int(d) for d in payload.shape)
+    if any(d <= 0 for d in shape_tuple):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="All input shape dimensions must be positive integers.",
+        )
+    elem_count = math.prod(shape_tuple)
+    if elem_count != len(payload.data):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"Input data length ({len(payload.data)}) does not match "
+                f"shape product ({elem_count})."
+            ),
+        )
+    dtype = TensorDType(payload.dtype)
+    if elem_count * dtype.itemsize > settings.max_inference_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="Inference tensor payload exceeds maximum allowed size.",
+        )
+    try:
+        raw_bytes = struct.pack(f"<{elem_count}{dtype.struct_format}", *payload.data)
+    except (OverflowError, struct.error) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Input tensor values cannot be encoded into requested dtype.",
+        ) from exc
+
+    infer_resp, used_prov, version_str, resolved_dep_id = await _execute_admitted_inference(
+        request=request,
+        model_id=model_id,
+        principal=principal,
+        store=store,
+        gateway=gateway,
+        shape_tuple=shape_tuple,
+        dtype=dtype,
+        tensor_name=payload.tensor_name,
+        raw_bytes=raw_bytes,
+        version_selector=payload.version,
+        deployment_id_selector=payload.deployment_id,
+        artifact_id_selector=payload.artifact_id,
+        artifact_sha256_selector=payload.artifact_sha256,
+        precision_selector=payload.precision,
+        request_id_selector=payload.request_id,
+        timeout_ms=payload.timeout_ms,
+    )
+    return _build_json_response(
+        infer_resp=infer_resp,
+        used_prov=used_prov,
+        model_id=model_id,
+        version=version_str,
+        deployment_id=resolved_dep_id,
+    )
+
+
+@router.post(
+    "/{model_id}/binary",
+    response_model=None,
+    summary="Execute inference using contiguous little-endian binary tensor transport",
+    responses={
+        200: {
+            "description": "JSON InferenceHttpResponse or raw octet-stream when Accept matches.",
+            "content": {
+                BINARY_CONTENT_TYPE: {"schema": {"type": "string", "format": "binary"}},
+                "application/json": {},
+            },
+        }
+    },
+)
+async def run_inference_binary(
+    model_id: UUID,
+    request: Request,
+    response: Response,
+    principal: Annotated[
+        AuthenticatedPrincipal, Depends(require_permission(Permission.INFERENCE_EXECUTE))
+    ],
+    store: Annotated[LocalArtifactStore, Depends(get_artifact_store)],
+    gateway: Annotated[InferenceGatewayService, Depends(get_inference_gateway)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> Response | InferenceHttpResponse:
+    await enforce_rate_limit(request, response, "inference", principal.actor_label)
+    validate_binary_content_type(request)
+    meta = parse_binary_metadata(request, max_inference_bytes=settings.max_inference_bytes)
+    raw_bytes = await read_exact_binary_body(
+        request,
+        expected_bytes=meta.expected_bytes,
+        max_inference_bytes=settings.max_inference_bytes,
+    )
+    validate_binary_finite(raw_bytes, meta.dtype)
+
+    infer_resp, used_prov, version_str, resolved_dep_id = await _execute_admitted_inference(
+        request=request,
+        model_id=model_id,
+        principal=principal,
+        store=store,
+        gateway=gateway,
+        shape_tuple=meta.shape,
+        dtype=meta.dtype,
+        tensor_name=meta.tensor_name,
+        raw_bytes=raw_bytes,
+        version_selector=meta.version,
+        deployment_id_selector=meta.deployment_id,
+        artifact_id_selector=meta.artifact_id,
+        artifact_sha256_selector=meta.artifact_sha256,
+        precision_selector=meta.precision,
+        request_id_selector=meta.request_id,
+        timeout_ms=meta.timeout_ms,
+    )
+    if wants_binary_response(request):
+        return build_binary_response(
+            infer_resp=infer_resp,
+            model_id=model_id,
+            version=version_str,
+            deployment_id=resolved_dep_id,
+            used_prov=used_prov,
+        )
+    return _build_json_response(
+        infer_resp=infer_resp,
+        used_prov=used_prov,
+        model_id=model_id,
+        version=version_str,
+        deployment_id=resolved_dep_id,
     )
