@@ -12,6 +12,7 @@ from backend.auth.api_keys import API_KEY_PREFIX
 from backend.auth.permissions import AuthenticatedPrincipal, Permission
 from backend.auth.service import AuthConfig, AuthError, AuthService
 from backend.core.config import Settings
+from backend.core.profiling import get_active_stage_record, time_stage
 from backend.database.repositories.auth_repo import AuthRepository
 from backend.database.repositories.registry_repo import SqlAlchemyRegistryRepository
 from backend.database.session import session_scope
@@ -63,6 +64,7 @@ def get_auth_config(settings: Annotated[Settings, Depends(get_app_settings)]) ->
         jwt_audience=settings.jwt_audience,
         access_token_ttl_s=settings.access_token_ttl_s,
         refresh_token_ttl_s=settings.refresh_token_ttl_s,
+        last_used_debounce_s=settings.api_key_last_used_debounce_s,
     )
 
 
@@ -135,22 +137,46 @@ async def enforce_rate_limit(
         )
 
 
-async def get_current_principal(
+async def enforce_rate_limits_many(
     request: Request,
     response: Response,
-    settings: Annotated[Settings, Depends(get_app_settings)],
-    authorization: Annotated[str | None, Header()] = None,
-    x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
-) -> AuthenticatedPrincipal:
-    """Authenticate caller in a short-lived DB transaction and release immediately.
+    checks: list[tuple[str, str]],
+) -> None:
+    """Evaluate multiple rate-limit policies in one Redis Lua round-trip."""
+    policies: dict[str, RateLimitPolicy] = request.app.state.rate_policies
+    resolved = [(policies[name], subject) for name, subject in checks]
+    limiter = get_rate_limiter(request)
+    if limiter is None:
+        for policy, _ in resolved:
+            if policy.fail_closed:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Rate-limiting backend is unavailable.",
+                )
+        return
+    try:
+        results = await limiter.check_many(resolved)
+    except RateLimiterUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    for res in results:
+        for header_k, header_v in res.headers().items():
+            response.headers[header_k] = header_v
+        if not res.allowed:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Rate limit exceeded. Please retry later.",
+                headers=res.headers(),
+            )
 
-    Unlike injecting ``get_auth_service`` (which holds a FastAPI ``yield`` DB
-    session open for the entire request/response lifetime), this helper opens
-    an isolated ``session_scope``, validates live JWT/API-key state against
-    PostgreSQL, materializes an immutable ``AuthenticatedPrincipal``, commits
-    (e.g. ``last_used_at`` for API keys), and returns the connection to the pool
-    *before* rate limiting, body decoding, admission, scheduling, or GPU work.
-    """
+
+def extract_auth_credentials(
+    authorization: str | None,
+    x_api_key: str | None,
+) -> tuple[str | None, str | None]:
+    """Extract ``(raw_api_key, bearer_token)`` or raise HTTP 401."""
     raw_api_key: str | None = x_api_key.strip() if x_api_key else None
     bearer_token: str | None = None
 
@@ -173,6 +199,26 @@ async def get_current_principal(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required.",
         )
+    return raw_api_key, bearer_token
+
+
+async def get_current_principal(
+    request: Request,
+    response: Response,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    authorization: Annotated[str | None, Header()] = None,
+    x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
+) -> AuthenticatedPrincipal:
+    """Authenticate caller in a short-lived DB transaction and release immediately.
+
+    Unlike injecting ``get_auth_service`` (which holds a FastAPI ``yield`` DB
+    session open for the entire request/response lifetime), this helper opens
+    an isolated ``session_scope``, validates live JWT/API-key state against
+    PostgreSQL, materializes an immutable ``AuthenticatedPrincipal``, commits
+    (e.g. ``last_used_at`` for API keys), and returns the connection to the pool
+    *before* rate limiting, body decoding, admission, scheduling, or GPU work.
+    """
+    raw_api_key, bearer_token = extract_auth_credentials(authorization, x_api_key)
 
     cfg = get_auth_config(settings)
     factory = getattr(request.app.state, "db_session_factory", None)
@@ -184,27 +230,36 @@ async def get_current_principal(
 
     # Short-lived DB transaction: closed before rate limiting, body decode, admission, or GPU work.
     try:
-        async with session_scope(factory) as auth_session:
-            auth_service = AuthService(
-                AuthRepository(auth_session),
-                cfg,
-                security_session_factory=factory,
-            )
-            if raw_api_key:
-                principal = await auth_service.authenticate_api_key(raw_api_key)
-                subject = f"apikey:{principal.api_key_id}"
-            elif bearer_token:
-                principal = await auth_service.authenticate_access_token(bearer_token)
-                subject = f"user:{principal.user_id}"
-            else:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Authentication required.",
+        with time_stage("auth_total_ms", accumulate=False):
+            async with session_scope(
+                factory,
+                profile_bucket="auth",
+                readonly=(bearer_token is not None and not raw_api_key),
+            ) as auth_session:
+                auth_service = AuthService(
+                    AuthRepository(auth_session),
+                    cfg,
+                    security_session_factory=factory,
                 )
+                if raw_api_key:
+                    principal = await auth_service.authenticate_api_key(raw_api_key)
+                    subject = f"apikey:{principal.api_key_id}"
+                elif bearer_token:
+                    principal = await auth_service.authenticate_access_token(bearer_token)
+                    subject = f"user:{principal.user_id}"
+                else:
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Authentication required.",
+                    )
+        rec = get_active_stage_record()
+        if rec is not None:
+            rec.auth_method = principal.auth_method
     except AuthError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
-    await enforce_rate_limit(request, response, "api", subject)
+    with time_stage("rate_limit_api_ms"):
+        await enforce_rate_limit(request, response, "api", subject)
     return principal
 
 

@@ -20,6 +20,11 @@ from fastapi import HTTPException, Request, Response, status
 
 from backend.services.inference import LoadedModelProvenance
 
+try:
+    import numpy as _np
+except ImportError:
+    _np = None  # type: ignore[assignment]
+
 BINARY_CONTENT_TYPE = "application/octet-stream"
 MAX_TENSOR_RANK = 8
 MAX_HEADER_LEN = 256
@@ -306,12 +311,18 @@ async def read_exact_binary_body(
     expected_bytes: int,
     max_inference_bytes: int,
 ) -> bytes:
-    """Stream request body enforcing both ``max_inference_bytes`` and exact byte length."""
-    buf = bytearray()
+    """Stream request body enforcing both ``max_inference_bytes`` and exact byte length.
+
+    Uses a single-chunk fast path to avoid allocating and double-copying a
+    ``bytearray`` when the body arrives in one ASGI ``http.request`` message.
+    """
+    first_chunk: bytes | None = None
+    buf: bytearray | None = None
+    total_len = 0
     async for chunk in request.stream():
         if not chunk:
             continue
-        new_len = len(buf) + len(chunk)
+        new_len = total_len + len(chunk)
         if new_len > max_inference_bytes:
             raise HTTPException(
                 status_code=status.HTTP_413_CONTENT_TOO_LARGE,
@@ -325,39 +336,43 @@ async def read_exact_binary_body(
                     "unexpected trailing bytes."
                 ),
             )
-        buf.extend(chunk)
+        if first_chunk is None and buf is None:
+            first_chunk = chunk
+            total_len = new_len
+        else:
+            if buf is None:
+                buf = bytearray(first_chunk or b"")
+                first_chunk = None
+            buf.extend(chunk)
+            total_len = new_len
 
-    if len(buf) == 0:
+    if total_len == 0:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Binary request body must not be empty.",
         )
-    if len(buf) != expected_bytes:
+    if total_len != expected_bytes:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
-                f"Truncated binary tensor body: received {len(buf)} bytes, "
+                f"Truncated binary tensor body: received {total_len} bytes, "
                 f"expected {expected_bytes} bytes."
             ),
         )
-    return bytes(buf)
+    return first_chunk if first_chunk is not None else bytes(buf or b"")
 
 
 def validate_binary_finite(raw_bytes: bytes, dtype: TensorDType) -> None:
     """Reject NaN/Inf values without converting raw bytes to a Python float list."""
-    try:
-        import numpy as np
-
-        np_dtype = np.dtype("<f4") if dtype is TensorDType.FLOAT32 else np.dtype("<f2")
-        arr = np.frombuffer(raw_bytes, dtype=np_dtype)
-        if not bool(np.isfinite(arr).all()):
+    if _np is not None:
+        np_dtype = _np.dtype("<f4") if dtype is TensorDType.FLOAT32 else _np.dtype("<f2")
+        arr = _np.frombuffer(raw_bytes, dtype=np_dtype)
+        if not bool(_np.isfinite(arr).all()):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Input tensor contains NaN or Inf values.",
             )
         return
-    except ImportError:
-        pass
 
     count = len(raw_bytes) // dtype.itemsize
     for val in struct.unpack(f"<{count}{dtype.struct_format}", raw_bytes):

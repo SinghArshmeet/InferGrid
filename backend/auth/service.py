@@ -28,6 +28,7 @@ from backend.auth.tokens import (
     generate_refresh_token,
     hash_opaque_token,
 )
+from backend.core.profiling import time_stage
 from backend.database.models.auth import ApiKeyORM, UserORM
 from backend.database.repositories.auth_repo import AuthConflictError, AuthRepository
 from backend.database.session import session_scope
@@ -52,6 +53,7 @@ class AuthConfig:
     jwt_audience: str = "infergrid-api"
     access_token_ttl_s: int = 900  # 15 min
     refresh_token_ttl_s: int = 604800  # 7 days
+    last_used_debounce_s: int = 0
 
 
 @dataclass(frozen=True)
@@ -361,17 +363,19 @@ class AuthService:
 
     async def authenticate_access_token(self, token: str) -> AuthenticatedPrincipal:
         """Validate JWT and verify live user record is still active (no stale roles)."""
-        try:
-            claims = decode_access_token(
-                token,
-                secret=self._cfg.jwt_secret,
-                issuer=self._cfg.jwt_issuer,
-                audience=self._cfg.jwt_audience,
-            )
-        except TokenError as exc:
-            raise AuthError("invalid_token", str(exc), 401) from exc
+        with time_stage("auth_jwt_ms"):
+            try:
+                claims = decode_access_token(
+                    token,
+                    secret=self._cfg.jwt_secret,
+                    issuer=self._cfg.jwt_issuer,
+                    audience=self._cfg.jwt_audience,
+                )
+            except TokenError as exc:
+                raise AuthError("invalid_token", str(exc), 401) from exc
 
-        user = await self._repo.get_user_by_id(claims.user_id)
+        with time_stage("auth_owner_lookup_ms"):
+            user = await self._repo.get_user_by_id(claims.user_id)
         if user is None or not user.is_active:
             raise AuthError("unauthorized", "Authentication required.", 401)
 
@@ -389,8 +393,17 @@ class AuthService:
         if public_id is None:
             raise AuthError("invalid_api_key", "Invalid API key.", 401)
 
-        row = await self._repo.get_api_key_by_public_id(public_id)
-        if row is None or not verify_api_key_digest(plaintext_key, row.key_digest):
+        with time_stage("auth_api_key_lookup_ms"):
+            joined_getter = getattr(self._repo, "get_api_key_with_owner_by_public_id", None)
+            if callable(joined_getter):
+                pair = await joined_getter(public_id)
+                row, owner = pair if pair is not None else (None, None)
+            else:
+                row = await self._repo.get_api_key_by_public_id(public_id)
+                owner = None
+        with time_stage("auth_verify_ms"):
+            valid = row is not None and verify_api_key_digest(plaintext_key, row.key_digest)
+        if row is None or not valid:
             raise AuthError("invalid_api_key", "Invalid API key.", 401)
 
         if row.revoked_at is not None:
@@ -400,11 +413,23 @@ class AuthService:
         if row.expires_at is not None and row.expires_at <= now:
             raise AuthError("api_key_expired", "API key has expired.", 401)
 
-        owner = await self._repo.get_user_by_id(row.user_id)
+        if owner is None:
+            with time_stage("auth_owner_lookup_ms"):
+                owner = await self._repo.get_user_by_id(row.user_id)
         if owner is None or not owner.is_active:
             raise AuthError("unauthorized", "API key owner account is inactive.", 401)
 
-        await self._repo.touch_api_key_used(row)
+        debounce_s = self._cfg.last_used_debounce_s
+        should_touch = debounce_s <= 0 or (
+            row.last_used_at is None or (now - row.last_used_at) >= timedelta(seconds=debounce_s)
+        )
+        if should_touch:
+            with time_stage("auth_last_used_update_ms"):
+                cond_touch = getattr(self._repo, "touch_api_key_used_conditional", None)
+                if debounce_s > 0 and callable(cond_touch):
+                    await cond_touch(row.id, debounce_s=debounce_s)
+                else:
+                    await self._repo.touch_api_key_used(row)
         owner_role = Role(owner.role)
         # Never allow API key scopes to exceed owner's current role permissions.
         valid_scopes = frozenset(
