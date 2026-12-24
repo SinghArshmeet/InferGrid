@@ -86,8 +86,21 @@ def _bench_redis_url() -> str:
 def _pg_exec(sql: str, db: str = "postgres") -> None:
     env = _load_env_map()
     pg_user = os.environ.get("POSTGRES_USER") or env["POSTGRES_USER"]
-    subprocess.run(
-        ["docker", "exec", "infergrid-postgres", "psql", "-v", "ON_ERROR_STOP=1", "-U", pg_user, "-d", db, "-c", sql],
+    subprocess.run(  # noqa: S603
+        [  # noqa: S607
+            "docker",
+            "exec",
+            "infergrid-postgres",
+            "psql",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-U",
+            pg_user,
+            "-d",
+            db,
+            "-c",
+            sql,
+        ],
         check=True,
         stdout=subprocess.DEVNULL,
     )
@@ -100,7 +113,7 @@ def _redis_flush() -> None:
     if pw:
         cmd += ["-a", pw, "--no-auth-warning"]
     cmd += ["-n", str(BENCH_REDIS_DB), "FLUSHDB"]
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)  # noqa: S603
 
 
 def _free_port() -> int:
@@ -206,10 +219,14 @@ class _SystemMonitor:
         if self._thread is not None:
             self._thread.join(timeout=2.0)
         return {
-            "gpu_util_mean_pct": round(statistics.fmean(self._gpu_utils), 2) if self._gpu_utils else None,
+            "gpu_util_mean_pct": round(statistics.fmean(self._gpu_utils), 2)
+            if self._gpu_utils
+            else None,
             "gpu_util_max_pct": round(max(self._gpu_utils), 2) if self._gpu_utils else None,
             "vram_used_max_mib": round(max(self._vram_used), 2) if self._vram_used else None,
-            "server_cpu_mean_pct": round(statistics.fmean(self._cpu_pct), 2) if self._cpu_pct else None,
+            "server_cpu_mean_pct": round(statistics.fmean(self._cpu_pct), 2)
+            if self._cpu_pct
+            else None,
             "server_rss_max_mib": round(max(self._rss_mib), 2) if self._rss_mib else None,
         }
 
@@ -338,7 +355,12 @@ async def _seed_fixtures(
                 created = await auth_svc.create_api_key(
                     principal=principal,
                     name=f"bench-key-{idx}",
-                    scopes=["inference:execute", "deployments:read", "deployments:write", "models:read"],
+                    scopes=[
+                        "inference:execute",
+                        "deployments:read",
+                        "deployments:write",
+                        "models:read",
+                    ],
                 )
                 api_keys.append(created.plaintext_key)
 
@@ -388,7 +410,9 @@ async def _seed_fixtures(
                         numerical_metrics={"source": "p95_bench"},
                         validation_status=ValidationOutcome.VALIDATED_PASS,
                     )
-                await reg.transition_version_status(version_id=ver.id, target=VersionStatus.VALIDATING)
+                await reg.transition_version_status(
+                    version_id=ver.id, target=VersionStatus.VALIDATING
+                )
                 await reg.transition_version_status(version_id=ver.id, target=VersionStatus.READY)
                 seeded_models[f"{arch}_pytorch"] = {
                     "model_id": str(model.id),
@@ -441,7 +465,9 @@ async def _seed_fixtures(
                         numerical_metrics={"source": "p95_bench", "algo_search": algo},
                         validation_status=ValidationOutcome.VALIDATED_PASS,
                     )
-                await reg.transition_version_status(version_id=ver.id, target=VersionStatus.VALIDATING)
+                await reg.transition_version_status(
+                    version_id=ver.id, target=VersionStatus.VALIDATING
+                )
                 await reg.transition_version_status(version_id=ver.id, target=VersionStatus.READY)
                 seeded_models[label] = {
                     "model_id": str(model.id),
@@ -477,7 +503,7 @@ async def _wait_server(
                 r = await client.get("/ready")
                 if r.status_code == 200:
                     return
-            except Exception:
+            except Exception:  # noqa: S110
                 pass
             await asyncio.sleep(0.25)
     raise RuntimeError(f"Server at {base_url} failed to become ready within {timeout_s}s.")
@@ -872,18 +898,20 @@ def _launch_server(
     env["INFERGRID_DB_MAX_OVERFLOW"] = str(max_overflow)
     env["INFERGRID_DB_POOL_TIMEOUT_S"] = str(pool_timeout_s)
     if extra_settings and "db_pool_pre_ping" in extra_settings:
-        env["INFERGRID_DB_POOL_PRE_PING"] = "true" if extra_settings["db_pool_pre_ping"] else "false"
+        env["INFERGRID_DB_POOL_PRE_PING"] = (
+            "true" if extra_settings["db_pool_pre_ping"] else "false"
+        )
     log_file = store_root.parent / f"srv_{port}.log"
-    log_fh = open(log_file, "w", encoding="utf-8")
-    proc = subprocess.Popen(
+    log_fh = open(log_file, "w", encoding="utf-8")  # noqa: SIM115
+    proc = subprocess.Popen(  # noqa: S603
         [sys.executable, __file__, "--serve-config", str(cfg_path)],
         env=env,
         stdout=log_fh,
         stderr=subprocess.STDOUT,
         text=True,
     )
-    setattr(proc, "_ig_log_path", str(log_file))
-    setattr(proc, "_ig_log_fh", log_fh)
+    proc._ig_log_path = str(log_file)
+    proc._ig_log_fh = log_fh
     return proc, f"http://127.0.0.1:{port}", cfg_path
 
 
@@ -990,11 +1018,12 @@ async def _bench_suite(
                             output["closed_loop"].append(res)
                             srv_p = res["server"].get("profiler", {})
                             db_p95 = res["server"].get("pool", {}).get("acquire_p95_ms", 0.0)
+                            sql_m = srv_p.get("sql_queries_per_req_mean", 0)
                             print(
-                                f"  {m_key:28s} c={c:2d} r={rep} "
-                                f"rps={res['rps']:7.2f} p50={res['p50_ms']:7.2f} p99={res['p99_ms']:7.2f} "
-                                f"dbP95={db_p95:7.3f} sql={srv_p.get('sql_queries_per_req_mean', 0):5.2f} "
-                                f"bs={res['avg_bs']:4.2f} err={res['errors']} rej={res['rejections']}",
+                                f"  {m_key:28s} c={c:2d} r={rep} rps={res['rps']:7.2f} "
+                                f"p50={res['p50_ms']:7.2f} p99={res['p99_ms']:7.2f} "
+                                f"dbP95={db_p95:7.3f} sql={sql_m:5.2f} bs={res['avg_bs']:4.2f} "
+                                f"err={res['errors']} rej={res['rejections']}",
                                 flush=True,
                             )
 
@@ -1023,10 +1052,13 @@ async def _bench_suite(
                                     res["max_overflow"] = base_mo
                                     res["rep"] = rep
                                     output["auth_mode_compare"].append(res)
-                                    db_p95 = res["server"].get("pool", {}).get("acquire_p95_ms", 0.0)
+                                    db_p95 = (
+                                        res["server"].get("pool", {}).get("acquire_p95_ms", 0.0)
+                                    )
                                     print(
                                         f"  [AUTH] {auth_label:16s} c={c:2d} r={rep} "
-                                        f"rps={res['rps']:7.2f} p99={res['p99_ms']:7.2f} dbP95={db_p95:7.3f}",
+                                        f"rps={res['rps']:7.2f} p99={res['p99_ms']:7.2f} "
+                                        f"dbP95={db_p95:7.3f}",
                                         flush=True,
                                     )
 
@@ -1049,7 +1081,8 @@ async def _bench_suite(
                             print(
                                 f"  [OPEN] rate={rate:5.0f} goodput={ol['goodput_rps']:7.2f} "
                                 f"p50={ol['p50_ms']:7.2f} p99={ol['p99_ms']:7.2f} "
-                                f"err={ol['errors']} rej={ol['rejections']} drop={ol['dropped_client_cap']}",
+                                f"err={ol['errors']} rej={ol['rejections']} "
+                                f"drop={ol['dropped_client_cap']}",
                                 flush=True,
                             )
 
@@ -1122,10 +1155,10 @@ async def _bench_suite(
                                 res["rep"] = rep
                                 output["pool_sweep"].append(res)
                                 db_p95 = res["server"].get("pool", {}).get("acquire_p95_ms", 0.0)
+                                peak_c = res["server"].get("pool", {}).get("peak_checked_out", 0)
                                 print(
                                     f"  [POOL {ps}+{mo}] c={c:2d} r={rep} rps={res['rps']:7.2f} "
-                                    f"p99={res['p99_ms']:7.2f} dbP95={db_p95:7.3f} "
-                                    f"peak={res['server'].get('pool', {}).get('peak_checked_out', 0)}",
+                                    f"p99={res['p99_ms']:7.2f} dbP95={db_p95:7.3f} peak={peak_c}",
                                     flush=True,
                                 )
                     finally:
@@ -1159,9 +1192,7 @@ def main() -> None:
     concurrencies = tuple(int(x.strip()) for x in args.concurrencies.split(",") if x.strip())
     open_rates = tuple(float(x.strip()) for x in args.open_loop_rates.split(",") if x.strip())
     pool_configs = [
-        (int(p.split("+")[0]), int(p.split("+")[1]))
-        for p in args.pools.split(",")
-        if p.strip()
+        (int(p.split("+")[0]), int(p.split("+")[1])) for p in args.pools.split(",") if p.strip()
     ]
     model_subset = [x.strip() for x in args.models.split(",") if x.strip()] or None
     extra_settings = json.loads(args.extra_settings_json)
@@ -1218,7 +1249,10 @@ def main() -> None:
                 continue
             seen_m.add(m)
             stages = row.get("server", {}).get("profiler", {}).get("stages", {})
-            print(f"\n=== Stage breakdown: {m} c={row['concurrency']} rps={row['rps']} ===", flush=True)
+            print(
+                f"\n=== Stage breakdown: {m} c={row['concurrency']} rps={row['rps']} ===",
+                flush=True,
+            )
             for sname, svals in sorted(stages.items(), key=lambda kv: -kv[1]["p50_ms"]):
                 print(
                     f"  {sname:28s} mean={svals['mean_ms']:8.3f} p50={svals['p50_ms']:8.3f} "

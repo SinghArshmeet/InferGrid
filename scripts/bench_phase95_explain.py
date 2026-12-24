@@ -66,8 +66,21 @@ def _admin_db_url(target_db: str) -> str:
 def _pg_exec(sql: str, db: str = "postgres") -> None:
     env = _load_env_map()
     pg_user = os.environ.get("POSTGRES_USER") or env["POSTGRES_USER"]
-    subprocess.run(
-        ["docker", "exec", "infergrid-postgres", "psql", "-v", "ON_ERROR_STOP=1", "-U", pg_user, "-d", db, "-c", sql],
+    subprocess.run(  # noqa: S603
+        [  # noqa: S607
+            "docker",
+            "exec",
+            "infergrid-postgres",
+            "psql",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-U",
+            pg_user,
+            "-d",
+            db,
+            "-c",
+            sql,
+        ],
         check=True,
         stdout=subprocess.DEVNULL,
     )
@@ -103,7 +116,9 @@ async def _seed_cardinality(db_url: str) -> dict[str, Any]:
                     public_id=pid,
                     key_digest=digest_api_key(f"ig_live_{pid}_secret{i}"),
                     scopes=["inference:execute"],
-                    last_used_at=now - timedelta(seconds=120) if i == 0 else now - timedelta(seconds=i % 300),
+                    last_used_at=now - timedelta(seconds=120)
+                    if i == 0
+                    else now - timedelta(seconds=i % 300),
                 )
                 keys.append(k)
                 if i == 0:
@@ -152,8 +167,16 @@ async def _seed_cardinality(db_url: str) -> dict[str, Any]:
                             version_minor=mn,
                             version_patch=0,
                             framework="pytorch",
-                            input_schema={"name": "input", "shape": [-1, 3, 224, 224], "dtype": "float32"},
-                            output_schema={"name": "logits", "shape": [-1, 1000], "dtype": "float32"},
+                            input_schema={
+                                "name": "input",
+                                "shape": [-1, 3, 224, 224],
+                                "dtype": "float32",
+                            },
+                            output_schema={
+                                "name": "logits",
+                                "shape": [-1, 1000],
+                                "dtype": "float32",
+                            },
                             status="ready",
                         )
                     )
@@ -190,7 +213,9 @@ async def _seed_cardinality(db_url: str) -> dict[str, Any]:
                                         artifact_id=art.id,
                                         artifact_digest=art.sha256_digest,
                                         backend=backend,
-                                        backend_version="2.15.0+cu132" if backend == "pytorch" else "1.32.0",
+                                        backend_version="2.15.0+cu132"
+                                        if backend == "pytorch"
+                                        else "1.32.0",
                                         device_type="cuda",
                                         device_hardware_identity="RTX-4060-LAPTOP",
                                         precision=prec,
@@ -198,7 +223,10 @@ async def _seed_cardinality(db_url: str) -> dict[str, Any]:
                                         input_signature=(
                                             "(-1,3,224,224):float32"
                                             if backend == "pytorch"
-                                            else "(-1,3,224,224):float32|tf32=0|opt=all|algo=EXHAUSTIVE|iobind=0"
+                                            else (
+                                                "(-1,3,224,224):float32|tf32=0|opt=all"
+                                                "|algo=EXHAUSTIVE|iobind=0"
+                                            )
                                         ),
                                         validation_policy_version=pol,
                                         numerical_metrics={"max_abs": 1e-6},
@@ -393,7 +421,10 @@ async def _run_explains(db_url: str, ids: dict[str, Any]) -> dict[str, Any]:
         ),
         (
             "meta_artifacts_for_version",
-            "SELECT * FROM model_artifacts WHERE model_version_id = CAST(:vid AS uuid) ORDER BY created_at, id",
+            (
+                "SELECT * FROM model_artifacts "
+                "WHERE model_version_id = CAST(:vid AS uuid) ORDER BY created_at, id"
+            ),
             {"vid": ids["version_id"]},
         ),
         (
@@ -429,7 +460,8 @@ async def _run_explains(db_url: str, ids: dict[str, Any]) -> dict[str, Any]:
         (
             "meta_joined_active_inference_context",
             """
-            SELECT m.id, m.normalized_name, m.architecture, m.owner_user_id, m.visibility, m.archived_at,
+            SELECT m.id, m.normalized_name, m.architecture, m.owner_user_id,
+                   m.visibility, m.archived_at,
                    r.active_deployment_id, r.activation_generation,
                    d.id AS dep_id, d.model_version_id, d.artifact_id, d.artifact_sha256,
                    d.backend, d.backend_version, d.device_type, d.device_identity,
@@ -491,11 +523,15 @@ def main() -> None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(out, indent=2), encoding="utf-8")
         print(f"Wrote {out_path}")
-        print(f"{'query':42s} {'exec_ms':>8s} {'plan_ms':>8s} {'hit':>5s} {'read':>5s} {'rows':>5s} {'node'}")
+        print(
+            f"{'query':42s} {'exec_ms':>8s} {'plan_ms':>8s} "
+            f"{'hit':>5s} {'read':>5s} {'rows':>5s} {'node'}"
+        )
         for name, r in plans.items():
             print(
                 f"{name:42s} {r['execution_time_ms']:8.4f} {r['planning_time_ms']:8.4f} "
-                f"{r['shared_hit_blocks']:5d} {r['shared_read_blocks']:5d} {r['actual_rows']:5d} {r['node_type']}"
+                f"{r['shared_hit_blocks']:5d} {r['shared_read_blocks']:5d} "
+                f"{r['actual_rows']:5d} {r['node_type']}"
             )
     finally:
         _pg_exec(f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)')

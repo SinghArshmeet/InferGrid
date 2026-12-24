@@ -8,7 +8,6 @@ import struct
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
-import numpy as np
 import pytest
 from backend.api.binary_protocol import read_exact_binary_body, validate_binary_finite
 from backend.core.profiling import (
@@ -195,7 +194,7 @@ class _FakeReq:
 
 @pytest.mark.asyncio
 async def test_read_exact_binary_body_single_and_multi_chunk() -> None:
-    payload = np.arange(16, dtype="<f4").tobytes()
+    payload = struct.pack("<16f", *(float(i) for i in range(16)))
     single = await read_exact_binary_body(
         _FakeReq([payload]),  # type: ignore[arg-type]
         expected_bytes=len(payload),

@@ -52,7 +52,9 @@ def _group_mean(rows: list[dict[str, Any]], model: str, key: str) -> tuple[list[
         elif key == "peak":
             val = float(r.get("server", {}).get("pool", {}).get("peak_checked_out", 0.0))
         elif key == "sql":
-            val = float(r.get("server", {}).get("profiler", {}).get("sql_queries_per_req_mean", 0.0))
+            val = float(
+                r.get("server", {}).get("profiler", {}).get("sql_queries_per_req_mean", 0.0)
+            )
         elif key == "cpu":
             v = r.get("system", {}).get("server_cpu_mean_pct")
             val = float(v) if v is not None else 0.0
@@ -66,7 +68,9 @@ def _group_mean(rows: list[dict[str, Any]], model: str, key: str) -> tuple[list[
     return cs, [statistics.fmean(by_c[c]) for c in cs]
 
 
-def _plot_throughput(base: dict[str, Any], opt: dict[str, Any], opt_np: dict[str, Any] | None) -> None:
+def _plot_throughput(
+    base: dict[str, Any], opt: dict[str, Any], opt_np: dict[str, Any] | None
+) -> None:
     models = [
         ("resnet18_pytorch", "ResNet-18 PyTorch CUDA FP32"),
         ("resnet18_onnxruntime", "ResNet-18 ORT CUDA FP32"),
@@ -81,13 +85,17 @@ def _plot_throughput(base: dict[str, Any], opt: dict[str, Any], opt_np: dict[str
         if opt_np is not None:
             nc, ny = _group_mean(opt_np["closed_loop"], mk, "rps")
             if nc:
-                ax.plot(nc, ny, "^-", color="#27ae60", lw=2, label="Optimized (16+16, pre_ping=False)")
+                ax.plot(
+                    nc, ny, "^-", color="#27ae60", lw=2, label="Optimized (16+16, pre_ping=False)"
+                )
         ax.set_title(title)
         ax.set_xlabel("Concurrency")
         ax.set_xticks([1, 2, 4, 8, 16, 32, 64])
     axes[0].set_ylabel("Throughput (RPS)")
     axes[0].legend(fontsize=8, loc="upper left")
-    fig.suptitle("Phase 9.5 — Authenticated Binary HTTP Throughput vs Concurrency", fontweight="bold")
+    fig.suptitle(
+        "Phase 9.5 — Authenticated Binary HTTP Throughput vs Concurrency", fontweight="bold"
+    )
     _save(fig, "throughput_vs_concurrency")
 
 
@@ -95,7 +103,13 @@ def _plot_latency(base: dict[str, Any], opt: dict[str, Any]) -> None:
     mk = "resnet18_pytorch"
     fig, axes = plt.subplots(1, 3, figsize=(13.5, 4.2))
     for ax, (key, title) in zip(
-        axes, (("p50_ms", "P50 Latency (ms)"), ("p95_ms", "P95 Latency (ms)"), ("p99_ms", "P99 Latency (ms)")), strict=True
+        axes,
+        (
+            ("p50_ms", "P50 Latency (ms)"),
+            ("p95_ms", "P95 Latency (ms)"),
+            ("p99_ms", "P99 Latency (ms)"),
+        ),
+        strict=True,
     ):
         bc, by = _group_mean(base["closed_loop"], mk, key)
         oc, oy = _group_mean(opt["closed_loop"], mk, key)
@@ -125,7 +139,9 @@ def _plot_stage_breakdown(base: dict[str, Any], opt: dict[str, Any]) -> None:
     ]
 
     def _get_p50(rows: list[dict[str, Any]], c: int) -> dict[str, float]:
-        hits = [r for r in rows if r.get("model") == "resnet18_pytorch" and int(r["concurrency"]) == c]
+        hits = [
+            r for r in rows if r.get("model") == "resnet18_pytorch" and int(r["concurrency"]) == c
+        ]
         if not hits:
             return {}
         st = hits[0].get("server", {}).get("profiler", {}).get("stages", {})
@@ -148,16 +164,28 @@ def _plot_stage_breakdown(base: dict[str, Any], opt: dict[str, Any]) -> None:
         ax.bar(x, vals, bottom=bottom, label=slabel, color=color, width=0.58)
         bottom += vals
     for i, tot in enumerate(bottom):
-        ax.text(i, tot + max(bottom) * 0.015, f"{tot:.1f} ms", ha="center", va="bottom", fontsize=8.5, fontweight="bold")
+        ax.text(
+            i,
+            tot + max(bottom) * 0.015,
+            f"{tot:.1f} ms",
+            ha="center",
+            va="bottom",
+            fontsize=8.5,
+            fontweight="bold",
+        )
     ax.set_xticks(x)
     ax.set_xticklabels(labels)
     ax.set_ylabel("Sum of Stage P50s (ms, mutually exclusive)")
-    ax.set_title("Phase 9.5 — Exclusive Request-Stage Breakdown (ResNet-18 PyTorch)", fontweight="bold")
+    ax.set_title(
+        "Phase 9.5 — Exclusive Request-Stage Breakdown (ResNet-18 PyTorch)", fontweight="bold"
+    )
     ax.legend(bbox_to_anchor=(1.02, 1), loc="upper left", fontsize=8)
     _save(fig, "stage_breakdown_stacked")
 
 
-def _plot_db_and_pool(base: dict[str, Any], opt: dict[str, Any], pool_sweep: dict[str, Any] | None) -> None:
+def _plot_db_and_pool(
+    base: dict[str, Any], opt: dict[str, Any], pool_sweep: dict[str, Any] | None
+) -> None:
     fig, axes = plt.subplots(1, 3, figsize=(13.8, 4.2))
     bc, by = _group_mean(base["closed_loop"], "resnet18_pytorch", "db_p95")
     oc, oy = _group_mean(opt["closed_loop"], "resnet18_pytorch", "db_p95")
@@ -171,7 +199,12 @@ def _plot_db_and_pool(base: dict[str, Any], opt: dict[str, Any], pool_sweep: dic
 
     bc, bs = _group_mean(base["closed_loop"], "resnet18_pytorch", "sql")
     oc, osql = _group_mean(opt["closed_loop"], "resnet18_pytorch", "sql")
-    axes[1].bar(["Baseline\n(ORM, 2 checkouts)", "Optimized\n(Core, 1 checkout)"], [bs[0], osql[0]], color=["#c0392b", "#27ae60"], width=0.52)
+    axes[1].bar(
+        ["Baseline\n(ORM, 2 checkouts)", "Optimized\n(Core, 1 checkout)"],
+        [bs[0], osql[0]],
+        color=["#c0392b", "#27ae60"],
+        width=0.52,
+    )
     axes[1].text(0, bs[0] + 0.3, f"{bs[0]:.1f}", ha="center", fontweight="bold")
     axes[1].text(1, osql[0] + 0.3, f"{osql[0]:.1f}", ha="center", fontweight="bold")
     axes[1].set_title("SQL Queries per Request")
@@ -237,13 +270,25 @@ def _plot_resources_and_batching(base: dict[str, Any], opt: dict[str, Any]) -> N
 
 
 def _plot_auth_compare(base: dict[str, Any], opt: dict[str, Any]) -> None:
-    modes = [("jwt", "JWT"), ("single_api_key", "Single API Key"), ("multi_api_key_8", "8 API Keys")]
+    modes = [
+        ("jwt", "JWT"),
+        ("single_api_key", "Single API Key"),
+        ("multi_api_key_8", "8 API Keys"),
+    ]
     fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.2))
     for ax, c in zip(axes, (32, 64), strict=True):
         bvals, ovals = [], []
         for mk, _ in modes:
-            bh = [float(r["rps"]) for r in base["auth_mode_compare"] if r["auth_mode"] == mk and int(r["concurrency"]) == c]
-            oh = [float(r["rps"]) for r in opt["auth_mode_compare"] if r["auth_mode"] == mk and int(r["concurrency"]) == c]
+            bh = [
+                float(r["rps"])
+                for r in base["auth_mode_compare"]
+                if r["auth_mode"] == mk and int(r["concurrency"]) == c
+            ]
+            oh = [
+                float(r["rps"])
+                for r in opt["auth_mode_compare"]
+                if r["auth_mode"] == mk and int(r["concurrency"]) == c
+            ]
             bvals.append(statistics.fmean(bh) if bh else 0.0)
             ovals.append(statistics.fmean(oh) if oh else 0.0)
         x = np.arange(len(modes))
@@ -258,7 +303,9 @@ def _plot_auth_compare(base: dict[str, Any], opt: dict[str, Any]) -> None:
         ax.set_title(f"Auth Mode Comparison @ c={c}")
         ax.set_ylabel("Throughput (RPS)")
         ax.legend(fontsize=8)
-    fig.suptitle("Phase 9.5 — Auth Mode Throughput (JWT vs Single Key vs Multi Key)", fontweight="bold")
+    fig.suptitle(
+        "Phase 9.5 — Auth Mode Throughput (JWT vs Single Key vs Multi Key)", fontweight="bold"
+    )
     _save(fig, "auth_overhead_compare")
 
 
@@ -274,7 +321,10 @@ def _plot_open_loop(base: dict[str, Any], opt: dict[str, Any]) -> None:
         xs = [float(r["offered_rps"]) for r in rows]
         gp = [float(r["goodput_rps"]) for r in rows]
         p99 = [float(r["p99_ms"]) for r in rows]
-        drp = [float(r["dropped_client_cap"]) + float(r["errors"]) + float(r["rejections"]) for r in rows]
+        drp = [
+            float(r["dropped_client_cap"]) + float(r["errors"]) + float(r["rejections"])
+            for r in rows
+        ]
         axes[0].plot(xs, gp, fmt, color=color, lw=2, label=lbl)
         axes[1].plot(xs, p99, fmt, color=color, lw=2, label=lbl)
         axes[2].plot(xs, drp, fmt, color=color, lw=2, label=lbl)
@@ -291,23 +341,42 @@ def _plot_open_loop(base: dict[str, Any], opt: dict[str, Any]) -> None:
     axes[2].set_xlabel("Offered Rate (RPS)")
     axes[2].set_ylabel("Count (8s window)")
     axes[2].legend(fontsize=8)
-    fig.suptitle("Phase 9.5 — Open-Loop Overload Behavior (Coordinated-Omission Resistant)", fontweight="bold")
+    fig.suptitle(
+        "Phase 9.5 — Open-Loop Overload Behavior (Coordinated-Omission Resistant)",
+        fontweight="bold",
+    )
     _save(fig, "open_loop_goodput_and_errors")
 
 
 def _plot_headline(base: dict[str, Any], opt: dict[str, Any]) -> None:
     def _m(rows: list[dict[str, Any]], c: int, fn: Any) -> float:
-        hits = [r for r in rows if r.get("model") == "resnet18_pytorch" and int(r["concurrency"]) == c]
+        hits = [
+            r for r in rows if r.get("model") == "resnet18_pytorch" and int(r["concurrency"]) == c
+        ]
         return statistics.fmean([fn(r) for r in hits]) if hits else 0.0
 
     b_rps = _m(base["closed_loop"], 32, lambda r: float(r["rps"]))
     o_rps = _m(opt["closed_loop"], 32, lambda r: float(r["rps"]))
     b_db = _m(base["closed_loop"], 64, lambda r: float(r["server"]["pool"]["acquire_p95_ms"]))
     o_db = _m(opt["closed_loop"], 64, lambda r: float(r["server"]["pool"]["acquire_p95_ms"]))
-    b_sql = _m(base["closed_loop"], 32, lambda r: float(r["server"]["profiler"]["sql_queries_per_req_mean"]))
-    o_sql = _m(opt["closed_loop"], 32, lambda r: float(r["server"]["profiler"]["sql_queries_per_req_mean"]))
-    b_hold = _m(base["closed_loop"], 32, lambda r: float(r["server"]["profiler"]["stages"]["db_hold_ms"]["p50_ms"]))
-    o_hold = _m(opt["closed_loop"], 32, lambda r: float(r["server"]["profiler"]["stages"]["db_hold_ms"]["p50_ms"]))
+    b_sql = _m(
+        base["closed_loop"],
+        32,
+        lambda r: float(r["server"]["profiler"]["sql_queries_per_req_mean"]),
+    )
+    o_sql = _m(
+        opt["closed_loop"], 32, lambda r: float(r["server"]["profiler"]["sql_queries_per_req_mean"])
+    )
+    b_hold = _m(
+        base["closed_loop"],
+        32,
+        lambda r: float(r["server"]["profiler"]["stages"]["db_hold_ms"]["p50_ms"]),
+    )
+    o_hold = _m(
+        opt["closed_loop"],
+        32,
+        lambda r: float(r["server"]["profiler"]["stages"]["db_hold_ms"]["p50_ms"]),
+    )
 
     metrics = [
         ("Throughput @ c=32 (RPS)", b_rps, o_rps, "higher"),
@@ -319,10 +388,16 @@ def _plot_headline(base: dict[str, Any], opt: dict[str, Any]) -> None:
     for ax, (title, bv, ov, _dir) in zip(axes, metrics, strict=True):
         ax.bar(["Baseline", "Optimized"], [bv, ov], color=["#c0392b", "#27ae60"], width=0.52)
         ax.set_title(title, fontsize=9)
-        ax.text(0, bv + max(bv, ov) * 0.03, f"{bv:.2f}", ha="center", fontsize=8.5, fontweight="bold")
-        ax.text(1, ov + max(bv, ov) * 0.03, f"{ov:.2f}", ha="center", fontsize=8.5, fontweight="bold")
+        ax.text(
+            0, bv + max(bv, ov) * 0.03, f"{bv:.2f}", ha="center", fontsize=8.5, fontweight="bold"
+        )
+        ax.text(
+            1, ov + max(bv, ov) * 0.03, f"{ov:.2f}", ha="center", fontsize=8.5, fontweight="bold"
+        )
         ax.set_ylim(0, max(bv, ov) * 1.2 + 0.1)
-    fig.suptitle("Phase 9.5 — Headline Before vs After (ResNet-18 PyTorch CUDA FP32)", fontweight="bold")
+    fig.suptitle(
+        "Phase 9.5 — Headline Before vs After (ResNet-18 PyTorch CUDA FP32)", fontweight="bold"
+    )
     _save(fig, "headline_before_after")
 
 

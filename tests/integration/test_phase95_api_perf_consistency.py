@@ -1,6 +1,6 @@
 """Live PostgreSQL & Redis consistency and concurrency tests for Phase 9.5 hot path.
 
-Enabled when ``INFERGRID_RUN_PG_TESTS=1`` and ``INFERGRID_RUN_REDIS_TESTS=1``.
+Enabled when ``INFERGRID_RUN_POSTGRES_TESTS=1`` and ``INFERGRID_RUN_REDIS_TESTS=1``.
 Verifies that every Phase 9.5 optimization preserves strict live security,
 revocation, role/scope enforcement, archival, deployment routing, validation
 evidence visibility, debounced ``last_used_at``, Redis multi-policy rate
@@ -11,11 +11,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+import struct
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import pytest
 import pytest_asyncio
 from backend.api.app import create_app
@@ -78,7 +78,7 @@ class _StubRuntime:
         self.calls += 1
         if on_execution_complete is not None:
             on_execution_complete()
-        out_bytes = np.array([[0.1, 0.9]], dtype="<f4").tobytes()
+        out_bytes = struct.pack("<2f", 0.1, 0.9)
         return InferenceResponse(
             request_id=request.request_id,
             model=request.model,
@@ -295,7 +295,7 @@ async def p95_env(tmp_path: Path):
                 "deployment": dep,
                 "store": store,
                 "runtime": rt,
-                "payload": np.array([[1.0, 2.0, 3.0, 4.0]], dtype="<f4").tobytes(),
+                "payload": struct.pack("<4f", 1.0, 2.0, 3.0, 4.0),
             }
     await eng.dispose()
 
