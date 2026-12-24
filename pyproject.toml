@@ -33,13 +33,20 @@ cpu = [
     "matplotlib>=3.10.0,<4.0.0",
     "numpy>=2.1.0,<3.0.0",
     "nvidia-ml-py>=12.560.0,<14.0.0",
+    "onnx>=1.20.0,<2.0.0",
+    "onnxruntime>=1.24.0,<2.0.0",
+    "onnxscript>=0.5.0,<1.0.0",
     "torch>=2.14.0,<2.16.0",
     "torchvision>=0.27.0,<0.30.0",
 ]
 gpu = [
     "matplotlib>=3.10.0,<4.0.0",
     "numpy>=2.1.0,<3.0.0",
+    "nvidia-curand>=10.0.0,<11.0.0",
     "nvidia-ml-py>=12.560.0,<14.0.0",
+    "onnx>=1.20.0,<2.0.0",
+    "onnxruntime-gpu>=1.24.0,<2.0.0",
+    "onnxscript>=0.5.0,<1.0.0",
     "torch>=2.14.0,<2.16.0",
     "torchvision>=0.27.0,<0.30.0",
 ]
@@ -120,6 +127,9 @@ files = ["backend", "engine", "benchmarks", "evaluation"]
 module = [
     "matplotlib.*",
     "numpy.*",
+    "onnx.*",
+    "onnxruntime.*",
+    "onnxscript.*",
     "PIL.*",
     "asyncpg.*",
     "pynvml.*",
