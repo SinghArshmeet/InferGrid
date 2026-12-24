@@ -1,0 +1,232 @@
+"""Unit tests for Phase 9.5 request profiler, metadata cache, binary fast path, and limiter."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import struct
+from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
+
+import numpy as np
+import pytest
+from backend.api.binary_protocol import read_exact_binary_body, validate_binary_finite
+from backend.core.profiling import (
+    EventLoopLagMonitor,
+    RequestProfiler,
+    RequestStageRecord,
+    get_active_stage_record,
+    reset_active_stage_record,
+    set_active_stage_record,
+    time_stage,
+)
+from backend.rate_limiting.limiter import RateLimiterUnavailableError, RedisRateLimiter
+from backend.rate_limiting.policies import RateLimitPolicy
+from backend.services.metadata_cache import (
+    ImmutableArtifactDescriptor,
+    ImmutableMetadataCache,
+)
+from engine.contracts.configuration import TensorDType
+from fastapi import HTTPException
+
+
+def _make_desc(version_id=None, artifact_id=None, sha="a" * 64) -> ImmutableArtifactDescriptor:
+    return ImmutableArtifactDescriptor(
+        model_id=uuid4(),
+        version_id=version_id or uuid4(),
+        version="1.0.0",
+        framework="pytorch",
+        input_schema={"name": "input", "shape": [-1, 3, 224, 224], "dtype": "float32"},
+        output_schema={"name": "logits", "shape": [-1, 1000], "dtype": "float32"},
+        artifact_id=artifact_id or uuid4(),
+        artifact_format="pytorch_state_dict",
+        sha256_digest=sha,
+        size_bytes=1234,
+    )
+
+
+def test_profiler_noop_when_disabled() -> None:
+    assert get_active_stage_record() is None
+    with time_stage("auth_total_ms"):
+        pass
+
+
+def test_profiler_records_stages_and_bounded_window() -> None:
+    prof = RequestProfiler(max_samples=2)
+    for i in range(3):
+        rec = RequestStageRecord(path="/api/v1/inference/m/binary", method="POST", status_code=200)
+        tok = set_active_stage_record(rec)
+        try:
+            with time_stage("auth_total_ms", accumulate=False):
+                pass
+            rec.record_sql(1.5 + i)
+            rec.record_db_checkout(0.1, bucket="auth")
+            rec.record_commit(0.2, bucket="auth")
+            rec.metadata_cache_hit = i > 0
+            rec.batch_size = i + 1
+            rec.set_ms("total_ms", 10.0 + i)
+        finally:
+            reset_active_stage_record(tok)
+        prof.record(rec)
+
+    snap = prof.snapshot(path_contains="/inference/")
+    assert snap["total_recorded"] == 3
+    assert snap["window_samples"] == 2  # bounded ring buffer
+    assert snap["sql_queries_per_req_mean"] == 1.0
+    assert snap["metadata_cache_hit_ratio"] == 1.0  # last 2 entries had hit=True
+    assert snap["stages"]["total_ms"]["p50_ms"] >= 11.0
+    assert "auth_total_ms" in snap["stages"]
+    prof.reset()
+    assert prof.snapshot()["window_samples"] == 0
+
+
+@pytest.mark.asyncio
+async def test_event_loop_lag_monitor() -> None:
+    mon = EventLoopLagMonitor(interval_s=0.005, max_samples=50)
+    mon.start()
+    await asyncio.sleep(0.03)
+    await mon.stop()
+    snap = mon.snapshot()
+    assert snap["samples"] >= 1
+    assert snap["max_ms"] >= 0.0
+    mon.reset()
+    assert mon.snapshot()["samples"] == 0
+
+
+def test_metadata_cache_lru_ttl_and_invalidations() -> None:
+    now = [100.0]
+    cache = ImmutableMetadataCache(max_entries=2, ttl_s=10.0, clock=lambda: now[0])
+    d1, d2, d3 = _make_desc(sha="1" * 64), _make_desc(sha="2" * 64), _make_desc(sha="3" * 64)
+    k1 = cache.make_key(d1.version_id, d1.artifact_id, d1.sha256_digest)
+    k2 = cache.make_key(d2.version_id, d2.artifact_id, d2.sha256_digest)
+    k3 = cache.make_key(d3.version_id, d3.artifact_id, d3.sha256_digest)
+
+    assert cache.get(k1) is None
+    cache.put(k1, d1)
+    cache.put(k2, d2)
+    # Touch k1 so k2 is LRU
+    assert cache.get(k1) == d1
+    cache.put(k3, d3)
+    assert cache.get(k2) is None  # evicted
+    assert cache.get(k1) == d1
+    # TTL expiry
+    now[0] += 11.0
+    assert cache.get(k1) is None
+
+    # Version invalidation
+    cache.put(k3, d3)
+    assert cache.invalidate_version(d3.version_id) == 1
+    assert cache.get(k3) is None
+    m = cache.metrics()
+    assert m["evictions"] == 1
+    assert m["invalidations"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_metadata_cache_singleflight_and_stale_invalidation_guard() -> None:
+    cache = ImmutableMetadataCache(max_entries=16, ttl_s=60.0)
+    desc = _make_desc()
+    key = cache.make_key(desc.version_id, desc.artifact_id, desc.sha256_digest)
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def _loader() -> ImmutableArtifactDescriptor | None:
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        return desc
+
+    t1 = asyncio.create_task(cache.get_or_load(key, _loader))
+    await started.wait()
+    t2 = asyncio.create_task(cache.get_or_load(key, _loader))
+    await asyncio.sleep(0.01)
+    # Invalidate WHILE loader is in flight -> stale write MUST be rejected!
+    cache.invalidate_version(desc.version_id)
+    release.set()
+    r1, r2 = await asyncio.gather(t1, t2)
+    assert calls == 1  # coalesced!
+    assert r1[0] == desc and r2[0] == desc
+    assert cache.get(key) is None  # stale write was rejected!
+    assert cache.metrics()["coalesced"] == 1
+    assert cache.metrics()["stale_writes_rejected"] == 1
+
+
+@pytest.mark.asyncio
+async def test_check_many_short_circuits_and_fail_closed() -> None:
+    redis_mgr = MagicMock()
+    client = AsyncMock()
+    # Policy 1 rejects -> Policy 2 returns 0-skipped entry
+    client.eval.return_value = [0, 10, 5000, 0, 100, 0]
+    redis_mgr.client = client
+
+    limiter = RedisRateLimiter(redis_mgr)
+    p1 = RateLimitPolicy(name="api", limit=10, window_seconds=60, fail_closed=True)
+    p2 = RateLimitPolicy(name="inference", limit=100, window_seconds=60, fail_closed=True)
+    res = await limiter.check_many([(p1, "user:1"), (p2, "user:1")])
+    assert len(res) == 2
+    assert res[0].allowed is False
+    assert res[0].retry_after_s == 5
+    assert res[1].allowed is False
+    assert client.eval.await_count == 1  # single round-trip!
+
+    # Redis unavailable -> fail-closed raises RateLimiterUnavailableError
+    redis_mgr.client = None
+    with pytest.raises(RateLimiterUnavailableError):
+        await limiter.check_many([(p1, "user:1"), (p2, "user:1")])
+
+    # Fail-open policy degrades cleanly
+    p_open = RateLimitPolicy(name="open1", limit=10, window_seconds=60, fail_closed=False)
+    p_open2 = RateLimitPolicy(name="open2", limit=10, window_seconds=60, fail_closed=False)
+    open_res = await limiter.check_many([(p_open, "s"), (p_open2, "s")])
+    assert all(r.allowed and r.degraded for r in open_res)
+
+
+class _FakeReq:
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = chunks
+
+    async def stream(self):
+        for c in self._chunks:
+            yield c
+
+
+@pytest.mark.asyncio
+async def test_read_exact_binary_body_single_and_multi_chunk() -> None:
+    payload = np.arange(16, dtype="<f4").tobytes()
+    single = await read_exact_binary_body(
+        _FakeReq([payload]),  # type: ignore[arg-type]
+        expected_bytes=len(payload),
+        max_inference_bytes=1024,
+    )
+    assert single == payload
+
+    multi = await read_exact_binary_body(
+        _FakeReq([b"", payload[:17], payload[17:]]),  # type: ignore[arg-type]
+        expected_bytes=len(payload),
+        max_inference_bytes=1024,
+    )
+    assert multi == payload
+
+    with pytest.raises(HTTPException) as exc_trunc:
+        await read_exact_binary_body(
+            _FakeReq([payload[:12]]),  # type: ignore[arg-type]
+            expected_bytes=len(payload),
+            max_inference_bytes=1024,
+        )
+    assert exc_trunc.value.status_code == 400
+
+    with pytest.raises(HTTPException) as exc_trail:
+        await read_exact_binary_body(
+            _FakeReq([payload + b"\x00"]),  # type: ignore[arg-type]
+            expected_bytes=len(payload),
+            max_inference_bytes=1024,
+        )
+    assert exc_trail.value.status_code == 400
+
+    bad = struct.pack("<2f", 1.0, math.nan)
+    with pytest.raises(HTTPException) as exc_nan:
+        validate_binary_finite(bad, TensorDType.FLOAT32)
+    assert exc_nan.value.status_code == 400
