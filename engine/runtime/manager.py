@@ -19,6 +19,7 @@ from engine.memory.contracts import (
     MemoryManagementConfig,
     MemoryManagementMetrics,
     MemoryPressureLevel,
+    ModelMemoryProfile,
     ModelMemoryProfileKey,
 )
 from engine.memory.profiles import ModelMemoryProfileStore
@@ -80,6 +81,7 @@ class RuntimeManager:
         batching_config: BatchingConfig | None = None,
         memory_config: MemoryManagementConfig | None = None,
         memory_profile_store: ModelMemoryProfileStore | None = None,
+        load_reserved_bytes_provider: Callable[[], int] | None = None,
         clock_ns: Callable[[], int] | None = None,
         refresh_min_interval_ms: float = 250.0,
     ) -> None:
@@ -90,6 +92,7 @@ class RuntimeManager:
         self._default_timeout_s = default_timeout_s
         self._counters = RuntimeCounters()
         self._lock = threading.Lock()
+        self._load_reserved_bytes_provider = load_reserved_bytes_provider
         self._clock_ns: Callable[[], int] = clock_ns if clock_ns is not None else now_ns
         self._refresh_min_interval_ms = max(0.0, refresh_min_interval_ms)
         self._active_request_ids: set[str] = set()
@@ -125,6 +128,12 @@ class RuntimeManager:
                 worker_slot_available=self._has_worker_queue_slot,
                 memory_budget_check=(
                     self._check_batch_memory_budget if self._memory_config.enabled else None
+                ),
+                memory_reserve_fn=(
+                    self._reserve_batch_memory if self._memory_config.enabled else None
+                ),
+                memory_release_fn=(
+                    self._release_workspace if self._memory_config.enabled else None
                 ),
                 has_execution_hook=True,
             )
@@ -162,6 +171,11 @@ class RuntimeManager:
             removed = self._workspace_reservations.pop(request_id, None)
             if removed is not None:
                 self._active_workspace_bytes = max(0, self._active_workspace_bytes - removed)
+
+    def set_load_reserved_bytes_provider(self, provider: Callable[[], int] | None) -> None:
+        """Bind a live reader for un-reflected deployment load reservations."""
+        with self._lock:
+            self._load_reserved_bytes_provider = provider
 
     @property
     def active_workspace_bytes(self) -> int:
@@ -331,17 +345,17 @@ class RuntimeManager:
             allow_tf32=compat_key.allow_tf32,
         )
 
-    def _check_batch_memory_budget(
+    def _evaluate_and_maybe_reserve_batch_memory(
         self,
         compat_key: BatchCompatibilityKey,
         spec: ModelSpec,
         batch_size: int,
         input_bytes: int,
+        reserve_id: str | None = None,
     ) -> tuple[bool, str]:
-        """Fast non-IPC memory feasibility check for candidate dynamic batches."""
+        """Fast non-IPC memory check and optional atomic workspace reservation."""
         if not self._memory_config.enabled:
             return True, ""
-        # CPU runs ignore CUDA headroom unless a synthetic budget is configured.
         if (
             compat_key.device != DeviceKind.CUDA.value
             and self._memory_config.synthetic_budget_bytes is None
@@ -357,51 +371,108 @@ class RuntimeManager:
             profile=profile,
             safety_multiplier=self._memory_config.workspace_safety_multiplier,
         )
+        trigger_refresh = False
+        result: tuple[bool, str] | None = None
+        now = self._clock_ns()
         with self._lock:
+            if reserve_id is not None and reserve_id in self._workspace_reservations:
+                return True, ""
             cached = self._cached_gpu_snapshot
             in_flight_ws = self._active_workspace_bytes
-
-        if self._memory_config.synthetic_budget_bytes is not None:
-            avail = max(0, self._memory_config.synthetic_budget_bytes - in_flight_ws)
-            if est_ws > avail:
-                return (
-                    False,
-                    f"Batch workspace {est_ws} B exceeds synthetic memory budget {avail} B.",
-                )
-            return True, ""
-
-        now = self._clock_ns()
-        if (
-            cached is None
-            or cached.worker_generation != self._supervisor.generation
-            or not cached.is_fresh(self._memory_config.snapshot_max_age_ms, now_ns=now)
-        ):
-            # Trigger bounded coalesced async refresh; never allow unlimited stale batching.
-            self.schedule_async_snapshot_refresh()
-            if batch_size > 1:
-                return (
-                    False,
-                    "GPU memory snapshot stale or unavailable; "
-                    "capping batch size to 1 pending refresh.",
-                )
-            return True, ""
-        if cached.device_free_bytes is None:
-            return True, ""
-        # Subtract live in_flight_ws (not cached.pending_workspace_reserved_bytes) to
-        # avoid double-counting workspace reservations captured at snapshot time.
-        usable = max(
-            0,
-            cached.device_free_bytes
-            - cached.pending_load_reserved_bytes
-            - in_flight_ws
-            - self._memory_config.gpu_headroom_bytes,
-        )
-        if est_ws > usable:
-            return (
-                False,
-                f"Batch workspace {est_ws} B exceeds usable GPU budget {usable} B.",
+            live_load_b = (
+                max(0, int(self._load_reserved_bytes_provider()))
+                if self._load_reserved_bytes_provider is not None
+                else 0
             )
+            if self._memory_config.synthetic_budget_bytes is not None:
+                avail = max(0, self._memory_config.synthetic_budget_bytes - in_flight_ws)
+                if est_ws > avail:
+                    return (
+                        False,
+                        f"Batch workspace {est_ws} B exceeds synthetic memory budget {avail} B.",
+                    )
+            elif (
+                cached is None
+                or cached.worker_generation != self._supervisor.generation
+                or not cached.is_fresh(self._memory_config.snapshot_max_age_ms, now_ns=now)
+            ):
+                trigger_refresh = True
+                if batch_size > 1:
+                    result = (
+                        False,
+                        "GPU memory snapshot stale or unavailable; "
+                        "capping batch size to 1 pending refresh.",
+                    )
+                else:
+                    result = None
+            elif cached.device_free_bytes is None:
+                # Fresh-but-missing telemetry: conservative degraded mode (never unrestricted).
+                trigger_refresh = True
+                if batch_size > 1:
+                    result = (
+                        False,
+                        "GPU memory telemetry unavailable (device_free_bytes missing); "
+                        "capping batch size to 1 pending refresh.",
+                    )
+                else:
+                    result = None
+            else:
+                pending_load = max(cached.pending_load_reserved_bytes, live_load_b)
+                usable = max(
+                    0,
+                    cached.device_free_bytes
+                    - pending_load
+                    - in_flight_ws
+                    - self._memory_config.gpu_headroom_bytes,
+                )
+                if est_ws > usable:
+                    return (
+                        False,
+                        f"Batch workspace {est_ws} B exceeds usable GPU budget {usable} B.",
+                    )
+                # Proactively refresh before expiry so steady-state serving never hits
+                # reactive stale bs=1 cliffs (hard cap still applies if refresh fails).
+                if cached.age_ms(now_ns=now) >= 0.75 * self._memory_config.snapshot_max_age_ms:
+                    trigger_refresh = True
+                result = None
+
+            if result is None:
+                if reserve_id is not None and est_ws > 0:
+                    self._workspace_reservations[reserve_id] = est_ws
+                    self._active_workspace_bytes += est_ws
+                if not trigger_refresh:
+                    return True, ""
+
+        if trigger_refresh:
+            self.schedule_async_snapshot_refresh()
+            if result is not None:
+                return result
         return True, ""
+
+    def _check_batch_memory_budget(
+        self,
+        compat_key: BatchCompatibilityKey,
+        spec: ModelSpec,
+        batch_size: int,
+        input_bytes: int,
+    ) -> tuple[bool, str]:
+        """Fast non-IPC memory feasibility check for candidate dynamic batches."""
+        return self._evaluate_and_maybe_reserve_batch_memory(
+            compat_key, spec, batch_size, input_bytes, reserve_id=None
+        )
+
+    def _reserve_batch_memory(
+        self,
+        compat_key: BatchCompatibilityKey,
+        spec: ModelSpec,
+        batch_size: int,
+        input_bytes: int,
+        batch_id: str,
+    ) -> tuple[bool, str]:
+        """Atomically verify memory budget and reserve workspace before batch dispatch."""
+        return self._evaluate_and_maybe_reserve_batch_memory(
+            compat_key, spec, batch_size, input_bytes, reserve_id=f"batch-{batch_id}"
+        )
 
     @property
     def batch_scheduler(self) -> DynamicBatchScheduler | None:
@@ -527,6 +598,49 @@ class RuntimeManager:
             timeout_s=timeout_s if timeout_s is not None else max(self._default_timeout_s, 120.0),
         )
         status = model_status_from_dict(msg.header["payload"]["status"])
+        prof_raw = msg.header["payload"].get("memory_profile")
+        if isinstance(prof_raw, dict):
+            try:
+                pk = ModelMemoryProfileKey(
+                    architecture=str(prof_raw["architecture"]),
+                    artifact_sha256=(
+                        str(prof_raw["artifact_sha256"])
+                        if prof_raw.get("artifact_sha256") is not None
+                        else None
+                    ),
+                    backend=str(prof_raw["backend"]),
+                    backend_version=str(prof_raw["backend_version"]),
+                    device_type=str(prof_raw["device_type"]),
+                    device_hardware_identity=str(prof_raw["device_hardware_identity"]),
+                    gpu_architecture=str(prof_raw["gpu_architecture"]),
+                    precision=str(prof_raw["precision"]),
+                    input_shape=tuple(int(d) for d in prof_raw["input_shape"]),
+                    input_dtype=str(prof_raw["input_dtype"]),
+                    batch_size=int(prof_raw["batch_size"]),
+                    allow_tf32=bool(prof_raw["allow_tf32"]),
+                )
+                profile = ModelMemoryProfile(
+                    key=pk,
+                    baseline_allocated_bytes=int(prof_raw["baseline_allocated_bytes"]),
+                    model_load_allocated_bytes=int(prof_raw["model_load_allocated_bytes"]),
+                    model_load_reserved_bytes=int(prof_raw["model_load_reserved_bytes"]),
+                    warmup_peak_allocated_bytes=int(prof_raw["warmup_peak_allocated_bytes"]),
+                    peak_inference_allocated_bytes=int(prof_raw["peak_inference_allocated_bytes"]),
+                    peak_inference_reserved_bytes=int(prof_raw["peak_inference_reserved_bytes"]),
+                    incremental_batch_workspace_bytes=int(
+                        prof_raw["incremental_batch_workspace_bytes"]
+                    ),
+                    post_inference_allocated_bytes=int(prof_raw["post_inference_allocated_bytes"]),
+                    post_unload_allocated_bytes=int(prof_raw["post_unload_allocated_bytes"]),
+                    post_unload_reserved_bytes=int(prof_raw["post_unload_reserved_bytes"]),
+                    measured_at_ns=int(prof_raw["measured_at_ns"]),
+                )
+                self._memory_profile_store.put(profile)
+                with self._lock:
+                    if pk.backend_version and pk.backend_version != "unknown":
+                        self._backend_version = pk.backend_version
+            except Exception:  # noqa: S110
+                pass
         with self._lock:
             self._loaded_specs[spec.identity.key] = spec
             self._last_used_ns[spec.identity.key] = now_ns()
@@ -699,9 +813,13 @@ class RuntimeManager:
             self._last_used_ns[key] = admission_ns
             self._counters.inc_accepted()
             est_ws = 0
-            if self._memory_config.enabled and (
-                cfg.device is DeviceKind.CUDA
-                or self._memory_config.synthetic_budget_bytes is not None
+            if (
+                self._memory_config.enabled
+                and request.request_id not in self._workspace_reservations
+                and (
+                    cfg.device is DeviceKind.CUDA
+                    or self._memory_config.synthetic_budget_bytes is not None
+                )
             ):
                 dev_hw = (
                     self._cached_gpu_snapshot.device_name or cfg.device.value

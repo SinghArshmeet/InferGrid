@@ -1,9 +1,17 @@
-# Phase 8 / 8.1 Audit Report
+# Phase 8 / 8.1 / 8.2 Audit Report
 
 - **Branch:** `feat/gpu-memory-manager`
-- **Scope:** Worker-isolated GPU memory contracts (`engine/memory/`), `GET_GPU_MEMORY_SNAPSHOT` / `RESET_PEAK_MEMORY` IPC, structured OOM recovery, worker generation tracking, upgraded `ResourceAdmissionController` (byte-based, 100% floor-enforced, no double-counting, opt-in LRU eviction disabled by default), memory-aware `DynamicBatchScheduler` callback (zero synchronous IPC, coalesced rate-limited async refresh + `bs=1` cap on stale telemetry), protected `GET /api/v1/runtime/memory`, unit/concurrency/CUDA/fault-injection tests, Experiments A–G + Phase 8.1 revalidation benchmarks, 9 PNG+SVG chart pairs, [ADR-012](../decisions/ADR-012-gpu-memory-management.md), and learning guide.
+- **Scope:** Worker-isolated GPU memory contracts (`engine/memory/`), `GET_GPU_MEMORY_SNAPSHOT` / `RESET_PEAK_MEMORY` IPC, structured OOM recovery, worker generation tracking, upgraded `ResourceAdmissionController` (byte-based, 100% floor-enforced, no double-counting, opt-in LRU eviction disabled by default), atomic pre-dispatch memory reservation with mutual controller/runtime cross-accounting, degraded `bs=1` cap on missing telemetry, proactive `0.75×` TTL refresh, automatic worker-side CUDA load/warmup `ModelMemoryProfileStore.put()`, protected `GET /api/v1/runtime/memory`, unit/concurrency/CUDA/fault-injection tests, Experiments A–G + Phase 8.1 & 8.2 benchmarks, 9 PNG+SVG chart pairs, [ADR-012](../decisions/ADR-012-gpu-memory-management.md), and learning guide.
 
-## Phase 8.1 Evidence Classification
+## Phase 8.2 Confirmed Findings & Verification Matrix
+
+| Capability | Status | Evidence |
+|---|---|---|
+| Atomic pre-dispatch batch reservation & mutual load/workspace accounting | **Confirmed defect → fixed & verified** | [test_phase82_atomicity_and_profiles.py](../../tests/unit/test_phase82_atomicity_and_profiles.py): 2 competing batches, load vs batch, multi-in-flight, pre-dispatch cancel, timeout + late reply, restart |
+| Fresh-but-missing `device_free_bytes=None` handling | **Confirmed defect → fixed & verified** | Conservative `bs=1` cap + coalesced async refresh; tested on missing, failed refresh, stale, and recovery |
+| Production `ModelMemoryProfileStore.put()` population | **Confirmed missing → fixed & CUDA-verified** | Worker profiles CUDA `load()`/`warmup()` after CUDA init; real RTX 4060 `load_model()` populates & `infer()` hits |
+| Real CUDA backend/worker OOM recovery | **CUDA fault-injected & verified** | `torch.OutOfMemoryError` in CUDA `load()` & `_WorkerState.handle_infer()`: structured `OUT_OF_MEMORY`, healthy sibling unaffected, recovery succeeds |
+| Sustained 30s paired CUDA FP32 workloads (`> 5000 ms` TTL) | **Experimentally validated (RTX 4060)** | Reactive BEFORE: `+25.38%` / `+34.98%`; Proactive AFTER (`0.75×` TTL): `+2.50%` (`resnet18`) / `-0.89%` (`resnet50`), `0` errors, `0 B` drift/leak |
 
 | Capability | Status | Evidence |
 |---|---|---|

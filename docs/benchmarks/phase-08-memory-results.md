@@ -130,3 +130,27 @@ Overhead remained modest (`5.4%` throughput delta at `c=16`, `1.17 ms` P50 delta
 | resnet50 | 248.29 | 201.51–265.64 | 254.05 | 232.54–255.11 | `-2.32%` | 52.123 → 51.129 ms | 157.688 → 146.557 ms | `1` | `0 B` |
 
 The 5× alternating paired benchmark indicates the earlier single-shot Exp G delta (`5.4%`) was largely run-to-run variance; steady-state overhead is `+1.27%` on `resnet18` and within noise floor (`-2.32%`) on `resnet50`, with exactly `1` snapshot refresh per run and `0` leaked workspace bytes across all `20` cells.
+
+## Phase 8.2 Sustained 30s Paired Benchmark (`c=16`, `snapshot_max_age_ms=5000`)
+
+- **Raw data (gitignored):** `benchmarks/results/phase-08/phase82_sustained_before_proactive.json` (reactive expiry) and `benchmarks/results/phase-08/phase82_sustained.json` (proactive refresh at `0.75 × max_age = 3750 ms`)
+- **Script:** [bench_phase82_sustained.py](../../scripts/bench_phase82_sustained.py)
+- **Protocol:** `2` alternating paired trials (`OFF/ON`, `ON/OFF`) × `30.0s` per cell × `2` architectures (`resnet18`, `resnet50` CUDA FP32).
+
+### Reactive Expiry (BEFORE Proactive Refresh)
+
+| Arch | Median OFF (rps) | Median ON (rps) | Median Overhead | Refreshes (ON) | Batch Reductions (ON) | Alloc Drift | WS Leak | Errors |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| resnet18 | 531.23 | 396.42 | `+25.38%` | `6` | `17–19` | `0 B` | `0 B` | `0` |
+| resnet50 | 306.22 | 199.12 | `+34.98%` | `6` | `17–21` | `0 B` | `0 B` | `0` |
+
+**Root cause confirmed via 10s per-second probe:** At `t = 5.0s`, reactive expiry transiently capped batches to `bs=1`, fracturing `bs=8` harmonic cadence into `{1: 126, 2: 56, 4: 56, 8: 234}` and dropping `resnet50` throughput from `312 rps` (`t=1..3s`) to `168–186 rps` (`t=5..9s`).
+
+### Proactive Refresh at `0.75 × snapshot_max_age_ms` (AFTER)
+
+| Arch | Median OFF (rps) | Median ON (rps) | Median Overhead | Median P50 (OFF → ON) | Median P99 (OFF → ON) | Refreshes (ON) | Profile Hits / Misses (ON) | Alloc Drift | WS Leak | Errors |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| resnet18 | 574.45 | 560.10 | **`+2.50%`** | 27.03 → 27.68 ms | 41.11 → 39.37 ms | `8` | `995–1,107` / `15,920–17,712` | `0 B` | `0 B` | `0` |
+| resnet50 | 337.27 | 340.27 | **`-0.89%`** | 45.06 → 44.28 ms | 73.93 → 67.29 ms | `8` | `1,260–1,295` / `10,080–10,360` | `0 B` | `0 B` | `0` |
+
+Proactive refresh eliminated the `5s` throughput cliff (`resnet50` 10s probe stayed pinned at `304–315 rps`, `meanBS=7.84`, `dist={1: 8, 3: 1, 8: 381}`, `red=0`) while preserving hard `bs=1` capping whenever telemetry genuinely fails or expires. Note: `reserved_after_mib` rose once from load-time pool (`96 → 196 MiB` `resnet18`, `168 → 220 MiB` `resnet50`) identically in both `OFF` and `ON` runs (`0 B` live allocated drift). Profile hits match exact `bs=1` checks per batch (worker auto-profiles `bs=1` on load; `bs=2..8` fall back conservatively until profiled).

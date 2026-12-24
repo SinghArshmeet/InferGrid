@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from uuid import uuid4
 
@@ -128,9 +129,11 @@ class ResourceAdmissionController:
         cpu_headroom_mib: float = DEFAULT_CPU_HEADROOM_MIB,
         memory_config: MemoryManagementConfig | None = None,
         profile_store: ModelMemoryProfileStore | None = None,
+        workspace_bytes_provider: Callable[[], int] | None = None,
     ) -> None:
         self._gpu_headroom_mib = gpu_headroom_mib
         self._cpu_headroom_mib = cpu_headroom_mib
+        self._workspace_bytes_provider = workspace_bytes_provider
         self._config = (
             memory_config
             if memory_config is not None
@@ -163,6 +166,17 @@ class ResourceAdmissionController:
     @property
     def profile_store(self) -> ModelMemoryProfileStore:
         return self._profile_store
+
+    def set_workspace_bytes_provider(self, provider: Callable[[], int] | None) -> None:
+        """Bind a live reader for runtime aggregate workspace reservations."""
+        self._workspace_bytes_provider = provider
+
+    @property
+    def active_workspace_bytes(self) -> int:
+        """Live un-reflected workspace bytes from runtime (if wired)."""
+        if self._workspace_bytes_provider is None:
+            return 0
+        return max(0, int(self._workspace_bytes_provider()))
 
     @property
     def reserved_gpu_bytes(self) -> int:
@@ -311,7 +325,8 @@ class ResourceAdmissionController:
                     )
 
             free_b = snapshot.device_free_bytes
-            pending_b = self.reserved_gpu_bytes
+            ws_b = max(snapshot.pending_workspace_reserved_bytes, self.active_workspace_bytes)
+            pending_b = self.reserved_gpu_bytes + ws_b
             evicted_keys: list[str] = []
             eviction_attempted = False
             if free_b is None:
@@ -444,7 +459,7 @@ class ResourceAdmissionController:
                         "CUDA is unavailable in the inference worker; cannot deploy to cuda.",
                     )
                 free_mib = capabilities.gpu_free_mib
-                in_flight_b = self.reserved_gpu_bytes
+                in_flight_b = self.reserved_gpu_bytes + self.active_workspace_bytes
                 in_flight = round(in_flight_b / BYTES_PER_MIB, 2)
                 if free_mib is None:
                     self._telemetry_unavailable_rejections += 1

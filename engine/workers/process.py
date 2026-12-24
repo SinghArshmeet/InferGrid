@@ -14,7 +14,7 @@ from typing import Any
 from engine.backends.base import read_process_rss_mib
 from engine.backends.factory import create_backend
 from engine.contracts.backend import InferenceBackend
-from engine.contracts.configuration import ExecutionMode, ModelSpec
+from engine.contracts.configuration import DeviceKind, ExecutionMode, ModelSpec
 from engine.contracts.metadata import HardwareCapabilities, ModelLifecycleState, ModelStatus
 from engine.contracts.responses import MemoryUsage
 from engine.memory.telemetry import collect_cuda_memory_snapshot
@@ -197,14 +197,97 @@ class _WorkerState:
             )
             self.slots[key] = slot
 
+        is_cuda = spec.backend_config.device is DeviceKind.CUDA
+        can_profile = is_cuda and not any(s.in_flight_requests > 0 for s in self.slots.values())
+        profile_payload: dict[str, Any] | None = None
+        base_alloc: int | None = None
+        load_alloc: int | None = None
+        load_res: int | None = None
+        if can_profile:
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    idx = spec.backend_config.device_index
+                    cuda_mod: Any = torch.cuda
+                    base_alloc = (
+                        int(torch.cuda.memory_allocated(idx)) if cuda_mod.is_initialized() else 0
+                    )
+            except Exception:
+                can_profile = False
+
         try:
             slot.lifecycle.transition(ModelLifecycleState.LOADING)
             load_start = now_ns()
             slot.backend.load(spec)
             slot.load_duration_ms = round(elapsed_ms(load_start), 3)
 
+            if can_profile:
+                try:
+                    import torch
+
+                    cuda_mod_load: Any = torch.cuda
+                    if torch.cuda.is_available() and cuda_mod_load.is_initialized():
+                        idx = spec.backend_config.device_index
+                        load_alloc = int(torch.cuda.memory_allocated(idx))
+                        load_res = int(torch.cuda.memory_reserved(idx))
+                        torch.cuda.reset_peak_memory_stats(idx)
+                except Exception:
+                    can_profile = False
+
             slot.lifecycle.transition(ModelLifecycleState.WARMING)
             slot.warmup_duration_ms = slot.backend.warmup(spec.backend_config.warmup_iterations)
+
+            if (
+                can_profile
+                and spec.backend_config.warmup_iterations > 0
+                and base_alloc is not None
+                and load_alloc is not None
+                and load_res is not None
+            ):
+                try:
+                    import torch
+
+                    if torch.cuda.is_available():
+                        idx = spec.backend_config.device_index
+                        warm_peak_alloc = int(torch.cuda.max_memory_allocated(idx))
+                        warm_peak_res = int(torch.cuda.max_memory_reserved(idx))
+                        post_alloc = int(torch.cuda.memory_allocated(idx))
+                        in_shape = tuple(
+                            spec.min_batch_size if int(d) == -1 else int(d)
+                            for d in spec.input_spec.shape
+                        )
+                        dev_name = str(torch.cuda.get_device_name(idx))
+                        profile_payload = {
+                            "architecture": spec.architecture,
+                            "artifact_sha256": spec.backend_config.artifact_sha256,
+                            "backend": spec.backend_config.backend.value,
+                            "backend_version": str(torch.__version__),
+                            "device_type": spec.backend_config.device.value,
+                            "device_hardware_identity": dev_name,
+                            "gpu_architecture": dev_name,
+                            "precision": spec.backend_config.precision.requested.value,
+                            "input_shape": list(in_shape),
+                            "input_dtype": spec.input_spec.dtype.value,
+                            "batch_size": int(spec.min_batch_size),
+                            "allow_tf32": bool(spec.backend_config.precision.allow_tf32),
+                            "baseline_allocated_bytes": base_alloc,
+                            "model_load_allocated_bytes": load_alloc,
+                            "model_load_reserved_bytes": load_res,
+                            "warmup_peak_allocated_bytes": warm_peak_alloc,
+                            "peak_inference_allocated_bytes": warm_peak_alloc,
+                            "peak_inference_reserved_bytes": warm_peak_res,
+                            "incremental_batch_workspace_bytes": max(
+                                0, warm_peak_alloc - load_alloc
+                            ),
+                            "post_inference_allocated_bytes": post_alloc,
+                            "post_unload_allocated_bytes": base_alloc,
+                            "post_unload_reserved_bytes": 0,
+                            "measured_at_ns": now_ns(),
+                            "notes": "worker_load_warmup_profile",
+                        }
+                except Exception:
+                    profile_payload = None
 
             slot.lifecycle.transition(ModelLifecycleState.READY)
         except EngineError as exc:
@@ -218,7 +301,10 @@ class _WorkerState:
             slot.lifecycle.transition(ModelLifecycleState.FAILED, error=str(exc))
             raise
 
-        return {"status": model_status_to_dict(_slot_to_status(slot))}, b""
+        resp: dict[str, Any] = {"status": model_status_to_dict(_slot_to_status(slot))}
+        if profile_payload is not None:
+            resp["memory_profile"] = profile_payload
+        return resp, b""
 
     def handle_unload_model(self, payload: dict[str, Any]) -> dict[str, Any]:
         identity = model_identity_from_dict(payload["identity"])
