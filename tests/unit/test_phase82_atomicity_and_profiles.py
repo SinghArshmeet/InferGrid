@@ -528,11 +528,49 @@ def test_profile_store_invalidation_and_exact_key_matching() -> None:
     )
     store.put(prof)
     assert store.get(base) is not None
-    # Mismatched batch size / precision / TF32 / backend version MUST miss.
-    assert store.get(replace(base, batch_size=4)) is None
-    assert store.get(replace(base, precision="fp16")) is None
-    assert store.get(replace(base, allow_tf32=True)) is None
+    # Every provenance dimension must match exactly; any mismatch returns None.
+    assert store.get(replace(base, architecture="resnet50")) is None
+    assert store.get(replace(base, artifact_sha256="b" * 64)) is None
+    assert store.get(replace(base, backend="onnxruntime")) is None
     assert store.get(replace(base, backend_version="2.14.0")) is None
+    assert store.get(replace(base, device_type="cpu")) is None
+    assert store.get(replace(base, device_hardware_identity="RTX 4090")) is None
+    assert store.get(replace(base, gpu_architecture="Ampere")) is None
+    assert store.get(replace(base, precision="fp16")) is None
+    assert store.get(replace(base, input_shape=(4, 3, 224, 224))) is None
+    assert store.get(replace(base, input_dtype="float16")) is None
+    assert store.get(replace(base, batch_size=4)) is None
+    assert store.get(replace(base, allow_tf32=True)) is None
+
+    # Measured zero stays 0 (0.0 MiB), distinct from unmeasured None.
+    pub_zero = prof.to_public_dict()
+    assert pub_zero["post_unload_allocated_mib"] == 0.0
+    assert pub_zero["post_unload_reserved_mib"] == 0.0
+    prof_unmeasured = replace(
+        prof,
+        post_unload_allocated_bytes=None,
+        post_unload_reserved_bytes=None,
+        source="worker_load_warmup",
+    )
+    pub_none = prof_unmeasured.to_public_dict()
+    assert pub_none["post_unload_allocated_mib"] is None
+    assert pub_none["post_unload_reserved_mib"] is None
+
+    # Larger unprofiled batch MUST miss the bs=1 profile and use conservative fallback.
+    from engine.memory.telemetry import estimate_incremental_workspace_bytes
+
+    bs4_key = replace(base, input_shape=(4, 3, 224, 224), batch_size=4)
+    assert store.get(bs4_key) is None
+    fallback_bs4 = estimate_incremental_workspace_bytes(
+        architecture="resnet18",
+        precision="fp32",
+        batch_size=4,
+        input_tensor_bytes=4 * 3 * 224 * 224 * 4,
+        profile=store.get(bs4_key),
+        safety_multiplier=1.25,
+    )
+    assert fallback_bs4 == 120 * BYTES_PER_MIB
+
     # Artifact invalidation removes bound profiles only.
     assert store.invalidate_artifact("a" * 64) == 1
     assert store.get(base) is None

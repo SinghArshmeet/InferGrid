@@ -281,10 +281,11 @@ class _WorkerState:
                                 0, warm_peak_alloc - load_alloc
                             ),
                             "post_inference_allocated_bytes": post_alloc,
-                            "post_unload_allocated_bytes": base_alloc,
-                            "post_unload_reserved_bytes": 0,
+                            # Post-unload memory has NOT been measured yet during load/warmup.
+                            "post_unload_allocated_bytes": None,
+                            "post_unload_reserved_bytes": None,
                             "measured_at_ns": now_ns(),
-                            "notes": "worker_load_warmup_profile",
+                            "source": "worker_load_warmup",
                         }
                 except Exception:
                     profile_payload = None

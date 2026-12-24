@@ -125,6 +125,10 @@ def test_cuda_production_profile_population_and_consumption() -> None:
         assert float(p["peak_inference_allocated_mib"]) >= float(  # type: ignore[arg-type]
             p["model_load_allocated_mib"]  # type: ignore[arg-type]
         )
+        # Unload has not occurred during load/warmup profiling -> MUST be None, never 0.0.
+        assert p["post_unload_allocated_mib"] is None
+        assert p["post_unload_reserved_mib"] is None
+        assert p["source"] == "worker_load_warmup"
 
         # Run real CUDA inference -> should hit the auto-populated profile!
         req = InferenceRequest(

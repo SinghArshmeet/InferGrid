@@ -254,6 +254,8 @@ class ModelMemoryProfile:
             "peak_inference_allocated_mib": bytes_to_mib(self.peak_inference_allocated_bytes),
             "peak_inference_reserved_mib": bytes_to_mib(self.peak_inference_reserved_bytes),
             "incremental_batch_workspace_mib": bytes_to_mib(self.incremental_batch_workspace_bytes),
+            "post_unload_allocated_mib": bytes_to_mib(self.post_unload_allocated_bytes),
+            "post_unload_reserved_mib": bytes_to_mib(self.post_unload_reserved_bytes),
             "source": self.source,
             "isolated_window": self.isolated_window,
         }

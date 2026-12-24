@@ -631,9 +631,18 @@ class RuntimeManager:
                         prof_raw["incremental_batch_workspace_bytes"]
                     ),
                     post_inference_allocated_bytes=int(prof_raw["post_inference_allocated_bytes"]),
-                    post_unload_allocated_bytes=int(prof_raw["post_unload_allocated_bytes"]),
-                    post_unload_reserved_bytes=int(prof_raw["post_unload_reserved_bytes"]),
+                    post_unload_allocated_bytes=(
+                        int(prof_raw["post_unload_allocated_bytes"])
+                        if prof_raw.get("post_unload_allocated_bytes") is not None
+                        else None
+                    ),
+                    post_unload_reserved_bytes=(
+                        int(prof_raw["post_unload_reserved_bytes"])
+                        if prof_raw.get("post_unload_reserved_bytes") is not None
+                        else None
+                    ),
                     measured_at_ns=int(prof_raw["measured_at_ns"]),
+                    source=str(prof_raw.get("source") or "worker_load_warmup"),
                 )
                 self._memory_profile_store.put(profile)
                 with self._lock:

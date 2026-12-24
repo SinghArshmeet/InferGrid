@@ -9,9 +9,10 @@
 |---|---|---|
 | Atomic pre-dispatch batch reservation & mutual load/workspace accounting | **Confirmed defect → fixed & verified** | [test_phase82_atomicity_and_profiles.py](../../tests/unit/test_phase82_atomicity_and_profiles.py): 2 competing batches, load vs batch, multi-in-flight, pre-dispatch cancel, timeout + late reply, restart |
 | Fresh-but-missing `device_free_bytes=None` handling | **Confirmed defect → fixed & verified** | Conservative `bs=1` cap + coalesced async refresh; tested on missing, failed refresh, stale, and recovery |
-| Production `ModelMemoryProfileStore.put()` population | **Confirmed missing → fixed & CUDA-verified** | Worker profiles CUDA `load()`/`warmup()` after CUDA init; real RTX 4060 `load_model()` populates & `infer()` hits |
-| Real CUDA backend/worker OOM recovery | **CUDA fault-injected & verified** | `torch.OutOfMemoryError` in CUDA `load()` & `_WorkerState.handle_infer()`: structured `OUT_OF_MEMORY`, healthy sibling unaffected, recovery succeeds |
+| Production `ModelMemoryProfileStore.put()` & `post_unload_*` semantics | **Confirmed missing/imprecise → fixed & CUDA-verified** | Worker profiles CUDA `load()`/`warmup()` after CUDA init; `post_unload_*` explicitly `None` (unmeasured, distinct from measured `0`); `bs>1` misses fall back conservatively |
+| Real CUDA backend/worker OOM recovery | **Fault-injected (no physical GPU exhaustion)** | `torch.OutOfMemoryError` in CUDA `load()` & `_WorkerState.handle_infer()`: structured `OUT_OF_MEMORY`, healthy sibling unaffected, recovery succeeds |
 | Sustained 30s paired CUDA FP32 workloads (`> 5000 ms` TTL) | **Experimentally validated (RTX 4060)** | Reactive BEFORE: `+25.38%` / `+34.98%`; Proactive AFTER (`0.75×` TTL): `+2.50%` (`resnet18`) / `-0.89%` (`resnet50`), `0` errors, `0 B` drift/leak |
+| Post-unload fields during `load()`/`warmup()` profiling | **Unavailable measurements (`None`)** | Unload has not occurred during load/warmup; explicitly serialized as `None`/`null` rather than `0` or baseline copy |
 
 | Capability | Status | Evidence |
 |---|---|---|
