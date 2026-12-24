@@ -89,11 +89,16 @@ def test_backend_factory_and_abc_compliance() -> None:
     backend.unload()
     assert backend.health_check() is False
 
-    # Unimplemented extension points raise explicit UNSUPPORTED_BACKEND (no fake stubs).
-    with pytest.raises(EngineError) as exc_onnx:
-        create_backend(BackendType.ONNXRUNTIME)
-    assert exc_onnx.value.code is EngineErrorCode.UNSUPPORTED_BACKEND
+    # ONNX Runtime backend is registered and ABC-compliant as of Phase 9.
+    assert BackendType.ONNXRUNTIME in supported_backends()
+    ort_backend = create_backend(BackendType.ONNXRUNTIME)
+    assert isinstance(ort_backend, InferenceBackend)
+    assert ort_backend.name == "onnxruntime"
+    assert ort_backend.is_loaded is False
+    ort_backend.unload()
+    assert ort_backend.health_check() is False
 
+    # Unimplemented extension points raise explicit UNSUPPORTED_BACKEND (no fake stubs).
     with pytest.raises(EngineError) as exc_trt:
         create_backend(BackendType.TENSORRT)
     assert exc_trt.value.code is EngineErrorCode.UNSUPPORTED_BACKEND
