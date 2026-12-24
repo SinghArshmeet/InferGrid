@@ -12,7 +12,10 @@ from engine.contracts.configuration import (
     ModelSpec,
     PrecisionKind,
 )
-from engine.runtime.precision import ArtifactBatchValidationSnapshot
+from engine.runtime.precision import (
+    ArtifactBatchValidationSnapshot,
+    format_execution_config_signature,
+)
 
 from backend.registry.contracts import (
     ArtifactFormat,
@@ -27,20 +30,37 @@ from backend.registry.provenance import build_engine_model_spec, match_validatio
 from backend.registry.service import ModelRegistryService
 from backend.storage.base import ArtifactStore
 
+_EXECUTABLE_FORMATS: frozenset[ArtifactFormat] = frozenset(
+    {ArtifactFormat.PYTORCH_STATE_DICT, ArtifactFormat.ONNX}
+)
+
+
+def backend_for_artifact_format(artifact_format: ArtifactFormat) -> BackendType:
+    """Map a registered artifact format to its execution backend type."""
+    if artifact_format is ArtifactFormat.ONNX:
+        return BackendType.ONNXRUNTIME
+    if artifact_format is ArtifactFormat.PYTORCH_STATE_DICT:
+        return BackendType.PYTORCH
+    raise RegistryError(
+        RegistryErrorCode.INVALID_INPUT,
+        f"Artifact format '{artifact_format.value}' has no executable backend.",
+    )
+
 
 def select_deterministic_artifact(
     artifacts: list[ArtifactRecord],
     *,
     model: ModelRecord,
     version: ModelVersionRecord,
-    artifact_format: ArtifactFormat = ArtifactFormat.PYTORCH_STATE_DICT,
+    artifact_format: ArtifactFormat | None = ArtifactFormat.PYTORCH_STATE_DICT,
     artifact_id: UUID | None = None,
     artifact_sha256: str | None = None,
 ) -> ArtifactRecord:
     """Select exactly one compatible artifact deterministically or reject ambiguity.
 
     Rules:
-    - Only artifacts belonging to ``version.id`` with matching ``artifact_format`` qualify.
+    - Only artifacts belonging to ``version.id`` with matching ``artifact_format``
+      (or any executable format when ``artifact_format is None``) qualify.
     - If ``artifact_id`` is provided, match strictly by immutable UUID (and digest if given).
     - Else if ``artifact_sha256`` is provided, match strictly by digest; reject 0 or >1 matches.
     - Else allow automatic selection strictly when exactly ONE compatible artifact exists.
@@ -49,13 +69,18 @@ def select_deterministic_artifact(
     candidates = [
         a
         for a in artifacts
-        if a.model_version_id == version.id and a.artifact_format is artifact_format
+        if a.model_version_id == version.id
+        and (
+            a.artifact_format is artifact_format
+            if artifact_format is not None
+            else a.artifact_format in _EXECUTABLE_FORMATS
+        )
     ]
     if not candidates:
+        fmt_desc = artifact_format.value if artifact_format is not None else "executable"
         raise RegistryError(
             RegistryErrorCode.ARTIFACT_MISSING,
-            f"No {artifact_format.value} artifact registered for "
-            f"'{model.normalized_name}:{version.version}'.",
+            f"No {fmt_desc} artifact registered for '{model.normalized_name}:{version.version}'.",
         )
 
     expected_sha = artifact_sha256.strip().lower() if artifact_sha256 is not None else None
@@ -94,10 +119,11 @@ def select_deterministic_artifact(
 
     if len(candidates) > 1:
         ids = ", ".join(str(a.id) for a in sorted(candidates, key=lambda x: str(x.id)))
+        fmt_desc = artifact_format.value if artifact_format is not None else "executable"
         raise RegistryError(
             RegistryErrorCode.INVALID_INPUT,
             f"Ambiguous artifact selection: {len(candidates)} compatible "
-            f"{artifact_format.value} artifacts exist for "
+            f"{fmt_desc} artifacts exist for "
             f"'{model.normalized_name}:{version.version}' ({ids}). "
             "Specify explicit artifact_id or artifact_sha256.",
         )
@@ -187,8 +213,13 @@ async def resolve_verified_model_spec(
     warmup_iterations: int = 1,
     artifact_id: UUID | None = None,
     artifact_sha256: str | None = None,
+    artifact_format: ArtifactFormat | None = None,
     instance_id: str | None = None,
     require_hardware_identity: bool | None = None,
+    allow_tf32: bool = False,
+    onnx_graph_opt_level: str = "all",
+    onnx_enable_io_binding: bool = False,
+    onnx_cudnn_conv_algo_search: str = "EXHAUSTIVE",
 ) -> tuple[ModelSpec, ArtifactRecord]:
     """Deterministically resolve, verify, and translate a registered artifact into ``ModelSpec``.
 
@@ -199,10 +230,11 @@ async def resolve_verified_model_spec(
         artifacts,
         model=model,
         version=version,
-        artifact_format=ArtifactFormat.PYTORCH_STATE_DICT,
+        artifact_format=artifact_format,
         artifact_id=artifact_id,
         artifact_sha256=artifact_sha256,
     )
+    resolved_backend = backend_for_artifact_format(artifact.artifact_format)
 
     if not store.exists(artifact.storage_key):
         raise RegistryError(
@@ -232,11 +264,20 @@ async def resolve_verified_model_spec(
         ev_list = await registry.list_validation_records_for_version(version.id)
         in_shape = tuple(int(d) for d in version.input_schema["shape"])
         in_dtype = str(version.input_schema.get("dtype", "float32"))
-        sig = f"({','.join(str(d) for d in in_shape)}):{in_dtype}"
+        base_sig = f"({','.join(str(d) for d in in_shape)}):{in_dtype}"
+        sig = format_execution_config_signature(
+            input_signature=base_sig,
+            backend=resolved_backend.value,
+            device_type=device.value,
+            allow_tf32=allow_tf32,
+            onnx_graph_opt_level=onnx_graph_opt_level,
+            onnx_enable_io_binding=onnx_enable_io_binding,
+            onnx_cudnn_conv_algo_search=onnx_cudnn_conv_algo_search,
+        )
         evidence = match_validation_evidence(
             ev_list,
             artifact=artifact,
-            backend=BackendType.PYTORCH.value,
+            backend=resolved_backend.value,
             backend_version=backend_version,
             device_type=device.value,
             device_hardware_identity=device_hardware_identity,
@@ -250,7 +291,7 @@ async def resolve_verified_model_spec(
             model=model,
             version=version,
             artifact=artifact,
-            backend=BackendType.PYTORCH.value,
+            backend=resolved_backend.value,
             backend_version=backend_version,
             device_type=device.value,
             device_hardware_identity=device_hardware_identity,
@@ -265,7 +306,7 @@ async def resolve_verified_model_spec(
         version=version,
         artifact=artifact,
         evidence=evidence,
-        backend=BackendType.PYTORCH,
+        backend=resolved_backend,
         device=device,
         precision=precision,
         execution_mode=(
@@ -275,6 +316,10 @@ async def resolve_verified_model_spec(
         warmup_iterations=warmup_iterations,
         artifact_path=str(resolved_path),
         instance_id=instance_id,
+        allow_tf32=allow_tf32,
+        onnx_graph_opt_level=onnx_graph_opt_level,
+        onnx_enable_io_binding=onnx_enable_io_binding,
+        onnx_cudnn_conv_algo_search=onnx_cudnn_conv_algo_search,
     )
     if snapshot is not None:
         spec = replace(spec, validation_snapshot=snapshot)

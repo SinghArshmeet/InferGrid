@@ -263,6 +263,34 @@ class ArtifactBatchValidationSnapshot:
         return True, ""
 
 
+def format_execution_config_signature(
+    *,
+    input_signature: str,
+    backend: str,
+    device_type: str,
+    allow_tf32: bool = False,
+    onnx_graph_opt_level: str = "all",
+    onnx_enable_io_binding: bool = False,
+    onnx_cudnn_conv_algo_search: str = "EXHAUSTIVE",
+) -> str:
+    """Build deterministic validation-evidence signature binding output-affecting settings.
+
+    Preserves ``input_signature`` unchanged for PyTorch so existing PyTorch
+    validation evidence remains 100% valid. For ONNX Runtime, appends canonical
+    execution-configuration keys so DEFAULT passing evidence can never authorize
+    EXHAUSTIVE/HEURISTIC runs (and legacy ORT evidence lacking config identity
+    fails closed).
+    """
+    if backend != "onnxruntime":
+        return input_signature
+    base = f"{input_signature}|tf32={int(bool(allow_tf32))}|opt={onnx_graph_opt_level}"
+    if device_type == DeviceKind.CUDA.value:
+        return (
+            f"{base}|algo={onnx_cudnn_conv_algo_search}|iobind={int(bool(onnx_enable_io_binding))}"
+        )
+    return base
+
+
 def enforce_artifact_batch_eligibility(
     *,
     snapshot: ArtifactBatchValidationSnapshot | None,
@@ -274,6 +302,8 @@ def enforce_artifact_batch_eligibility(
     precision: PrecisionKind,
     batch_size: int,
     execution_mode: ExecutionMode,
+    expected_input_signature: str | None = None,
+    expected_backend: str | None = None,
 ) -> None:
     """Enforce artifact-specific batch eligibility without inheriting historical records.
 
@@ -301,10 +331,20 @@ def enforce_artifact_batch_eligibility(
             or snapshot.artifact_sha256.lower() != artifact_sha256.lower()
             or snapshot.device_type != device.value
             or snapshot.precision != precision.value
+            or (expected_backend is not None and snapshot.backend != expected_backend)
         ):
             raise EngineError(
                 EngineErrorCode.PRECISION_NOT_VALIDATED,
                 "Validation snapshot provenance does not match the loaded artifact.",
+            )
+        if expected_input_signature is not None and (
+            snapshot.input_signature != expected_input_signature
+        ):
+            raise EngineError(
+                EngineErrorCode.PRECISION_NOT_VALIDATED,
+                "Validation snapshot execution-configuration signature "
+                f"'{snapshot.input_signature}' does not match requested "
+                f"'{expected_input_signature}'.",
             )
         allowed, reason = snapshot.is_batch_allowed(batch_size)
         if not allowed:

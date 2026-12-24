@@ -13,11 +13,15 @@ from backend.core.config import StartupModelConfig
 from backend.core.logging import get_logger
 from backend.database.repositories.registry_repo import SqlAlchemyRegistryRepository
 from backend.database.session import session_scope
-from backend.registry.contracts import VersionStatus
+from backend.registry.contracts import ArtifactFormat, VersionStatus
 from backend.registry.exceptions import RegistryError, RegistryErrorCode
 from backend.registry.service import ModelRegistryService
 from backend.services.inference import InferenceGatewayService, LoadedModelProvenance
-from backend.services.registry_adapter import resolve_verified_model_spec
+from backend.services.registry_adapter import (
+    backend_for_artifact_format,
+    resolve_verified_model_spec,
+    select_deterministic_artifact,
+)
 from backend.storage.base import ArtifactStore
 
 logger = get_logger(__name__)
@@ -32,6 +36,19 @@ def _detect_torch_version() -> str:
         raise RuntimeError(
             "PyTorch is required to load startup models when inference is enabled."
         ) from exc
+
+
+def _detect_backend_version(artifact_format: ArtifactFormat) -> str:
+    if artifact_format is ArtifactFormat.ONNX:
+        try:
+            import onnxruntime as ort
+
+            return str(ort.__version__)
+        except ImportError as exc:
+            raise RuntimeError(
+                "onnxruntime is required to load ONNX startup models when inference is enabled."
+            ) from exc
+    return _detect_torch_version()
 
 
 async def load_startup_models(
@@ -51,7 +68,6 @@ async def load_startup_models(
     if not configs:
         return []
 
-    torch_version = _detect_torch_version()
     loaded: list[LoadedModelProvenance] = []
 
     for cfg in configs:
@@ -89,12 +105,23 @@ async def load_startup_models(
 
             device = DeviceKind(cfg.device)
             precision = PrecisionKind(cfg.precision)
+            artifacts = await registry.list_artifacts_for_version(version.id)
+            chosen_artifact = select_deterministic_artifact(
+                artifacts,
+                model=model,
+                version=version,
+                artifact_format=None,
+                artifact_id=parsed_artifact_id,
+                artifact_sha256=cfg.artifact_sha256,
+            )
+            backend_version = _detect_backend_version(chosen_artifact.artifact_format)
+            backend_type = backend_for_artifact_format(chosen_artifact.artifact_format)
             spec, artifact = await resolve_verified_model_spec(
                 registry=registry,
                 store=store,
                 model=model,
                 version=version,
-                backend_version=torch_version,
+                backend_version=backend_version,
                 device=device,
                 precision=precision,
                 device_hardware_identity=cfg.device_hardware_identity,
@@ -102,8 +129,8 @@ async def load_startup_models(
                 require_validation_evidence=cfg.require_validation_evidence,
                 max_batch_size=cfg.max_batch_size,
                 warmup_iterations=cfg.warmup_iterations,
-                artifact_id=parsed_artifact_id,
-                artifact_sha256=cfg.artifact_sha256,
+                artifact_id=chosen_artifact.id,
+                artifact_sha256=chosen_artifact.sha256_digest,
             )
 
         # DB session is now closed before worker load & GPU warm-up.
@@ -124,6 +151,7 @@ async def load_startup_models(
             device=device.value,
             precision=precision.value,
             validation_snapshot=spec.validation_snapshot,
+            backend=backend_type.value,
         )
         gateway.register_loaded_provenance(prov)
         loaded.append(prov)

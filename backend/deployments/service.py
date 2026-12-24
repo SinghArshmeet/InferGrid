@@ -162,6 +162,9 @@ class DeploymentService:
                 artifact_id=artifact_id,
                 artifact_sha256=artifact_sha256,
             )
+            from backend.services.registry_adapter import backend_for_artifact_format
+
+            backend_type = backend_for_artifact_format(artifact.artifact_format)
             runtime_key = f"{model.normalized_name}:{ver_rec.version}#{dep_id}"
             dep_repo = DeploymentRepository(session)
             dep = await dep_repo.create_deployment(
@@ -170,7 +173,7 @@ class DeploymentService:
                 model_version_id=ver_rec.id,
                 artifact_id=artifact.id,
                 artifact_sha256=artifact.sha256_digest,
-                backend="pytorch",
+                backend=backend_type.value,
                 backend_version="pending",
                 device_type=dev.value,
                 device_identity="",

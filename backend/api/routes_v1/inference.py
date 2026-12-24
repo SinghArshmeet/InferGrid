@@ -18,7 +18,10 @@ from uuid import UUID, uuid4
 from engine.contracts.configuration import DeviceKind, ExecutionMode, PrecisionKind, TensorDType
 from engine.contracts.responses import InferenceResponse
 from engine.runtime.exceptions import EngineError, EngineErrorCode
-from engine.runtime.precision import enforce_artifact_batch_eligibility
+from engine.runtime.precision import (
+    enforce_artifact_batch_eligibility,
+    format_execution_config_signature,
+)
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
 from backend.api.binary_protocol import (
@@ -49,10 +52,10 @@ from backend.core.logging import get_request_id
 from backend.database.repositories.deployment_repo import DeploymentRepository
 from backend.database.repositories.registry_repo import SqlAlchemyRegistryRepository
 from backend.database.session import session_scope
-from backend.deployments.contracts import DeploymentState
+from backend.deployments.contracts import DeploymentConfig, DeploymentState
 from backend.deployments.exceptions import DeploymentError, DeploymentErrorCode
 from backend.deployments.routing import DeploymentRouter, ExecutionLease
-from backend.registry.contracts import ArtifactFormat, VersionStatus
+from backend.registry.contracts import VersionStatus
 from backend.registry.exceptions import RegistryError
 from backend.registry.service import ModelRegistryService
 from backend.services.inference import InferenceGatewayService, LoadedModelProvenance
@@ -115,6 +118,8 @@ async def _execute_admitted_inference(
     resolved_deployment_id: UUID | None = None
     resolved_instance_id: str | None = None
     live_snapshot = None
+    expected_exec_sig: str | None = None
+    expected_backend: str | None = None
 
     # Short-lived read-only DB check: closed BEFORE GPU/worker inference executes.
     async with session_scope(factory) as session:
@@ -221,7 +226,7 @@ async def _execute_admitted_inference(
                 artifacts,
                 model=model,
                 version=version,
-                artifact_format=ArtifactFormat.PYTORCH_STATE_DICT,
+                artifact_format=None,
                 artifact_id=(
                     artifact_id_selector
                     if artifact_id_selector is not None
@@ -240,7 +245,19 @@ async def _execute_admitted_inference(
             ev_list = await registry.list_validation_records_for_version(version.id)
             in_shape = tuple(int(d) for d in version.input_schema["shape"])
             in_dtype = str(version.input_schema.get("dtype", "float32"))
-            sig = f"({','.join(str(d) for d in in_shape)}):{in_dtype}"
+            base_sig = f"({','.join(str(d) for d in in_shape)}):{in_dtype}"
+            dep_cfg = DeploymentConfig.from_dict(selected_dep.deployment_config)
+            sig = format_execution_config_signature(
+                input_signature=base_sig,
+                backend=selected_dep.backend,
+                device_type=selected_dep.device_type,
+                allow_tf32=dep_cfg.allow_tf32,
+                onnx_graph_opt_level=dep_cfg.onnx_graph_opt_level,
+                onnx_enable_io_binding=dep_cfg.onnx_enable_io_binding,
+                onnx_cudnn_conv_algo_search=dep_cfg.onnx_cudnn_conv_algo_search,
+            )
+            expected_exec_sig = sig
+            expected_backend = selected_dep.backend
             live_snapshot = build_artifact_validation_snapshot(
                 ev_list,
                 model=model,
@@ -311,6 +328,8 @@ async def _execute_admitted_inference(
             precision=effective_precision,
             batch_size=shape_tuple[0],
             execution_mode=ExecutionMode.STANDARD,
+            expected_input_signature=expected_exec_sig,
+            expected_backend=expected_backend,
         )
     except EngineError as exc:
         http_status = _ENGINE_ERROR_HTTP_MAP.get(exc.code, status.HTTP_409_CONFLICT)

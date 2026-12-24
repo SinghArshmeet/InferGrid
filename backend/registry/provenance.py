@@ -151,6 +151,10 @@ def build_engine_model_spec(
     warmup_iterations: int = 2,
     artifact_path: str | None = None,
     instance_id: str | None = None,
+    allow_tf32: bool = False,
+    onnx_graph_opt_level: str = "all",
+    onnx_enable_io_binding: bool = False,
+    onnx_cudnn_conv_algo_search: str = "EXHAUSTIVE",
 ) -> ModelSpec:
     """Validate ownership + provenance and construct an engine ``ModelSpec``."""
     if version.model_id != model.id:
@@ -192,10 +196,14 @@ def build_engine_model_spec(
             precision=PrecisionPolicy(
                 requested=precision,
                 execution_mode=execution_mode,
+                allow_tf32=allow_tf32,
             ),
             warmup_iterations=warmup_iterations,
             use_pretrained=False,
             artifact_path=artifact_path,
             artifact_sha256=artifact.sha256_digest if artifact_path is not None else None,
+            onnx_graph_opt_level=onnx_graph_opt_level,
+            onnx_enable_io_binding=onnx_enable_io_binding,
+            onnx_cudnn_conv_algo_search=onnx_cudnn_conv_algo_search,
         ),
     )
