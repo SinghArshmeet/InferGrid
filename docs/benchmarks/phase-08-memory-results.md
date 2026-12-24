@@ -83,3 +83,50 @@ Zero live tensor growth and zero caching allocator growth across 20 full cycles.
 | `True` | 16 | 410.57 | 31.34 | 74.10 | 74.74 | 25.2 | 1.00 | `7.15e-07` |
 
 Overhead remained modest (`5.4%` throughput delta at `c=16`, `1.17 ms` P50 delta) with zero synchronous telemetry IPC on candidate batches and `100.0%` Top-1 agreement.
+
+## Phase 8.1 Revalidation — Independent Profile Accuracy & 5× Paired Overhead
+
+- **Raw data (gitignored):** `benchmarks/results/phase-08/phase81_revalidation.json`
+- **Script:** [bench_phase81_revalidation.py](../../scripts/bench_phase81_revalidation.py)
+
+### Independent Profile Pass (Seed `42`) vs Validation Pass (Fresh Worker, Seed `1337`)
+
+*Phase 2.5 exclusion preserved: ResNet-50 CUDA FP16 batch size 32 is excluded.*
+
+- **Evaluated configurations:** `19`
+- **Raw underestimation count (before safety margin):** `0 / 19`
+- **Safety-adjusted (`1.25×`) underestimation count:** `0 / 19`
+- **Mean / Max raw APE (predicted vs observed peak allocated):** `0.000%` / `0.000%`
+
+| Arch | Prec | BS | Raw Pred (MiB) | Obs Peak Alloc (MiB) | Obs Peak Res (MiB) | Device Free Delta (MiB) | Safety-Adj 1.25× (MiB) | Raw APE |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| resnet18 | fp16 | 1 | 28.46 | 28.46 | 46.00 | 76.00 | 35.57 | 0.000% |
+| resnet18 | fp16 | 4 | 38.62 | 38.62 | 46.00 | 76.00 | 48.27 | 0.000% |
+| resnet18 | fp16 | 8 | 53.76 | 53.76 | 62.00 | 92.00 | 67.20 | 0.000% |
+| resnet18 | fp16 | 16 | 82.95 | 82.95 | 120.00 | 150.00 | 103.69 | 0.000% |
+| resnet18 | fp16 | 32 | 144.40 | 144.40 | 232.00 | 262.00 | 180.50 | 0.000% |
+| resnet18 | fp32 | 1 | 71.74 | 71.74 | 96.00 | 120.00 | 89.68 | 0.000% |
+| resnet18 | fp32 | 4 | 74.90 | 74.90 | 96.00 | 120.00 | 93.63 | 0.000% |
+| resnet18 | fp32 | 8 | 98.28 | 98.28 | 122.00 | 146.00 | 122.86 | 0.000% |
+| resnet18 | fp32 | 16 | 153.88 | 153.88 | 222.00 | 246.00 | 192.35 | 0.000% |
+| resnet18 | fp32 | 32 | 259.07 | 259.07 | 418.00 | 442.00 | 323.83 | 0.000% |
+| resnet50 | fp16 | 1 | 55.42 | 55.42 | 76.00 | 106.00 | 69.27 | 0.000% |
+| resnet50 | fp16 | 4 | 72.23 | 72.23 | 96.00 | 126.00 | 90.29 | 0.000% |
+| resnet50 | fp16 | 8 | 94.81 | 94.81 | 130.00 | 160.00 | 118.52 | 0.000% |
+| resnet50 | fp16 | 16 | 139.99 | 139.99 | 252.00 | 282.00 | 174.98 | 0.000% |
+| resnet50 | fp32 | 1 | 125.64 | 125.64 | 168.00 | 192.00 | 157.05 | 0.000% |
+| resnet50 | fp32 | 4 | 140.04 | 140.04 | 168.00 | 192.00 | 175.05 | 0.000% |
+| resnet50 | fp32 | 8 | 181.95 | 181.95 | 220.00 | 244.00 | 227.43 | 0.000% |
+| resnet50 | fp32 | 16 | 269.17 | 269.17 | 370.00 | 394.00 | 336.46 | 0.000% |
+| resnet50 | fp32 | 32 | 434.60 | 434.60 | 664.00 | 688.00 | 543.25 | 0.000% |
+
+*Scientific scope note:* `0.000%` APE reflects deterministic fixed-shape CNN allocation across identical software (`PyTorch 2.15.0+cu132`, `CUDA 13.2`) and hardware (`RTX 4060 Laptop GPU`). It does not remove the need for `1.25×` workspace safety margins or `512 MiB` device headroom to absorb caching-allocator rounding (`peak_reserved > peak_allocated`), CUDA runtime context overhead (`device_free_delta > peak_reserved`), fragmentation, or cross-driver changes.
+
+### 5× Alternating Paired Overhead (`c=16`, `N=128`, `OFF/ON`, `ON/OFF`, …)
+
+| Arch | Median OFF (rps) | OFF Min–Max | Median ON (rps) | ON Min–Max | Median Overhead | Median P50 (OFF → ON) | Median P99 (OFF → ON) | Refreshes / Run | Workspace Leak |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| resnet18 | 361.02 | 325.11–370.54 | 356.43 | 331.87–398.22 | `+1.27%` | 29.740 → 32.404 ms | 107.001 → 99.398 ms | `1` | `0 B` |
+| resnet50 | 248.29 | 201.51–265.64 | 254.05 | 232.54–255.11 | `-2.32%` | 52.123 → 51.129 ms | 157.688 → 146.557 ms | `1` | `0 B` |
+
+The 5× alternating paired benchmark indicates the earlier single-shot Exp G delta (`5.4%`) was largely run-to-run variance; steady-state overhead is `+1.27%` on `resnet18` and within noise floor (`-2.32%`) on `resnet50`, with exactly `1` snapshot refresh per run and `0` leaked workspace bytes across all `20` cells.

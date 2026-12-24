@@ -340,6 +340,9 @@ class PyTorchBackend(InferenceBackend):
         except torch.OutOfMemoryError as exc:
             self._oom_count += 1
             self.unload()
+            if cfg.device is DeviceKind.CUDA and torch.cuda.is_available():
+                torch.cuda.synchronize(device)
+                torch.cuda.empty_cache()
             raise EngineError(
                 EngineErrorCode.OUT_OF_MEMORY,
                 "GPU ran out of memory while loading model.",
@@ -385,8 +388,9 @@ class PyTorchBackend(InferenceBackend):
             del dummy
         except torch.OutOfMemoryError as exc:
             self._oom_count += 1
+            is_cuda = self._spec.backend_config.device is DeviceKind.CUDA
             gc.collect()
-            if torch.cuda.is_available():
+            if is_cuda and torch.cuda.is_available():
                 torch.cuda.synchronize(self._device)
                 torch.cuda.empty_cache()
             raise EngineError(

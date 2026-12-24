@@ -80,6 +80,8 @@ class RuntimeManager:
         batching_config: BatchingConfig | None = None,
         memory_config: MemoryManagementConfig | None = None,
         memory_profile_store: ModelMemoryProfileStore | None = None,
+        clock_ns: Callable[[], int] | None = None,
+        refresh_min_interval_ms: float = 250.0,
     ) -> None:
         self._supervisor = WorkerSupervisor(
             max_queue_size=max_queue_size,
@@ -88,6 +90,8 @@ class RuntimeManager:
         self._default_timeout_s = default_timeout_s
         self._counters = RuntimeCounters()
         self._lock = threading.Lock()
+        self._clock_ns: Callable[[], int] = clock_ns if clock_ns is not None else now_ns
+        self._refresh_min_interval_ms = max(0.0, refresh_min_interval_ms)
         self._active_request_ids: set[str] = set()
         self._in_flight_by_key: dict[str, int] = {}
         self._loaded_specs: dict[str, ModelSpec] = {}
@@ -102,10 +106,15 @@ class RuntimeManager:
             else ModelMemoryProfileStore(max_entries=self._memory_config.profile_store_max_entries)
         )
         self._cached_gpu_snapshot: GpuMemorySnapshot | None = None
+        self._backend_version: str = "unknown"
+        self._refresh_in_flight = False
+        self._last_refresh_attempt_ns = 0
+        self._snapshot_refresh_count = 0
         self._oom_events = 0
         self._oom_recovered = 0
         self._oom_unrecovered = 0
         self._oom_retries_attempted = 0
+        self._workspace_reservations: dict[str, int] = {}
         self._active_workspace_bytes = 0
         self._batching_config = batching_config if batching_config is not None else BatchingConfig()
         self._batch_scheduler: DynamicBatchScheduler | None = (
@@ -139,15 +148,79 @@ class RuntimeManager:
         with self._lock:
             return self._last_used_ns.get(runtime_key, 0)
 
+    def _reserve_workspace(self, request_id: str, amount_bytes: int) -> None:
+        if amount_bytes <= 0:
+            return
+        with self._lock:
+            if request_id in self._workspace_reservations:
+                return
+            self._workspace_reservations[request_id] = amount_bytes
+            self._active_workspace_bytes += amount_bytes
+
+    def _release_workspace(self, request_id: str) -> None:
+        with self._lock:
+            removed = self._workspace_reservations.pop(request_id, None)
+            if removed is not None:
+                self._active_workspace_bytes = max(0, self._active_workspace_bytes - removed)
+
+    @property
+    def active_workspace_bytes(self) -> int:
+        with self._lock:
+            return self._active_workspace_bytes
+
+    def schedule_async_snapshot_refresh(self, *, device_index: int = 0) -> bool:
+        """Coalesced, rate-limited background refresh (never blocks caller or loop)."""
+        now = self._clock_ns()
+        with self._lock:
+            if self._refresh_in_flight:
+                return False
+            if (
+                self._last_refresh_attempt_ns > 0
+                and (now - self._last_refresh_attempt_ns) / 1_000_000.0
+                < self._refresh_min_interval_ms
+            ):
+                return False
+            if not self._supervisor.is_alive():
+                return False
+            self._refresh_in_flight = True
+            self._last_refresh_attempt_ns = now
+            target_gen = self._supervisor.generation
+
+        def _bg_refresh() -> None:
+            try:
+                snap = self.get_gpu_memory_snapshot(
+                    device_index=device_index,
+                    refresh=True,
+                    expected_generation=target_gen,
+                    timeout_s=3.0,
+                )
+                _ = snap
+                if self._batch_scheduler is not None:
+                    self._batch_scheduler.notify()
+            except EngineError:
+                pass
+            finally:
+                with self._lock:
+                    self._refresh_in_flight = False
+
+        threading.Thread(
+            target=_bg_refresh,
+            name="infergrid-mem-refresh",
+            daemon=True,
+        ).start()
+        return True
+
     def get_gpu_memory_snapshot(
         self,
         *,
         device_index: int = 0,
         refresh: bool = False,
         probe_cuda: bool = False,
+        expected_generation: int | None = None,
         timeout_s: float = 5.0,
     ) -> GpuMemorySnapshot:
         """Return a bounded cached GPU snapshot or refresh strictly inside the worker."""
+        now = self._clock_ns()
         with self._lock:
             cached = self._cached_gpu_snapshot
             gen = self._supervisor.generation
@@ -155,10 +228,11 @@ class RuntimeManager:
             not refresh
             and cached is not None
             and cached.worker_generation == gen
-            and cached.is_fresh(self._memory_config.snapshot_max_age_ms)
+            and cached.is_fresh(self._memory_config.snapshot_max_age_ms, now_ns=now)
         ):
-            return cached
+            return replace(cached, pending_workspace_reserved_bytes=self.active_workspace_bytes)
         client = self._require_client()
+        captured_gen = expected_generation if expected_generation is not None else gen
         msg = client.call_sync(
             IPCCommand.GET_GPU_MEMORY_SNAPSHOT,
             {"device_index": device_index, "probe_cuda": probe_cuda},
@@ -166,13 +240,23 @@ class RuntimeManager:
         )
         raw = gpu_memory_snapshot_from_dict(msg.header["payload"]["snapshot"])
         with self._lock:
+            cur_gen = self._supervisor.generation
             ws = self._active_workspace_bytes
             snap = replace(
                 raw,
-                worker_generation=self._supervisor.generation,
+                worker_generation=captured_gen,
                 pending_workspace_reserved_bytes=ws,
             )
-            self._cached_gpu_snapshot = snap
+            # Never let a snapshot from an older worker generation overwrite current state.
+            if captured_gen == cur_gen:
+                self._cached_gpu_snapshot = snap
+                self._snapshot_refresh_count += 1
+                return snap
+            if self._cached_gpu_snapshot is not None:
+                return replace(
+                    self._cached_gpu_snapshot,
+                    pending_workspace_reserved_bytes=ws,
+                )
             return snap
 
     def reset_peak_memory(self, *, device_index: int = 0, timeout_s: float = 5.0) -> bool:
@@ -216,6 +300,7 @@ class RuntimeManager:
                 profile_hits=p_hits,
                 profile_misses=p_misses,
                 profile_count=p_count,
+                snapshot_refresh_count=self._snapshot_refresh_count,
             )
 
     def _lookup_profile_for_batch(
@@ -235,7 +320,7 @@ class RuntimeManager:
             architecture=spec.architecture,
             artifact_sha256=compat_key.artifact_sha256,
             backend=compat_key.backend,
-            backend_version="unknown",
+            backend_version=self._backend_version,
             device_type=compat_key.device,
             device_hardware_identity=dev_hw,
             gpu_architecture=dev_hw,
@@ -285,14 +370,31 @@ class RuntimeManager:
                 )
             return True, ""
 
-        if cached is None or not cached.is_fresh(self._memory_config.snapshot_max_age_ms):
-            # Avoid blocking normal batching solely due to cold cache; admission enforces hard cap.
+        now = self._clock_ns()
+        if (
+            cached is None
+            or cached.worker_generation != self._supervisor.generation
+            or not cached.is_fresh(self._memory_config.snapshot_max_age_ms, now_ns=now)
+        ):
+            # Trigger bounded coalesced async refresh; never allow unlimited stale batching.
+            self.schedule_async_snapshot_refresh()
+            if batch_size > 1:
+                return (
+                    False,
+                    "GPU memory snapshot stale or unavailable; "
+                    "capping batch size to 1 pending refresh.",
+                )
             return True, ""
-        if cached.effective_free_bytes is None:
+        if cached.device_free_bytes is None:
             return True, ""
+        # Subtract live in_flight_ws (not cached.pending_workspace_reserved_bytes) to
+        # avoid double-counting workspace reservations captured at snapshot time.
         usable = max(
             0,
-            cached.effective_free_bytes - self._memory_config.gpu_headroom_bytes - in_flight_ws,
+            cached.device_free_bytes
+            - cached.pending_load_reserved_bytes
+            - in_flight_ws
+            - self._memory_config.gpu_headroom_bytes,
         )
         if est_ws > usable:
             return (
@@ -387,7 +489,10 @@ class RuntimeManager:
             self._active_request_ids.clear()
             self._in_flight_by_key.clear()
             self._cached_gpu_snapshot = None
+            self._workspace_reservations.clear()
             self._active_workspace_bytes = 0
+            self._refresh_in_flight = False
+            self._last_refresh_attempt_ns = 0
             self._supervisor.restart()
             self._started = True
 
@@ -404,8 +509,13 @@ class RuntimeManager:
         with self._lock:
             self._started = False
             self._loaded_specs.clear()
+            self._last_used_ns.clear()
             self._active_request_ids.clear()
             self._in_flight_by_key.clear()
+            self._cached_gpu_snapshot = None
+            self._workspace_reservations.clear()
+            self._active_workspace_bytes = 0
+            self._refresh_in_flight = False
             self._supervisor.stop(graceful_timeout_s=graceful_timeout_s)
 
     def load_model(self, spec: ModelSpec, timeout_s: float | None = None) -> ModelStatus:
@@ -524,7 +634,11 @@ class RuntimeManager:
             {"device_index": device_index, "probe_cuda": probe_cuda},
             timeout_s=timeout_s,
         )
-        return hardware_capabilities_from_dict(msg.header["payload"]["capabilities"])
+        caps = hardware_capabilities_from_dict(msg.header["payload"]["capabilities"])
+        if caps.backend_version and caps.backend_version != "unknown":
+            with self._lock:
+                self._backend_version = caps.backend_version
+        return caps
 
     def _prepare_infer(
         self,
@@ -584,6 +698,41 @@ class RuntimeManager:
             self._in_flight_by_key[key] = self._in_flight_by_key.get(key, 0) + 1
             self._last_used_ns[key] = admission_ns
             self._counters.inc_accepted()
+            est_ws = 0
+            if self._memory_config.enabled and (
+                cfg.device is DeviceKind.CUDA
+                or self._memory_config.synthetic_budget_bytes is not None
+            ):
+                dev_hw = (
+                    self._cached_gpu_snapshot.device_name or cfg.device.value
+                    if self._cached_gpu_snapshot is not None and cfg.device is DeviceKind.CUDA
+                    else cfg.device.value
+                )
+                pk = ModelMemoryProfileKey(
+                    architecture=spec.architecture,
+                    artifact_sha256=cfg.artifact_sha256,
+                    backend=cfg.backend.value,
+                    backend_version=self._backend_version,
+                    device_type=cfg.device.value,
+                    device_hardware_identity=dev_hw,
+                    gpu_architecture=dev_hw,
+                    precision=cfg.precision.requested.value,
+                    input_shape=request.tensor.shape,
+                    input_dtype=request.tensor.dtype.value,
+                    batch_size=int(request.tensor.shape[0]),
+                    allow_tf32=cfg.precision.allow_tf32,
+                )
+                prof = self._memory_profile_store.get(pk)
+                est_ws = estimate_incremental_workspace_bytes(
+                    architecture=spec.architecture,
+                    precision=cfg.precision.requested.value,
+                    batch_size=int(request.tensor.shape[0]),
+                    input_tensor_bytes=request.tensor.byte_size,
+                    profile=prof,
+                    safety_multiplier=self._memory_config.workspace_safety_multiplier,
+                )
+        if est_ws > 0:
+            self._reserve_workspace(request.request_id, est_ws)
 
         payload: dict[str, object] = {
             "request_id": request.request_id,
@@ -599,6 +748,7 @@ class RuntimeManager:
         return admission_ns, payload
 
     def _finalize_request_id(self, request_id: str, model_key: str | None = None) -> None:
+        self._release_workspace(request_id)
         with self._lock:
             self._active_request_ids.discard(request_id)
             if model_key is not None:

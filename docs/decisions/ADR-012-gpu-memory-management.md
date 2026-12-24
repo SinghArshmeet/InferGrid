@@ -1,4 +1,4 @@
-# ADR-010: Single-GPU Memory Management, Profiling & Admission
+# ADR-012: Single-GPU Memory Management, Profiling & Admission
 
 - **Status:** Accepted (Phase 8)
 - **Context:** InferGrid serves multiple model architectures (`tiny_conv`, `resnet18`, `resnet50`) on a single 8 GB RTX 4060 Laptop GPU under dynamic batching and persistent deployments. Static VRAM estimates overestimate or underestimate real runtime footprints, and naive telemetry polling inside FastAPI risks creating a second CUDA context or adding IPC overhead per candidate batch.

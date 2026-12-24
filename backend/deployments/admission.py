@@ -99,7 +99,9 @@ def estimate_required_memory_mib(
             )
         override_bytes = mib_to_bytes(override_mib)
         if enforce_floor:
-            min_floor = max(artifact_size_bytes, int(fallback_bytes * 0.5))
+            # Never permit caller-supplied overrides to undercut the conservative
+            # baseline (or the safety-adjusted measured profile when available).
+            min_floor = max(artifact_size_bytes, base_bytes)
             return round(max(override_bytes, min_floor) / BYTES_PER_MIB, 2)
         return float(override_mib)
 

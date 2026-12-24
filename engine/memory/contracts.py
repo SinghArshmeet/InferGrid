@@ -355,3 +355,4 @@ class MemoryManagementMetrics:
     profile_hits: int
     profile_misses: int
     profile_count: int
+    snapshot_refresh_count: int = 0
