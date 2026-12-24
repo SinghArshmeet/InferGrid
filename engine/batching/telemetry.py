@@ -36,6 +36,8 @@ class BatchSchedulerTelemetry:
         self._failed = 0
         self._cancelled = 0
         self._timed_out = 0
+        self._memory_batch_reductions = 0
+        self._memory_batch_rejections = 0
         self._batches_executed = 0
         self._samples_completed = 0
         self._batch_samples_total = 0
@@ -65,6 +67,14 @@ class BatchSchedulerTelemetry:
     def inc_failed(self) -> None:
         with self._lock:
             self._failed += 1
+
+    def inc_memory_batch_reduction(self) -> None:
+        with self._lock:
+            self._memory_batch_reductions += 1
+
+    def inc_memory_batch_rejection(self) -> None:
+        with self._lock:
+            self._memory_batch_rejections += 1
 
     def record_completed_request(
         self,
@@ -154,4 +164,6 @@ class BatchSchedulerTelemetry:
                 max_queue_requests=self._config.max_queue_requests,
                 max_queue_tensor_bytes=self._config.max_queue_tensor_bytes,
                 uptime_s=round(uptime_s, 3),
+                memory_batch_reductions=self._memory_batch_reductions,
+                memory_batch_rejections=self._memory_batch_rejections,
             )

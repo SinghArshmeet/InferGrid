@@ -107,6 +107,7 @@ def _build_lifespan(
 
             if settings.inference_enabled and app.state.inference_gateway.runtime is None:
                 from engine.batching.contracts import BatchingConfig
+                from engine.memory.contracts import MemoryManagementConfig, mib_to_bytes
                 from engine.runtime.manager import RuntimeManager
 
                 batch_cfg = BatchingConfig(
@@ -118,7 +119,20 @@ def _build_lifespan(
                     max_queue_tensor_bytes=settings.batching_max_queue_tensor_bytes,
                     max_in_flight_batches=settings.batching_max_in_flight_batches,
                 )
-                rt = RuntimeManager(batching_config=batch_cfg)
+                mem_cfg = MemoryManagementConfig(
+                    enabled=settings.memory_management_enabled,
+                    gpu_headroom_bytes=mib_to_bytes(settings.deployment_gpu_headroom_mib),
+                    cpu_headroom_bytes=mib_to_bytes(settings.deployment_cpu_headroom_mib),
+                    elevated_threshold=settings.memory_elevated_threshold,
+                    high_threshold=settings.memory_high_threshold,
+                    critical_threshold=settings.memory_critical_threshold,
+                    snapshot_max_age_ms=settings.memory_snapshot_max_age_ms,
+                    max_pending_reservations=settings.memory_max_pending_reservations,
+                    eviction_enabled=settings.memory_eviction_enabled,
+                    profile_store_max_entries=settings.memory_profile_store_max_entries,
+                    max_oom_retries=settings.memory_max_oom_retries,
+                )
+                rt = RuntimeManager(batching_config=batch_cfg, memory_config=mem_cfg)
                 rt.start()
                 owned_runtime = rt
                 app.state.inference_gateway = InferenceGatewayService(rt)
@@ -150,11 +164,42 @@ def _build_lifespan(
                     raise RuntimeError(
                         "deployment_manager_enabled requires database_url to be configured."
                     )
+                from engine.memory.contracts import MemoryManagementConfig, mib_to_bytes
+
                 dep_router = DeploymentRouter()
+                adm_mem_cfg = MemoryManagementConfig(
+                    enabled=settings.memory_management_enabled,
+                    gpu_headroom_bytes=mib_to_bytes(settings.deployment_gpu_headroom_mib),
+                    cpu_headroom_bytes=mib_to_bytes(settings.deployment_cpu_headroom_mib),
+                    elevated_threshold=settings.memory_elevated_threshold,
+                    high_threshold=settings.memory_high_threshold,
+                    critical_threshold=settings.memory_critical_threshold,
+                    snapshot_max_age_ms=settings.memory_snapshot_max_age_ms,
+                    max_pending_reservations=settings.memory_max_pending_reservations,
+                    eviction_enabled=settings.memory_eviction_enabled,
+                    profile_store_max_entries=settings.memory_profile_store_max_entries,
+                    max_oom_retries=settings.memory_max_oom_retries,
+                )
+                runtime_obj = app.state.inference_gateway.runtime
+                shared_store = getattr(runtime_obj, "memory_profile_store", None)
+                ws_provider = (
+                    (lambda: int(runtime_obj.active_workspace_bytes))
+                    if runtime_obj is not None and hasattr(runtime_obj, "active_workspace_bytes")
+                    else None
+                )
                 admission = ResourceAdmissionController(
                     gpu_headroom_mib=settings.deployment_gpu_headroom_mib,
                     cpu_headroom_mib=settings.deployment_cpu_headroom_mib,
+                    memory_config=adm_mem_cfg,
+                    profile_store=shared_store,
+                    workspace_bytes_provider=ws_provider,
                 )
+                if runtime_obj is not None and hasattr(
+                    runtime_obj, "set_load_reserved_bytes_provider"
+                ):
+                    runtime_obj.set_load_reserved_bytes_provider(
+                        lambda: int(admission.reserved_gpu_bytes)
+                    )
                 dep_controller = DeploymentController(
                     session_factory=app.state.db_session_factory,
                     store=app.state.artifact_store,

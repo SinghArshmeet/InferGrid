@@ -219,6 +219,18 @@ class RuntimeStatusResponse(BaseModel):
     counters: dict[str, Any]
     memory: dict[str, Any] | None = None
     batch_scheduler: dict[str, Any] | None = None
+    memory_management: dict[str, Any] | None = None
+
+
+class RuntimeMemoryResponse(BaseModel):
+    worker_alive: bool
+    worker_generation: int
+    memory_management_enabled: bool
+    eviction_enabled: bool
+    snapshot: dict[str, Any] | None = None
+    admission_metrics: dict[str, Any] | None = None
+    runtime_metrics: dict[str, Any] | None = None
+    profiles: list[dict[str, Any]] = Field(default_factory=list)
 
 
 # --- Phase 6: Deployment Management Schemas ---

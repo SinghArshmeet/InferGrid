@@ -37,6 +37,9 @@ _STARVATION_SKIP_LIMIT = 4
 BatchExecutorFn = Callable[..., Awaitable[InferenceResponse]]
 SnapshotProviderFn = Callable[[str], ArtifactBatchValidationSnapshot | None]
 WorkerSlotCheckFn = Callable[[], bool]
+MemoryBudgetCheckFn = Callable[[BatchCompatibilityKey, ModelSpec, int, int], tuple[bool, str]]
+MemoryReserveFn = Callable[[BatchCompatibilityKey, ModelSpec, int, int, str], tuple[bool, str]]
+MemoryReleaseFn = Callable[[str], None]
 
 
 def _default_clock_ns() -> int:
@@ -64,6 +67,9 @@ class DynamicBatchScheduler:
         clock_ns: Callable[[], int] | None = None,
         snapshot_provider: SnapshotProviderFn | None = None,
         worker_slot_available: WorkerSlotCheckFn | None = None,
+        memory_budget_check: MemoryBudgetCheckFn | None = None,
+        memory_reserve_fn: MemoryReserveFn | None = None,
+        memory_release_fn: MemoryReleaseFn | None = None,
         max_frame_bytes: int = MAX_FRAME_BYTES,
         has_execution_hook: bool = False,
     ) -> None:
@@ -72,6 +78,9 @@ class DynamicBatchScheduler:
         self._clock_ns = clock_ns if clock_ns is not None else _default_clock_ns
         self._snapshot_provider = snapshot_provider
         self._worker_slot_available = worker_slot_available
+        self._memory_budget_check = memory_budget_check
+        self._memory_reserve_fn = memory_reserve_fn
+        self._memory_release_fn = memory_release_fn
         self._max_frame_bytes = max_frame_bytes
         self._has_execution_hook = has_execution_hook
         self._state_lock = threading.Lock()
@@ -478,6 +487,7 @@ class DynamicBatchScheduler:
         eligible_prefixes: list[tuple[int, int]] = []  # (prefix_len, total_samples)
         stopped_by_cap = False
         stopped_by_ineligibility = False
+        stopped_by_memory = False
 
         for idx, item in enumerate(items_list):
             next_samples = total_samples + item.sample_count
@@ -512,6 +522,30 @@ class DynamicBatchScheduler:
                 stopped_by_ineligibility = True
                 break
 
+            if self._memory_budget_check is not None:
+                mem_ok, mem_reason = self._memory_budget_check(
+                    key, head_spec, next_samples, next_bytes
+                )
+                if not mem_ok:
+                    if idx == 0:
+                        if self._in_flight_batches > 0:
+                            # Wait boundedly for in-flight batch work to release headroom.
+                            return False, 0, "memory_wait", None
+                        self._telemetry.inc_memory_batch_rejection()
+                        return (
+                            False,
+                            0,
+                            "memory_exhausted",
+                            EngineError(
+                                EngineErrorCode.OUT_OF_MEMORY,
+                                mem_reason or "Insufficient GPU memory budget for request.",
+                                retryable=True,
+                            ),
+                        )
+                    stopped_by_memory = True
+                    self._telemetry.inc_memory_batch_reduction()
+                    break
+
             total_samples = next_samples
             total_bytes = next_bytes
             snaps.append(cur_snap)
@@ -532,9 +566,14 @@ class DynamicBatchScheduler:
             ln, _bs = pref_matches[-1]
             return True, ln, "preferred_batch_size", None
 
-        # If next queued item cannot fit due to cap or precision policy, dispatch now.
-        if stopped_by_cap or stopped_by_ineligibility:
-            reason = "precision_split" if stopped_by_ineligibility else "size_cap"
+        # If next queued item cannot fit due to cap, precision, or memory budget, dispatch now.
+        if stopped_by_cap or stopped_by_ineligibility or stopped_by_memory:
+            if stopped_by_memory:
+                reason = "memory_budget_reduction"
+            elif stopped_by_ineligibility:
+                reason = "precision_split"
+            else:
+                reason = "size_cap"
             return True, best_len, reason, None
 
         # Low-latency / deadline expiry check on oldest queued request.
@@ -604,6 +643,21 @@ class DynamicBatchScheduler:
             chosen = after_last[0] if after_last else pool[0]
 
         chosen_idx, chosen_key, prefix_len, reason = chosen
+        q = self._queues[chosen_key]
+        head_spec = q[0].spec
+        total_samples = sum(q[i].sample_count for i in range(prefix_len))
+        total_bytes = sum(q[i].bytes_size for i in range(prefix_len))
+        batch_id = uuid.uuid4().hex
+
+        # Atomically check & reserve batch workspace BEFORE dequeuing or creating task.
+        if self._memory_reserve_fn is not None:
+            ok_res, _res_reason = self._memory_reserve_fn(
+                chosen_key, head_spec, total_samples, total_bytes, batch_id
+            )
+            if not ok_res:
+                self._telemetry.inc_memory_batch_rejection()
+                return None
+
         for _ci, ck, _pl, _rs in ready_candidates:
             if ck == chosen_key:
                 self._skip_counts[ck] = 0
@@ -611,7 +665,6 @@ class DynamicBatchScheduler:
                 self._skip_counts[ck] = self._skip_counts.get(ck, 0) + 1
         self._last_dispatched_idx = chosen_idx
 
-        q = self._queues[chosen_key]
         picked: list[QueuedInferenceRequest] = []
         offsets: list[tuple[int, int]] = []
         cursor = 0
@@ -640,7 +693,7 @@ class DynamicBatchScheduler:
             head_spec = replace(head_spec, validation_snapshot=latest_snap)
 
         batch = ScheduledBatch(
-            batch_id=uuid.uuid4().hex,
+            batch_id=batch_id,
             compat_key=chosen_key,
             items=tuple(picked),
             offsets=tuple(offsets),
@@ -716,14 +769,18 @@ class DynamicBatchScheduler:
                 continue
 
             self._wakeup.clear()
-            # Re-check immediately after clearing wakeup to avoid missed-signal races.
-            if self._select_peek_ready():
+            # Re-check immediately after clearing wakeup to avoid missed-signal races,
+            # unless reservation blocked dispatch (wait for wakeup/deadline instead of spinning).
+            if dispatched_any and self._select_peek_ready():
                 continue
+            wait_timeout = timeout_s
+            if wait_timeout is None and self._queue_order and self._in_flight_batches == 0:
+                wait_timeout = 0.05
             try:
-                if timeout_s is None:
+                if wait_timeout is None:
                     await self._wakeup.wait()
                 else:
-                    await asyncio.wait_for(self._wakeup.wait(), timeout=timeout_s)
+                    await asyncio.wait_for(self._wakeup.wait(), timeout=wait_timeout)
             except TimeoutError:
                 continue
 
@@ -764,6 +821,8 @@ class DynamicBatchScheduler:
                 if fired:
                     return
                 fired = True
+            if self._memory_release_fn is not None:
+                self._memory_release_fn(f"batch-{batch.batch_id}")
             for item in batch.items:
                 item.fire_exec_complete_once()
             if loop is not None and not loop.is_closed():

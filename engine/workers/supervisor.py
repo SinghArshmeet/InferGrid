@@ -31,6 +31,7 @@ class WorkerSupervisor:
         self._process: BaseProcess | None = None
         self._client: WorkerClient | None = None
         self._restart_count = 0
+        self._generation = 0
 
     @property
     def client(self) -> WorkerClient | None:
@@ -43,6 +44,10 @@ class WorkerSupervisor:
     @property
     def restart_count(self) -> int:
         return self._restart_count
+
+    @property
+    def generation(self) -> int:
+        return self._generation
 
     def is_alive(self) -> bool:
         return (
@@ -86,7 +91,8 @@ class WorkerSupervisor:
 
         self._process = proc
         self._client = WorkerClient(parent_conn, max_queue_size=self._max_queue_size)
-        logger.info("worker_started pid=%s", proc.pid)
+        self._generation += 1
+        logger.info("worker_started pid=%s generation=%s", proc.pid, self._generation)
 
     def restart(self) -> None:
         """Explicitly stop the current worker (if any) and spawn a fresh one."""

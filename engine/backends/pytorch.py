@@ -216,6 +216,7 @@ class PyTorchBackend(InferenceBackend):
         self._norm_mean: Any = None
         self._norm_std: Any = None
         self._loaded = False
+        self._oom_count = 0
 
     @property
     def name(self) -> str:
@@ -337,10 +338,15 @@ class PyTorchBackend(InferenceBackend):
             self.unload()
             raise
         except torch.OutOfMemoryError as exc:
+            self._oom_count += 1
             self.unload()
+            if cfg.device is DeviceKind.CUDA and torch.cuda.is_available():
+                torch.cuda.synchronize(device)
+                torch.cuda.empty_cache()
             raise EngineError(
                 EngineErrorCode.OUT_OF_MEMORY,
                 "GPU ran out of memory while loading model.",
+                retryable=True,
             ) from exc
         except Exception as exc:
             self.unload()
@@ -381,9 +387,16 @@ class PyTorchBackend(InferenceBackend):
                 torch.cuda.synchronize(self._device)
             del dummy
         except torch.OutOfMemoryError as exc:
+            self._oom_count += 1
+            is_cuda = self._spec.backend_config.device is DeviceKind.CUDA
+            gc.collect()
+            if is_cuda and torch.cuda.is_available():
+                torch.cuda.synchronize(self._device)
+                torch.cuda.empty_cache()
             raise EngineError(
                 EngineErrorCode.OUT_OF_MEMORY,
                 "GPU ran out of memory during warm-up.",
+                retryable=True,
             ) from exc
         except Exception as exc:
             raise EngineError(
@@ -476,9 +489,16 @@ class PyTorchBackend(InferenceBackend):
         except EngineError:
             raise
         except torch.OutOfMemoryError as exc:
+            self._oom_count += 1
+            # Explicit cache cleanup strictly during OOM recovery (never per normal request).
+            gc.collect()
+            if is_cuda and torch.cuda.is_available():
+                torch.cuda.synchronize(self._device)
+                torch.cuda.empty_cache()
             raise EngineError(
                 EngineErrorCode.OUT_OF_MEMORY,
                 "GPU ran out of memory during inference execution.",
+                retryable=True,
             ) from exc
         except Exception as exc:
             raise EngineError(

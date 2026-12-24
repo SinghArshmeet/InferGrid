@@ -476,7 +476,28 @@ class DeploymentController:
                 except RegistryError as exc:
                     raise _map_registry_error(exc) from exc
 
-            # 4. Serialized resource admission (conservative estimate + safety headroom).
+            # 4. Serialized resource admission with provenance profile (or conservative floor).
+            from engine.memory.contracts import ModelMemoryProfileKey
+
+            in_shape = tuple(
+                dep.max_batch_size if int(d) == -1 else int(d)
+                for d in version.input_schema["shape"]
+            )
+            in_dtype = str(version.input_schema.get("dtype", "float32"))
+            prof_key = ModelMemoryProfileKey(
+                architecture=model.architecture,
+                artifact_sha256=dep.artifact_sha256,
+                backend=dep.backend,
+                backend_version=caps.backend_version,
+                device_type=dep.device_type,
+                device_hardware_identity=verified_hw_id,
+                gpu_architecture=verified_hw_id,
+                precision=dep.precision,
+                input_shape=in_shape,
+                input_dtype=in_dtype,
+                batch_size=dep.max_batch_size,
+                allow_tf32=False,
+            )
             est_mib = estimate_required_memory_mib(
                 architecture=model.architecture,
                 device_type=dep.device_type,
@@ -484,12 +505,17 @@ class DeploymentController:
                 artifact_size_bytes=artifact.size_bytes,
                 max_batch_size=dep.max_batch_size,
                 override_mib=dep_cfg.estimated_vram_mib,
+                profile_store=self._admission.profile_store,
+                profile_key=prof_key,
+                safety_multiplier=self._admission.config.workspace_safety_multiplier,
             )
             admission = await self._admission.admit_and_reserve(
                 device_type=dep.device_type,
                 capabilities=caps,
                 estimated_required_mib=est_mib,
                 require_telemetry=dep_cfg.require_memory_telemetry,
+                worker_generation=int(getattr(self._gateway.runtime, "worker_generation", 0)),
+                owner_id=str(deployment_id),
             )
             reservation_id = admission.reservation_id
 
@@ -531,6 +557,7 @@ class DeploymentController:
                     ) from exc
 
                 loaded_into_worker = True
+                await self._admission.mark_reflected_in_device_free(reservation_id)
                 if status.state is not ModelLifecycleState.READY:
                     raise DeploymentError(
                         DeploymentErrorCode.LOAD_FAILED,

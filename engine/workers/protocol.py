@@ -37,6 +37,7 @@ from engine.contracts.metadata import (
 )
 from engine.contracts.requests import TensorPayload
 from engine.contracts.responses import InferenceTiming, MemoryUsage
+from engine.memory.contracts import GpuMemorySnapshot, MemoryPressureLevel
 from engine.runtime.exceptions import EngineError, EngineErrorCode
 from engine.runtime.precision import ArtifactBatchValidationSnapshot
 
@@ -56,6 +57,8 @@ class IPCCommand(StrEnum):
     INFER = "infer"
     HEALTH_CHECK = "health_check"
     GET_HARDWARE_CAPABILITIES = "get_hardware_capabilities"
+    GET_GPU_MEMORY_SNAPSHOT = "get_gpu_memory_snapshot"
+    RESET_PEAK_MEMORY = "reset_peak_memory"
     SHUTDOWN = "shutdown"
 
 
@@ -332,6 +335,60 @@ def hardware_capabilities_from_dict(data: dict[str, Any]) -> HardwareCapabilitie
         gpu_reserved_mib=data.get("gpu_reserved_mib"),
         cpu_total_mib=data.get("cpu_total_mib"),
         cpu_available_mib=data.get("cpu_available_mib"),
+    )
+
+
+def gpu_memory_snapshot_to_dict(snap: GpuMemorySnapshot) -> dict[str, Any]:
+    return {
+        "device_index": snap.device_index,
+        "device_name": snap.device_name,
+        "device_total_bytes": snap.device_total_bytes,
+        "device_free_bytes": snap.device_free_bytes,
+        "device_used_bytes": snap.device_used_bytes,
+        "allocator_allocated_bytes": snap.allocator_allocated_bytes,
+        "allocator_reserved_bytes": snap.allocator_reserved_bytes,
+        "allocator_peak_allocated_bytes": snap.allocator_peak_allocated_bytes,
+        "allocator_peak_reserved_bytes": snap.allocator_peak_reserved_bytes,
+        "inactive_split_bytes": snap.inactive_split_bytes,
+        "allocation_retries": snap.allocation_retries,
+        "allocator_oom_count": snap.allocator_oom_count,
+        "external_used_bytes": snap.external_used_bytes,
+        "pending_load_reserved_bytes": snap.pending_load_reserved_bytes,
+        "pending_workspace_reserved_bytes": snap.pending_workspace_reserved_bytes,
+        "nvml_available": snap.nvml_available,
+        "cuda_initialized": snap.cuda_initialized,
+        "worker_generation": snap.worker_generation,
+        "monotonic_ns": snap.monotonic_ns,
+        "pressure_level": snap.pressure_level.value,
+        "source": snap.source,
+        "notes": snap.notes,
+    }
+
+
+def gpu_memory_snapshot_from_dict(data: dict[str, Any]) -> GpuMemorySnapshot:
+    return GpuMemorySnapshot(
+        device_index=int(data.get("device_index", 0)),
+        device_name=data.get("device_name"),
+        device_total_bytes=data.get("device_total_bytes"),
+        device_free_bytes=data.get("device_free_bytes"),
+        device_used_bytes=data.get("device_used_bytes"),
+        allocator_allocated_bytes=data.get("allocator_allocated_bytes"),
+        allocator_reserved_bytes=data.get("allocator_reserved_bytes"),
+        allocator_peak_allocated_bytes=data.get("allocator_peak_allocated_bytes"),
+        allocator_peak_reserved_bytes=data.get("allocator_peak_reserved_bytes"),
+        inactive_split_bytes=data.get("inactive_split_bytes"),
+        allocation_retries=data.get("allocation_retries"),
+        allocator_oom_count=data.get("allocator_oom_count"),
+        external_used_bytes=data.get("external_used_bytes"),
+        pending_load_reserved_bytes=int(data.get("pending_load_reserved_bytes", 0)),
+        pending_workspace_reserved_bytes=int(data.get("pending_workspace_reserved_bytes", 0)),
+        nvml_available=bool(data.get("nvml_available", False)),
+        cuda_initialized=bool(data.get("cuda_initialized", False)),
+        worker_generation=int(data.get("worker_generation", 0)),
+        monotonic_ns=int(data.get("monotonic_ns", 0)),
+        pressure_level=MemoryPressureLevel(data.get("pressure_level", "unknown")),
+        source=str(data.get("source", "unavailable")),
+        notes=data.get("notes"),
     )
 
 
