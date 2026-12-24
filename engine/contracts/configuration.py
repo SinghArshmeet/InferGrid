@@ -135,6 +135,8 @@ class BackendConfig:
     seed: int = 42
     artifact_path: str | None = None
     artifact_sha256: str | None = None
+    onnx_graph_opt_level: str = "all"
+    onnx_enable_io_binding: bool = False
 
     def __post_init__(self) -> None:
         if self.device_index < 0:
@@ -143,6 +145,11 @@ class BackendConfig:
             raise ValueError("warmup_iterations must be non-negative")
         if self.cpu_threads is not None and self.cpu_threads <= 0:
             raise ValueError("cpu_threads must be positive when specified")
+        if self.onnx_graph_opt_level not in {"disabled", "basic", "extended", "all"}:
+            raise ValueError(
+                f"invalid onnx_graph_opt_level '{self.onnx_graph_opt_level}'; "
+                "use disabled|basic|extended|all"
+            )
         if self.artifact_sha256 is not None:
             digest = self.artifact_sha256.strip().lower()
             if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):

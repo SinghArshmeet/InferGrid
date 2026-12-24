@@ -17,8 +17,15 @@ def _make_pytorch_backend() -> InferenceBackend:
     return PyTorchBackend()
 
 
+def _make_onnxruntime_backend() -> InferenceBackend:
+    from engine.backends.onnxruntime import ONNXRuntimeBackend
+
+    return ONNXRuntimeBackend()
+
+
 _BACKEND_REGISTRY: dict[BackendType, BackendConstructor] = {
     BackendType.PYTORCH: _make_pytorch_backend,
+    BackendType.ONNXRUNTIME: _make_onnxruntime_backend,
 }
 
 

@@ -14,7 +14,7 @@ from typing import Any
 from engine.backends.base import read_process_rss_mib
 from engine.backends.factory import create_backend
 from engine.contracts.backend import InferenceBackend
-from engine.contracts.configuration import DeviceKind, ExecutionMode, ModelSpec
+from engine.contracts.configuration import BackendType, DeviceKind, ExecutionMode, ModelSpec
 from engine.contracts.metadata import HardwareCapabilities, ModelLifecycleState, ModelStatus
 from engine.contracts.responses import MemoryUsage
 from engine.memory.telemetry import collect_cuda_memory_snapshot
@@ -198,7 +198,13 @@ class _WorkerState:
             self.slots[key] = slot
 
         is_cuda = spec.backend_config.device is DeviceKind.CUDA
-        can_profile = is_cuda and not any(s.in_flight_requests > 0 for s in self.slots.values())
+        # Only profile PyTorch CUDA allocations via torch.cuda; ONNX Runtime uses a separate
+        # BFC arena that PyTorch's caching allocator cannot observe.
+        can_profile = (
+            is_cuda
+            and spec.backend_config.backend is BackendType.PYTORCH
+            and not any(s.in_flight_requests > 0 for s in self.slots.values())
+        )
         profile_payload: dict[str, Any] | None = None
         base_alloc: int | None = None
         load_alloc: int | None = None

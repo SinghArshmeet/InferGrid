@@ -28,7 +28,6 @@ from backend.deployments.contracts import (
 from backend.deployments.exceptions import DeploymentError, DeploymentErrorCode
 from backend.deployments.routing import DeploymentRouter
 from backend.registry.contracts import (
-    ArtifactFormat,
     ArtifactRecord,
     ModelRecord,
     ModelVersionRecord,
@@ -1181,7 +1180,7 @@ class DeploymentController:
                 artifacts,
                 model=model,
                 version=version,
-                artifact_format=ArtifactFormat.PYTORCH_STATE_DICT,
+                artifact_format=None,
                 artifact_id=artifact_id,
                 artifact_sha256=artifact_sha256,
             )
