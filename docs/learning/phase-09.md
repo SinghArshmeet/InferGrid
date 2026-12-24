@@ -18,3 +18,7 @@
     - **PyTorch:** Best for research, training, eager debugging, dynamic Python control flow.
     - **ONNX Runtime:** Best portable C++ deployment engine (CPU + multi-vendor GPU, great `bs=1` & CPU speedups, fast export).
     - **TensorRT:** NVIDIA-specific ahead-of-time kernel auto-tuner and aggressive FP16/INT8/layer-fusion compiler (Phase 10+ candidate) offering peak NVIDIA GPU throughput at the cost of slower engine builds and hardware-specific binaries.
+13. **Three Extra Systems Lessons From Phase 9.1 Validation:**
+    - **Library kernel plans matter for numerical parity:** `cudnn_conv_algo_search="EXHAUSTIVE"`/`"HEURISTIC"` with `use_tf32=0` hit cuDNN 9.26 plan errors specifically on `resnet50` `BS=1, 2` (`maxAbs=2.59e-4 / 2.69e-4`). Switching to `"DEFAULT"` passed all `BS=1..32` (`<= 3.82e-6`) at the cost of ~9–64% slower fallback Conv kernels.
+    - **Static memory-pattern arenas trade VRAM for planning speed:** ORT's `enable_mem_pattern=1` accounted for **`+344 MiB`** on `resnet50 BS=32` (`2652.3` vs `2308.3 MiB` with `enable_mem_pattern=0`, vs PyTorch `2366.3 MiB`).
+    - **End-to-end HTTP bottlenecks mask runtime speedups:** Under live PG16 + Redis7, SQLAlchemy's default connection pool (`5 + 10`) saturated at `c=8..64`, pinning all three deployed models to `~50–55 rps` (`dbP95: 0.014 → 762.5 ms`) even though the runtime executes at `315–568 rps`.

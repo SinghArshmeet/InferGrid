@@ -425,3 +425,398 @@ def test_onnxruntime_evaluation_adapter_cpu_roundtrip(tmp_path: Path) -> None:
         assert res.model_only_ms >= 0.0
     finally:
         adapter.unload()
+
+
+def test_onnx_cudnn_conv_algo_search_config_validation_and_ipc(tmp_path: Path) -> None:
+    from engine.workers.protocol import model_spec_from_dict, model_spec_to_dict
+
+    onnx_path = tmp_path / "dummy.onnx"
+    onnx_path.write_bytes(b"placeholder")
+    default_spec = _tiny_onnx_spec(onnx_path)
+    assert default_spec.backend_config.onnx_cudnn_conv_algo_search == "EXHAUSTIVE"
+
+    for valid in ("EXHAUSTIVE", "HEURISTIC", "DEFAULT"):
+        cfg = BackendConfig(
+            backend=BackendType.ONNXRUNTIME,
+            device=DeviceKind.CUDA,
+            onnx_cudnn_conv_algo_search=valid,
+        )
+        assert cfg.onnx_cudnn_conv_algo_search == valid
+
+    with pytest.raises(ValueError, match="onnx_cudnn_conv_algo_search"):
+        BackendConfig(
+            backend=BackendType.ONNXRUNTIME,
+            device=DeviceKind.CUDA,
+            onnx_cudnn_conv_algo_search="INVALID_ALGO",
+        )
+
+    # Round-trip via IPC JSON codec + backward compatibility when field is absent.
+    spec_def = ModelSpec(
+        identity=default_spec.identity,
+        architecture=default_spec.architecture,
+        input_spec=default_spec.input_spec,
+        output_spec=default_spec.output_spec,
+        backend_config=BackendConfig(
+            backend=BackendType.ONNXRUNTIME,
+            device=DeviceKind.CUDA,
+            precision=PrecisionPolicy(
+                requested=PrecisionKind.FP32,
+                execution_mode=ExecutionMode.EXPERIMENTAL,
+            ),
+            artifact_path=str(onnx_path),
+            onnx_cudnn_conv_algo_search="DEFAULT",
+        ),
+    )
+    wire = model_spec_to_dict(spec_def)
+    assert wire["backend_config"]["onnx_cudnn_conv_algo_search"] == "DEFAULT"
+    restored = model_spec_from_dict(wire)
+    assert restored.backend_config.onnx_cudnn_conv_algo_search == "DEFAULT"
+    del wire["backend_config"]["onnx_cudnn_conv_algo_search"]
+    restored_compat = model_spec_from_dict(wire)
+    assert restored_compat.backend_config.onnx_cudnn_conv_algo_search == "EXHAUSTIVE"
+
+
+def test_worker_capabilities_backend_aware_no_pytorch_alloc_attribution() -> None:
+    from engine.workers.process import _WorkerState
+
+    state = _WorkerState()
+    ort_caps = state.handle_get_hardware_capabilities(
+        {"device_index": 0, "probe_cuda": False, "backend": "onnxruntime"}
+    )["capabilities"]
+    assert ort_caps["backend_version"] == str(ort.__version__)
+    assert ort_caps["gpu_allocated_mib"] is None
+    assert ort_caps["gpu_reserved_mib"] is None
+
+    pt_caps = state.handle_get_hardware_capabilities(
+        {"device_index": 0, "probe_cuda": False, "backend": "pytorch"}
+    )["capabilities"]
+    assert pt_caps["backend_version"] == str(torch.__version__)
+
+
+@pytest.mark.asyncio
+async def test_dynamic_batching_ineligible_batch_sizes_no_starvation() -> None:
+    import asyncio
+
+    from engine.batching.contracts import BatchingConfig
+    from engine.batching.scheduler import DynamicBatchScheduler
+    from engine.contracts.responses import InferenceResponse, InferenceTiming
+    from engine.runtime.precision import ArtifactBatchValidationSnapshot
+
+    sha = "a" * 64
+    dispatched_sizes: list[int] = []
+
+    async def _fake_exec(
+        batch_req: InferenceRequest,
+        batch_spec: ModelSpec,
+        _timeout_s: float | None = None,
+        **_kwargs: object,
+    ) -> InferenceResponse:
+        bs = int(batch_req.tensor.shape[0])
+        dispatched_sizes.append(bs)
+        out = np.zeros((bs, 10), dtype=np.float32)
+        return InferenceResponse(
+            request_id=batch_req.request_id,
+            model=batch_spec.identity,
+            backend="onnxruntime",
+            device="cuda",
+            precision=PrecisionKind.FP32,
+            output=TensorPayload(
+                name="logits",
+                shape=(bs, 10),
+                dtype=TensorDType.FLOAT32,
+                data=out.tobytes(),
+            ),
+            timing=InferenceTiming(
+                admission_timestamp_ns=1,
+                queue_wait_ms=0.0,
+                model_exec_ms=0.1,
+                worker_total_ms=0.2,
+                total_ms=0.3,
+            ),
+            batch_id=batch_req.request_id,
+            batch_size=bs,
+            is_batched=bs > 1,
+        )
+
+    # Case 1: BS=1,4,8 allowed, BS=2 explicitly failed -> splits two BS=1 requests without starving.
+    snap_gap = ArtifactBatchValidationSnapshot(
+        model_id="r50-ort",
+        model_version="1.0.0",
+        artifact_id="art-1",
+        artifact_sha256=sha,
+        backend="onnxruntime",
+        backend_version="1.32.0",
+        device_type="cuda",
+        device_hardware_identity="RTX",
+        precision="fp32",
+        input_signature="(-1,3,16,16):float32",
+        policy_version="combined_v1",
+        passed_batch_sizes=frozenset({1, 4, 8}),
+        failed_batch_sizes=frozenset({2}),
+    )
+    spec_gap = ModelSpec(
+        identity=ModelIdentity(model_id="r50-ort", version="1.0.0"),
+        architecture="resnet50",
+        input_spec=TensorSpec(name="input", shape=(-1, 3, 16, 16), dtype=TensorDType.FLOAT32),
+        output_spec=TensorSpec(name="logits", shape=(-1, 10), dtype=TensorDType.FLOAT32),
+        backend_config=BackendConfig(
+            backend=BackendType.ONNXRUNTIME,
+            device=DeviceKind.CUDA,
+            precision=PrecisionPolicy(
+                requested=PrecisionKind.FP32,
+                execution_mode=ExecutionMode.STANDARD,
+                allow_tf32=False,
+            ),
+            artifact_sha256=sha,
+        ),
+        min_batch_size=1,
+        max_batch_size=32,
+        validation_snapshot=snap_gap,
+    )
+    sched = DynamicBatchScheduler(
+        BatchingConfig(
+            enabled=True,
+            max_batch_size=32,
+            preferred_batch_sizes=(4, 8, 16, 32),
+            max_queue_delay_ms=5.0,
+        ),
+        _fake_exec,
+    )
+    sched.start()
+    try:
+        raw1 = np.zeros((1, 3, 16, 16), dtype=np.float32).tobytes()
+        pl1 = TensorPayload(
+            name="input", shape=(1, 3, 16, 16), dtype=TensorDType.FLOAT32, data=raw1
+        )
+        r1, r2 = await asyncio.gather(
+            sched.submit(
+                InferenceRequest(request_id="g1", model=spec_gap.identity, tensor=pl1), spec_gap
+            ),
+            sched.submit(
+                InferenceRequest(request_id="g2", model=spec_gap.identity, tensor=pl1), spec_gap
+            ),
+        )
+        assert r1.batch_size == 1 and r2.batch_size == 1
+        assert 2 not in dispatched_sizes
+        assert dispatched_sizes == [1, 1]
+
+        # Case 2: Exact ResNet-50 ORT CUDA EXHAUSTIVE snapshot: BS=1,2 failed, BS=4..32 passed.
+        snap_r50 = ArtifactBatchValidationSnapshot(
+            model_id="r50-ort",
+            model_version="1.0.0",
+            artifact_id="art-1",
+            artifact_sha256=sha,
+            backend="onnxruntime",
+            backend_version="1.32.0",
+            device_type="cuda",
+            device_hardware_identity="RTX",
+            precision="fp32",
+            input_signature="(-1,3,16,16):float32",
+            policy_version="combined_v1",
+            passed_batch_sizes=frozenset({4, 8, 16, 32}),
+            failed_batch_sizes=frozenset({1, 2}),
+        )
+        spec_r50 = ModelSpec(
+            identity=ModelIdentity(model_id="r50-ort", version="1.0.0"),
+            architecture="resnet50",
+            input_spec=spec_gap.input_spec,
+            output_spec=spec_gap.output_spec,
+            backend_config=spec_gap.backend_config,
+            min_batch_size=1,
+            max_batch_size=32,
+            validation_snapshot=snap_r50,
+        )
+        dispatched_sizes.clear()
+        with pytest.raises(EngineError) as exc_b1:
+            await sched.submit(
+                InferenceRequest(request_id="r1", model=spec_r50.identity, tensor=pl1), spec_r50
+            )
+        assert exc_b1.value.code is EngineErrorCode.PRECISION_NOT_VALIDATED
+        raw2 = np.zeros((2, 3, 16, 16), dtype=np.float32).tobytes()
+        pl2 = TensorPayload(
+            name="input", shape=(2, 3, 16, 16), dtype=TensorDType.FLOAT32, data=raw2
+        )
+        with pytest.raises(EngineError) as exc_b2:
+            await sched.submit(
+                InferenceRequest(request_id="r2", model=spec_r50.identity, tensor=pl2), spec_r50
+            )
+        assert exc_b2.value.code is EngineErrorCode.PRECISION_NOT_VALIDATED
+        assert dispatched_sizes == []
+        # BS=4 IS eligible and executes normally.
+        raw4 = np.zeros((4, 3, 16, 16), dtype=np.float32).tobytes()
+        pl4 = TensorPayload(
+            name="input", shape=(4, 3, 16, 16), dtype=TensorDType.FLOAT32, data=raw4
+        )
+        r4 = await sched.submit(
+            InferenceRequest(request_id="r4", model=spec_r50.identity, tensor=pl4), spec_r50
+        )
+        assert r4.batch_size == 4
+        assert dispatched_sizes == [4]
+    finally:
+        await sched.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_controller_refresh_validation_snapshot_preserves_onnx_backend() -> None:
+    from datetime import UTC, datetime
+    from unittest.mock import AsyncMock, patch
+    from uuid import uuid4
+
+    from backend.deployments.contracts import DeploymentRecord, DeploymentState
+    from backend.deployments.controller import DeploymentController
+    from backend.deployments.routing import DeploymentRouter
+    from backend.registry.contracts import (
+        ArtifactRecord,
+        ModelRecord,
+        ModelVersionRecord,
+        ValidationEvidenceRecord,
+        ValidationOutcome,
+        VersionStatus,
+    )
+    from backend.services.inference import InferenceGatewayService
+
+    now = datetime.now(tz=UTC)
+    mid, vid, aid, did = uuid4(), uuid4(), uuid4(), uuid4()
+    sha = "b" * 64
+    dep = DeploymentRecord(
+        id=did,
+        model_id=mid,
+        model_version_id=vid,
+        artifact_id=aid,
+        artifact_sha256=sha,
+        backend="onnxruntime",
+        backend_version="1.32.0",
+        device_type="cuda",
+        device_identity="RTX",
+        precision="fp32",
+        validated_batch_sizes=(4, 8),
+        validation_policy_version="combined_v1",
+        max_batch_size=32,
+        deployment_config={},
+        runtime_instance_key=f"m:1.0.0#{did}",
+        desired_state=DeploymentState.ACTIVE,
+        observed_state=DeploymentState.ACTIVE,
+        generation=1,
+        created_by_user_id=None,
+        created_by_actor="admin",
+        previous_deployment_id=None,
+        created_at=now,
+        updated_at=now,
+        activated_at=now,
+        last_health_check_at=None,
+        failure_code=None,
+        failure_reason=None,
+        retry_count=0,
+    )
+    model = ModelRecord(
+        id=mid,
+        name="m",
+        normalized_name="m",
+        description="",
+        task_type="classification",
+        architecture="resnet50",
+        created_at=now,
+        updated_at=now,
+    )
+    ver = ModelVersionRecord(
+        id=vid,
+        model_id=mid,
+        version="1.0.0",
+        version_major=1,
+        version_minor=0,
+        version_patch=0,
+        status=VersionStatus.READY,
+        input_schema={"shape": [-1, 3, 224, 224], "dtype": "float32"},
+        output_schema={"shape": [-1, 1000], "dtype": "float32"},
+        framework="onnx",
+        model_metadata={},
+        created_at=now,
+    )
+    art = ArtifactRecord(
+        id=aid,
+        model_version_id=vid,
+        artifact_format=ArtifactFormat.ONNX,
+        storage_backend="local",
+        storage_key="k",
+        sha256_digest=sha,
+        size_bytes=100,
+        source_artifact_id=None,
+        metadata={},
+        created_at=now,
+    )
+    ev = [
+        ValidationEvidenceRecord(
+            id=uuid4(),
+            artifact_id=aid,
+            artifact_digest=sha,
+            backend="onnxruntime",
+            backend_version="1.32.0",
+            device_type="cuda",
+            device_hardware_identity="RTX",
+            precision="fp32",
+            batch_size=4,
+            input_signature="(-1,3,224,224):float32",
+            validation_policy_version="combined_v1",
+            numerical_metrics={},
+            validation_status=ValidationOutcome.VALIDATED_PASS,
+            created_at=now,
+        ),
+        ValidationEvidenceRecord(
+            id=uuid4(),
+            artifact_id=aid,
+            artifact_digest=sha,
+            backend="onnxruntime",
+            backend_version="1.32.0",
+            device_type="cuda",
+            device_hardware_identity="RTX",
+            precision="fp32",
+            batch_size=1,
+            input_signature="(-1,3,224,224):float32",
+            validation_policy_version="combined_v1",
+            numerical_metrics={},
+            validation_status=ValidationOutcome.VALIDATED_FAIL,
+            created_at=now,
+        ),
+    ]
+
+    gateway = MagicMock(spec=InferenceGatewayService)
+    captured = {}
+
+    def _capture(
+        name: str, version: str, snapshot: object, *, instance_id: str | None = None
+    ) -> None:
+        captured["snapshot"] = snapshot
+
+    gateway.update_validation_snapshot.side_effect = _capture
+    ctrl = DeploymentController(
+        session_factory=MagicMock(),
+        store=MagicMock(),
+        gateway=gateway,
+        router=DeploymentRouter(),
+    )
+
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def _fake_scope(_sf: object):
+        yield MagicMock()
+
+    with (
+        patch("backend.deployments.controller.session_scope", _fake_scope),
+        patch("backend.deployments.controller.DeploymentRepository") as mock_dep_repo,
+        patch("backend.deployments.controller.ModelRegistryService") as mock_reg_cls,
+    ):
+        mock_dep_repo.return_value.get_deployment = AsyncMock(return_value=dep)
+        reg = mock_reg_cls.return_value
+        reg.get_model_by_id = AsyncMock(return_value=model)
+        reg.list_versions = AsyncMock(return_value=[ver])
+        reg.list_artifacts_for_version = AsyncMock(return_value=[art])
+        reg.list_validation_records_for_version = AsyncMock(return_value=ev)
+
+        ok = await ctrl.refresh_validation_snapshot(deployment_id=did)
+
+    assert ok is True
+    snap = captured["snapshot"]
+    assert snap.backend == "onnxruntime"
+    assert snap.passed_batch_sizes == frozenset({4})
+    assert snap.failed_batch_sizes == frozenset({1})

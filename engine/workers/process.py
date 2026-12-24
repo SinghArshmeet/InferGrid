@@ -453,6 +453,7 @@ class _WorkerState:
     def handle_get_hardware_capabilities(self, payload: dict[str, Any]) -> dict[str, Any]:
         device_index = int(payload.get("device_index", 0))
         probe_cuda = bool(payload.get("probe_cuda", False))
+        requested_backend = str(payload.get("backend", "pytorch")).strip().lower()
         cpu_total, cpu_avail = _read_linux_meminfo_mib()
         backend_version = "unknown"
         cuda_available = False
@@ -462,6 +463,14 @@ class _WorkerState:
         gpu_alloc: float | None = None
         gpu_res: float | None = None
 
+        if requested_backend == "onnxruntime":
+            try:
+                import onnxruntime as ort
+
+                backend_version = str(ort.__version__)
+            except Exception:  # noqa: S110
+                pass
+
         try:
             import sys
 
@@ -470,7 +479,8 @@ class _WorkerState:
                 import torch as _torch
 
                 torch = _torch
-            backend_version = str(torch.__version__)
+            if requested_backend != "onnxruntime":
+                backend_version = str(torch.__version__)
             if (probe_cuda or torch.cuda.is_initialized()) and torch.cuda.is_available():
                 cuda_available = True
                 mib = 1024.0 * 1024.0
@@ -478,8 +488,10 @@ class _WorkerState:
                 free_b, total_b = torch.cuda.mem_get_info(device_index)
                 gpu_total = round(total_b / mib, 2)
                 gpu_free = round(free_b / mib, 2)
-                gpu_alloc = round(torch.cuda.memory_allocated(device_index) / mib, 2)
-                gpu_res = round(torch.cuda.memory_reserved(device_index) / mib, 2)
+                # Never attribute PyTorch CUDA allocator stats to ONNX Runtime.
+                if requested_backend != "onnxruntime":
+                    gpu_alloc = round(torch.cuda.memory_allocated(device_index) / mib, 2)
+                    gpu_res = round(torch.cuda.memory_reserved(device_index) / mib, 2)
         except Exception:  # noqa: S110
             pass
 

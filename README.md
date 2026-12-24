@@ -2,7 +2,7 @@
 
 InferGrid is a self-hosted, single-GPU AI inference and model deployment platform inspired by NVIDIA Triton Inference Server and NVIDIA TensorRT.
 
-> **Current Status:** **Phase 8** (`feat/gpu-memory-manager`, local commits) — Worker-isolated GPU memory management, measured profiling (`tiny_conv`, `resnet18`, `resnet50`), byte-accurate admission with generation reconciliation, memory-aware dynamic batch reduction, opt-in LRU eviction (disabled by default), structured OOM recovery, and protected `GET /api/v1/runtime/memory`.
+> **Current Status:** **Phase 9 / 9.1** (`feat/onnx-runtime`) — Integrated ONNX Runtime (`1.32.0`) CPU and CUDA execution backends alongside PyTorch (`2.15.0+cu132`) with strict FP32 (`use_tf32=0`), zero DB migrations, deterministic artifact validation, end-to-end authenticated binary HTTP benchmarks, 5× dynamic batching re-validation, 20-cycle memory audit, ImageNetV2 parity (`100%` Top-1/Top-5 agreement), and 16 PNG/SVG charts. *Note: `resnet50` ORT CUDA `EXHAUSTIVE` `BS=1, 2` remain diagnostic-only due to cuDNN 9.26 frontend plan selection (fail-closed `HTTP 409` under `STANDARD`).*
 
 ## Implemented Capabilities
 
@@ -13,13 +13,14 @@ InferGrid is a self-hosted, single-GPU AI inference and model deployment platfor
 - **Binary Tensor HTTP Transport (`backend/api/binary_protocol.py`):** `POST /api/v1/inference/{model_id}/binary` (`application/octet-stream`, contiguous little-endian FP32/FP16, optional binary response via `Accept`) sharing the exact same auth/RBAC/rate-limit/lease/batching path as the JSON endpoint (`-79.62%` input bytes, `0.134 ms` vs `61.162 ms` server decode, `49.74 rps` / `P50=39.31 ms` R18 HTTP at `c=16`/`c=1`).
 - **GPU Memory Management (`engine/memory/`, `backend/deployments/admission.py`):** Worker-isolated CUDA/NVML telemetry (`GET_GPU_MEMORY_SNAPSHOT`, `RESET_PEAK_MEMORY`), LRU-bounded provenance-keyed profile store (`6.88×–13.86×` tighter than static fallback), floor-enforced byte-accurate reservations with generation reconciliation, memory-aware batch reduction, opt-in eligibility-aware LRU eviction (disabled by default), structured OOM recovery, and protected `GET /api/v1/runtime/memory`.
 - **Dynamic Batching & Workload Scheduling (`engine/batching/`):** Opt-in (`INFERGRID_BATCHING_ENABLED`, disabled by default) async scheduler with immutable `BatchCompatibilityKey` isolation, FIFO/preferred/max-batch/deadline dispatch, live aggregate precision & IPC frame safety, starvation-resistant fair queuing, caller-vs-lease cancellation separation, bounded telemetry via `GET /api/v1/runtime/status`, and 9 PNG/SVG RTX 4060 benchmark charts.
-- **Core Inference Engine (`engine/`):** Backend-neutral contracts, `InferenceBackend` ABC, `PyTorchBackend` (`tiny_conv`, `resnet18`, `resnet50`), explicit lifecycle state machine, Phase 2.5 precision eligibility gate, zero-pickle binary IPC over a `spawn`-isolated worker, bounded end-to-end admission (`QUEUE_FULL`), crash recovery, and async `RuntimeManager`.
+- **ONNX Runtime Backend (`engine/onnx/`, `engine/backends/onnxruntime.py`, `evaluation/adapters/onnxruntime.py`):** CPU & CUDA execution providers (`opset=18`, dynamic batch axis), SHA-256/external-data/custom-op security checks, strict no-CPU-fallback enforcement, `use_tf32=0` parity, configurable graph optimization & `cudnn_conv_algo_search` (`EXHAUSTIVE`/`HEURISTIC`/`DEFAULT`), optional CUDA I/O binding, backend-aware `backend_version`/allocator isolation, and zero-migration registry/deployment/HTTP integration.
+- **Core Inference Engine (`engine/`):** Backend-neutral contracts, `InferenceBackend` ABC, `PyTorchBackend` & `ONNXRuntimeBackend` (`tiny_conv`, `resnet18`, `resnet50`), explicit lifecycle state machine, Phase 2.5 precision eligibility gate, zero-pickle binary IPC over a `spawn`-isolated worker, bounded end-to-end admission (`QUEUE_FULL`), crash recovery, and async `RuntimeManager`.
 - **Persistent Model Deployment Manager (`backend/deployments/`, `backend/api/routes_v1/deployments.py`):** PostgreSQL 16 schema (`0003_deployment_management`: `deployments`, `deployment_events`, `model_routing`, `deployment_operations`), explicit lifecycle state machine, tracked async operations with `Idempotency-Key`, serialized resource admission, two-step CAS atomic activation, per-deployment request draining, rollback, restart reconciliation, and worker-verified CUDA hardware identity matching.
 - **Model Registry & Artifact Storage (`backend/registry/`, `backend/database/`, `backend/storage/`):** PostgreSQL 16 schema (SQLAlchemy 2.x async + Alembic), strict `MAJOR.MINOR.PATCH` immutable versioning, digest-pinned validation provenance, append-only `registry_events`, and hardened content-addressed `LocalArtifactStore` (S3/R2-ready interface).
 
 ## Planned (Not Yet Implemented)
 
-- ONNX Runtime & TensorRT backends
+- TensorRT backend
 - Custom C++17 / CUDA kernels (CMake + Pybind11)
 - Prometheus metrics & React/TypeScript admin dashboard
 

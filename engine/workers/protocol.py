@@ -230,6 +230,7 @@ def model_spec_to_dict(spec: ModelSpec) -> dict[str, Any]:
             "artifact_sha256": cfg.artifact_sha256,
             "onnx_graph_opt_level": cfg.onnx_graph_opt_level,
             "onnx_enable_io_binding": cfg.onnx_enable_io_binding,
+            "onnx_cudnn_conv_algo_search": cfg.onnx_cudnn_conv_algo_search,
         },
     }
     if spec.validation_snapshot is not None:
@@ -273,6 +274,7 @@ def model_spec_from_dict(data: dict[str, Any]) -> ModelSpec:
             ),
             onnx_graph_opt_level=str(cfg.get("onnx_graph_opt_level", "all")),
             onnx_enable_io_binding=bool(cfg.get("onnx_enable_io_binding", False)),
+            onnx_cudnn_conv_algo_search=str(cfg.get("onnx_cudnn_conv_algo_search", "EXHAUSTIVE")),
         ),
         validation_snapshot=validation_snapshot_from_dict(data.get("validation_snapshot")),
     )

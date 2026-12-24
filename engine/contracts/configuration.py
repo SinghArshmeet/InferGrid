@@ -137,6 +137,7 @@ class BackendConfig:
     artifact_sha256: str | None = None
     onnx_graph_opt_level: str = "all"
     onnx_enable_io_binding: bool = False
+    onnx_cudnn_conv_algo_search: str = "EXHAUSTIVE"
 
     def __post_init__(self) -> None:
         if self.device_index < 0:
@@ -149,6 +150,11 @@ class BackendConfig:
             raise ValueError(
                 f"invalid onnx_graph_opt_level '{self.onnx_graph_opt_level}'; "
                 "use disabled|basic|extended|all"
+            )
+        if self.onnx_cudnn_conv_algo_search not in {"EXHAUSTIVE", "HEURISTIC", "DEFAULT"}:
+            raise ValueError(
+                f"invalid onnx_cudnn_conv_algo_search '{self.onnx_cudnn_conv_algo_search}'; "
+                "use EXHAUSTIVE|HEURISTIC|DEFAULT"
             )
         if self.artifact_sha256 is not None:
             digest = self.artifact_sha256.strip().lower()

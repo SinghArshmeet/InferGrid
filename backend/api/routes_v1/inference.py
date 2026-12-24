@@ -52,7 +52,7 @@ from backend.database.session import session_scope
 from backend.deployments.contracts import DeploymentState
 from backend.deployments.exceptions import DeploymentError, DeploymentErrorCode
 from backend.deployments.routing import DeploymentRouter, ExecutionLease
-from backend.registry.contracts import ArtifactFormat, VersionStatus
+from backend.registry.contracts import VersionStatus
 from backend.registry.exceptions import RegistryError
 from backend.registry.service import ModelRegistryService
 from backend.services.inference import InferenceGatewayService, LoadedModelProvenance
@@ -221,7 +221,7 @@ async def _execute_admitted_inference(
                 artifacts,
                 model=model,
                 version=version,
-                artifact_format=ArtifactFormat.PYTORCH_STATE_DICT,
+                artifact_format=None,
                 artifact_id=(
                     artifact_id_selector
                     if artifact_id_selector is not None

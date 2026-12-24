@@ -28,9 +28,14 @@ flowchart LR
   - Supports `CPUExecutionProvider` and `CUDAExecutionProvider` (FP32; rejects CPU FP16).
   - Preloads pip-installed `nvidia/curand`, `nvidia/cu13`, and `nvidia/cudnn` shared libraries inside the worker for seamless CUDA 13.2 + cuDNN 9.26.0 interoperability without modifying system CUDA.
   - Explicitly sets `use_tf32` from `PrecisionPolicy.allow_tf32` (ORT defaults `use_tf32=1` on Ada Lovelace).
+  - Configurable `onnx_cudnn_conv_algo_search` (`EXHAUSTIVE` default, `HEURISTIC`, or `DEFAULT`) propagated over IPC (`engine/workers/protocol.py`).
   - Strictly verifies `active_providers[0] == "CUDAExecutionProvider"` when CUDA is requested — never silently falls back to CPU.
   - Configurable graph optimization level (`disabled`, `basic`, `extended`, `all`) and optional CUDA I/O binding with separate `H2D`, device-exec, and `D2H` timings.
   - Structured `EngineError(OUT_OF_MEMORY, retryable=True)` mapping on ORT/BFC arena allocation failures.
+- **Phase 9.1 End-to-End Integration Fixes:**
+  - `backend/api/routes_v1/inference.py` passes `artifact_format=None` so deployed ONNX artifacts serve through both JSON and binary HTTP routes (while still rejecting mixed-format ambiguity).
+  - `engine/workers/process.py` (`handle_get_hardware_capabilities`) and `engine/runtime/manager.py` resolve `backend_version` per backend (`onnxruntime.__version__` vs `torch.__version__`) and omit PyTorch allocator stats (`None`) when `backend="onnxruntime"`.
+  - `backend/deployments/controller.py` (`refresh_validation_snapshot`) uses `dep.backend` instead of hardcoded `"pytorch"`, and `backend/services/startup.py` detects backend and version per artifact format.
 - **`backend/services/registry_adapter.py`**: Maps `ArtifactFormat.ONNX` → `BackendType.ONNXRUNTIME` and `ArtifactFormat.PYTORCH_STATE_DICT` → `BackendType.PYTORCH`. Mixed-format versions reject ambiguous auto-selection unless explicit `artifact_id`, `artifact_sha256`, or `artifact_format` is provided.
 - **`evaluation/adapters/onnxruntime.py`**: Drop-in `EvaluationBackendAdapter` reusing the exact Phase 6.5 ImageNetV2 runner, preprocessing, manifest, bootstrap CIs, and McNemar tests.
 

@@ -110,6 +110,7 @@ class RuntimeManager:
         )
         self._cached_gpu_snapshot: GpuMemorySnapshot | None = None
         self._backend_version: str = "unknown"
+        self._backend_versions: dict[str, str] = {}
         self._refresh_in_flight = False
         self._last_refresh_attempt_ns = 0
         self._snapshot_refresh_count = 0
@@ -325,6 +326,7 @@ class RuntimeManager:
     ) -> ModelMemoryProfileKey:
         with self._lock:
             cached = self._cached_gpu_snapshot
+            b_ver = self._backend_versions.get(compat_key.backend, self._backend_version)
         dev_hw = (
             cached.device_name or compat_key.device
             if cached is not None and compat_key.device == DeviceKind.CUDA.value
@@ -334,7 +336,7 @@ class RuntimeManager:
             architecture=spec.architecture,
             artifact_sha256=compat_key.artifact_sha256,
             backend=compat_key.backend,
-            backend_version=self._backend_version,
+            backend_version=b_ver,
             device_type=compat_key.device,
             device_hardware_identity=dev_hw,
             gpu_architecture=dev_hw,
@@ -647,7 +649,9 @@ class RuntimeManager:
                 self._memory_profile_store.put(profile)
                 with self._lock:
                     if pk.backend_version and pk.backend_version != "unknown":
-                        self._backend_version = pk.backend_version
+                        self._backend_versions[pk.backend] = pk.backend_version
+                        if pk.backend == "pytorch":
+                            self._backend_version = pk.backend_version
             except Exception:  # noqa: S110
                 pass
         with self._lock:
@@ -748,19 +752,22 @@ class RuntimeManager:
         *,
         device_index: int = 0,
         probe_cuda: bool = False,
+        backend: str = "pytorch",
         timeout_s: float = 10.0,
     ) -> HardwareCapabilities:
         """Query verified hardware and memory capabilities inside the worker process."""
         client = self._require_client()
         msg = client.call_sync(
             IPCCommand.GET_HARDWARE_CAPABILITIES,
-            {"device_index": device_index, "probe_cuda": probe_cuda},
+            {"device_index": device_index, "probe_cuda": probe_cuda, "backend": backend},
             timeout_s=timeout_s,
         )
         caps = hardware_capabilities_from_dict(msg.header["payload"]["capabilities"])
         if caps.backend_version and caps.backend_version != "unknown":
             with self._lock:
-                self._backend_version = caps.backend_version
+                self._backend_versions[backend] = caps.backend_version
+                if backend == "pytorch":
+                    self._backend_version = caps.backend_version
         return caps
 
     def _prepare_infer(
@@ -839,7 +846,9 @@ class RuntimeManager:
                     architecture=spec.architecture,
                     artifact_sha256=cfg.artifact_sha256,
                     backend=cfg.backend.value,
-                    backend_version=self._backend_version,
+                    backend_version=self._backend_versions.get(
+                        cfg.backend.value, self._backend_version
+                    ),
                     device_type=cfg.device.value,
                     device_hardware_identity=dev_hw,
                     gpu_architecture=dev_hw,

@@ -259,7 +259,7 @@ class ONNXRuntimeBackend(InferenceBackend):
                     {
                         "device_id": cfg.device_index,
                         "arena_extend_strategy": "kSameAsRequested",
-                        "cudnn_conv_algo_search": "EXHAUSTIVE",
+                        "cudnn_conv_algo_search": cfg.onnx_cudnn_conv_algo_search,
                         # Honor strict PrecisionPolicy.allow_tf32 (ORT defaults use_tf32=1 on Ada!).
                         "use_tf32": 1 if cfg.precision.allow_tf32 else 0,
                     },

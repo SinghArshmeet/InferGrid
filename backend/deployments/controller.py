@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
-from engine.contracts.configuration import BackendType, DeviceKind, ModelIdentity, PrecisionKind
+from engine.contracts.configuration import DeviceKind, ModelIdentity, PrecisionKind
 from engine.contracts.metadata import HardwareCapabilities, ModelLifecycleState
 from engine.runtime.exceptions import EngineError, EngineErrorCode
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -206,7 +206,7 @@ class DeploymentController:
         return rt
 
     async def probe_capabilities(
-        self, *, device_type: str, device_index: int = 0
+        self, *, device_type: str, device_index: int = 0, backend: str = "pytorch"
     ) -> HardwareCapabilities:
         rt = self._require_runtime()
         try:
@@ -214,6 +214,7 @@ class DeploymentController:
                 rt.get_hardware_capabilities,
                 device_index=device_index,
                 probe_cuda=(device_type == "cuda"),
+                backend=backend,
             )
             return caps
         except EngineError as exc:
@@ -431,7 +432,7 @@ class DeploymentController:
                 version_str = version.version
 
             # 2. Query verified hardware capabilities strictly inside the isolated worker.
-            caps = await self.probe_capabilities(device_type=dep.device_type)
+            caps = await self.probe_capabilities(device_type=dep.device_type, backend=dep.backend)
             if dep.device_type == "cuda":
                 if not caps.cuda_available or not caps.device_hardware_identity:
                     raise DeploymentError(
@@ -1110,7 +1111,7 @@ class DeploymentController:
                 model=model,
                 version=version,
                 artifact=artifact,
-                backend=BackendType.PYTORCH.value,
+                backend=dep.backend,
                 backend_version=dep.backend_version,
                 device_type=dep.device_type,
                 device_hardware_identity=dep.device_identity or None,

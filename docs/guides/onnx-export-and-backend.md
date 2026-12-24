@@ -25,6 +25,7 @@ Outputs:
 
 ## 3. Running ONNX Models Through InferGrid
 
-- **Engine/Worker (`ModelSpec`):** Set `backend=BackendType.ONNXRUNTIME`, `artifact_path=...`, `artifact_sha256=...`, optional `onnx_graph_opt_level` (`disabled|basic|extended|all`), and optional `onnx_enable_io_binding` (`True|False` on CUDA).
-- **Registry/Deployment:** Upload the `.onnx` artifact with `artifact_format=ArtifactFormat.ONNX` and record matching validation evidence with `backend="onnxruntime"`. `DeploymentService` automatically derives `backend="onnxruntime"` from the artifact format.
+- **Engine/Worker (`ModelSpec`):** Set `backend=BackendType.ONNXRUNTIME`, `artifact_path=...`, `artifact_sha256=...`, optional `onnx_graph_opt_level` (`disabled|basic|extended|all`), optional `onnx_enable_io_binding` (`True|False` on CUDA), and optional `onnx_cudnn_conv_algo_search` (`EXHAUSTIVE` default, `HEURISTIC`, or `DEFAULT`).
+- **ResNet-50 CUDA FP32 Eligibility:** Under default `EXHAUSTIVE` (and `HEURISTIC`) with strict `use_tf32=0`, cuDNN 9.26 frontend fails plan selection at `BS=1, 2` (`combined_v1` `FAIL`; diagnostic-only). Opt into `onnx_cudnn_conv_algo_search="DEFAULT"` if strict FP32 `combined_v1` parity at `BS=1, 2` is required (adds ~9–64% latency overhead via ORT Conv fallback kernels).
+- **Registry/Deployment & HTTP:** Upload the `.onnx` artifact with `artifact_format=ArtifactFormat.ONNX` and record matching validation evidence with `backend="onnxruntime"` and `backend_version="1.32.0"`. `DeploymentService`, `DeploymentController`, `backend/services/startup.py`, and both `/api/v1/inference/{model_id}` and `/binary` resolve the backend and version automatically from the artifact format.
 - **Mixed-Format Versions:** If one model version stores both a `.pth` state dict and an `.onnx` graph, callers must pass explicit `artifact_id`, `artifact_sha256`, or `artifact_format` — InferGrid never picks arbitrarily.

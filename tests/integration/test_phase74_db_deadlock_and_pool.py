@@ -577,6 +577,7 @@ class _BarrierFakeRuntime:
         *,
         device_index: int = 0,
         probe_cuda: bool = False,
+        backend: str = "pytorch",
         timeout_s: float = 10.0,
     ) -> HardwareCapabilities:
         return HardwareCapabilities(
