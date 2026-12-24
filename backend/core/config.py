@@ -194,6 +194,35 @@ class Settings(BaseSettings):
     memory_max_oom_retries: int = Field(default=1, ge=0, le=1)
     memory_max_pending_reservations: int = Field(default=16, ge=1, le=256)
     memory_profile_store_max_entries: int = Field(default=256, ge=1, le=4096)
+    # --- Phase 9.5: Opt-in Request-Stage Profiling & Performance Controls ---
+    request_profiling_enabled: bool = Field(
+        default=False,
+        description="Enable opt-in bounded, credential-free request-stage profiling.",
+    )
+    request_profiling_max_samples: int = Field(default=4096, ge=64, le=65536)
+    api_key_last_used_debounce_s: int = Field(
+        default=60,
+        ge=0,
+        le=3600,
+        description=(
+            "Minimum interval (seconds) between conditional api_keys.last_used_at updates. "
+            "Set to 0 to update on every request."
+        ),
+    )
+    metadata_cache_enabled: bool = Field(
+        default=True,
+        description=(
+            "Enable bounded process-local cache strictly for immutable version/artifact "
+            "descriptors (never caches auth, ownership, archival, routing, or validation)."
+        ),
+    )
+    metadata_cache_max_entries: int = Field(default=512, ge=16, le=16384)
+    metadata_cache_ttl_s: float = Field(default=300.0, gt=0.0, le=86400.0)
+    db_pool_pre_ping: bool = Field(default=True)
+    db_pool_recycle_s: int = Field(default=1800, ge=0, le=86400)
+    db_pool_size: int | None = Field(default=None, ge=1, le=100)
+    db_max_overflow: int | None = Field(default=None, ge=0, le=100)
+    db_pool_timeout_s: float | None = Field(default=None, gt=0.0)
 
     @field_validator("app_name", "app_version", "api_host")
     @classmethod

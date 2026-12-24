@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 import uuid
@@ -10,6 +11,12 @@ import uuid
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from backend.core.logging import get_logger, get_request_id, reset_request_id, set_request_id
+from backend.core.profiling import (
+    RequestProfiler,
+    RequestStageRecord,
+    reset_active_stage_record,
+    set_active_stage_record,
+)
 
 logger = get_logger(__name__)
 
@@ -158,8 +165,9 @@ class RequestCorrelationMiddleware:
     wrappers.
     """
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, *, profiler: RequestProfiler | None = None) -> None:
         self._app = app
+        self._profiler = profiler
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -173,6 +181,11 @@ class RequestCorrelationMiddleware:
         status_code = 500
         method: str = scope.get("method", "UNKNOWN")
         path: str = scope.get("path", "/")
+        stage_record: RequestStageRecord | None = None
+        stage_token = None
+        if self._profiler is not None:
+            stage_record = RequestStageRecord(path=path, method=method)
+            stage_token = set_active_stage_record(stage_record)
 
         async def send_with_request_id(message: Message) -> None:
             nonlocal status_code
@@ -190,12 +203,18 @@ class RequestCorrelationMiddleware:
         try:
             await self._app(scope, receive, send_with_request_id)
         finally:
-            duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
-            logger.info(
-                "http_request_completed",
-                method=method,
-                path=path,
-                status_code=status_code,
-                duration_ms=duration_ms,
-            )
+            duration_ms = (time.perf_counter() - start) * 1000.0
+            if stage_record is not None and self._profiler is not None and stage_token is not None:
+                stage_record.status_code = status_code
+                stage_record.set_ms("total_ms", duration_ms)
+                self._profiler.record(stage_record)
+                reset_active_stage_record(stage_token)
+            if logger.isEnabledFor(logging.INFO):
+                logger.info(
+                    "http_request_completed",
+                    method=method,
+                    path=path,
+                    status_code=status_code,
+                    duration_ms=round(duration_ms, 2),
+                )
             reset_request_id(token)
