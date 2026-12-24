@@ -1,0 +1,30 @@
+# ONNX Model Export & Backend Integration Guide
+
+## 1. Exporting Approved Models
+
+Generated `.onnx` binaries stay strictly outside Git under `artifacts/onnx/` (gitignored).
+
+```bash
+PYTHONPATH=. uv run --group gpu python -u scripts/export_phase9_onnx.py
+```
+
+Outputs:
+- `artifacts/onnx/tiny_conv_fp32.onnx` (`0.01 MiB`, `opset=18`, `7` nodes, `['batch', 3, 16, 16]` → `['batch', 10]`)
+- `artifacts/onnx/resnet18_fp32.onnx` (`44.59 MiB`, `opset=18`, `49` nodes, `['batch', 3, 224, 224]` → `['batch', 1000]`, exact `IMAGENET1K_V1` weights)
+- `artifacts/onnx/resnet50_fp32.onnx` (`97.42 MiB`, `opset=18`, `122` nodes, `['batch', 3, 224, 224]` → `['batch', 1000]`, exact `IMAGENET1K_V2` weights)
+- Matching `.manifest.json` sidecars recording source weight SHA-256, exported artifact SHA-256, opset, exporter version, dtypes, dynamic axes, node count, export duration, and UTC timestamp.
+
+## 2. Dependency Groups (No Co-Installation)
+
+| Group | Packages Added | Notes |
+|---|---|---|
+| `cpu` | `onnx>=1.20.0`, `onnxruntime>=1.24.0`, `onnxscript>=0.5.0` | Used in CPU-only CI; runs real `CPUExecutionProvider` tests |
+| `gpu` | `onnx>=1.20.0`, `onnxruntime-gpu>=1.24.0`, `onnxscript>=0.5.0`, `nvidia-curand>=10.0.0` | Matches PyTorch `2.15.0+cu132` / CUDA 13.2 / cuDNN 9.26.0 |
+
+`cpu` and `gpu` remain mutually exclusive in `pyproject.toml` (`[tool.uv] conflicts`), preventing conflicting `onnxruntime` wheels in the same environment.
+
+## 3. Running ONNX Models Through InferGrid
+
+- **Engine/Worker (`ModelSpec`):** Set `backend=BackendType.ONNXRUNTIME`, `artifact_path=...`, `artifact_sha256=...`, optional `onnx_graph_opt_level` (`disabled|basic|extended|all`), and optional `onnx_enable_io_binding` (`True|False` on CUDA).
+- **Registry/Deployment:** Upload the `.onnx` artifact with `artifact_format=ArtifactFormat.ONNX` and record matching validation evidence with `backend="onnxruntime"`. `DeploymentService` automatically derives `backend="onnxruntime"` from the artifact format.
+- **Mixed-Format Versions:** If one model version stores both a `.pth` state dict and an `.onnx` graph, callers must pass explicit `artifact_id`, `artifact_sha256`, or `artifact_format` — InferGrid never picks arbitrarily.
