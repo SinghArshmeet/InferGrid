@@ -6,11 +6,16 @@ import json
 import struct
 from pathlib import Path
 
-import numpy as np
 import pytest
-from engine.backends.onnxruntime import ONNXRuntimeBackend
-from engine.backends.pytorch import PyTorchBackend
-from engine.contracts.configuration import (
+
+np = pytest.importorskip("numpy")
+onnx = pytest.importorskip("onnx")
+ort = pytest.importorskip("onnxruntime")
+torch = pytest.importorskip("torch")
+
+from engine.backends.onnxruntime import ONNXRuntimeBackend  # noqa: E402
+from engine.backends.pytorch import PyTorchBackend  # noqa: E402
+from engine.contracts.configuration import (  # noqa: E402
     BackendConfig,
     BackendType,
     DeviceKind,
@@ -22,12 +27,9 @@ from engine.contracts.configuration import (
     TensorDType,
     TensorSpec,
 )
-from engine.contracts.requests import InferenceRequest, TensorPayload
-from engine.onnx import export_pytorch_model_to_onnx
-from engine.runtime.manager import RuntimeManager
-
-ort = pytest.importorskip("onnxruntime")
-torch = pytest.importorskip("torch")
+from engine.contracts.requests import InferenceRequest, TensorPayload  # noqa: E402
+from engine.onnx import export_pytorch_model_to_onnx  # noqa: E402
+from engine.runtime.manager import RuntimeManager  # noqa: E402
 
 _HAS_ORT_CUDA = (
     torch.cuda.is_available() and "CUDAExecutionProvider" in ort.get_available_providers()

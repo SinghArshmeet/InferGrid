@@ -6,17 +6,22 @@ import struct
 from pathlib import Path
 from unittest.mock import MagicMock
 
-import numpy as np
 import pytest
-from backend.registry.contracts import ArtifactFormat
-from backend.services.registry_adapter import (
+
+np = pytest.importorskip("numpy")
+onnx = pytest.importorskip("onnx")
+ort = pytest.importorskip("onnxruntime")
+torch = pytest.importorskip("torch")
+
+from backend.registry.contracts import ArtifactFormat  # noqa: E402
+from backend.services.registry_adapter import (  # noqa: E402
     backend_for_artifact_format,
     select_deterministic_artifact,
 )
-from engine.backends.factory import create_backend, supported_backends
-from engine.backends.onnxruntime import ONNXRuntimeBackend, _check_provider_placement
-from engine.backends.pytorch import PyTorchBackend
-from engine.contracts.configuration import (
+from engine.backends.factory import create_backend, supported_backends  # noqa: E402
+from engine.backends.onnxruntime import ONNXRuntimeBackend, _check_provider_placement  # noqa: E402
+from engine.backends.pytorch import PyTorchBackend  # noqa: E402
+from engine.contracts.configuration import (  # noqa: E402
     BackendConfig,
     BackendType,
     DeviceKind,
@@ -28,17 +33,13 @@ from engine.contracts.configuration import (
     TensorDType,
     TensorSpec,
 )
-from engine.contracts.requests import InferenceRequest, TensorPayload
-from engine.onnx import (
+from engine.contracts.requests import InferenceRequest, TensorPayload  # noqa: E402
+from engine.onnx import (  # noqa: E402
     export_pytorch_model_to_onnx,
     inspect_and_validate_onnx_artifact,
 )
-from engine.runtime.exceptions import EngineError, EngineErrorCode
-from engine.runtime.manager import RuntimeManager
-
-onnx = pytest.importorskip("onnx")
-ort = pytest.importorskip("onnxruntime")
-torch = pytest.importorskip("torch")
+from engine.runtime.exceptions import EngineError, EngineErrorCode  # noqa: E402
+from engine.runtime.manager import RuntimeManager  # noqa: E402
 
 
 def _tiny_onnx_spec(
