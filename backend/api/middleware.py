@@ -19,6 +19,7 @@ from backend.core.profiling import (
 )
 
 logger = get_logger(__name__)
+_stdlib_logger = logging.getLogger(__name__)
 
 REQUEST_ID_HEADER = "X-Request-ID"
 _REQUEST_ID_HEADER_BYTES = b"x-request-id"
@@ -209,7 +210,7 @@ class RequestCorrelationMiddleware:
                 stage_record.set_ms("total_ms", duration_ms)
                 self._profiler.record(stage_record)
                 reset_active_stage_record(stage_token)
-            if logger.isEnabledFor(logging.INFO):
+            if _stdlib_logger.isEnabledFor(logging.INFO):
                 logger.info(
                     "http_request_completed",
                     method=method,

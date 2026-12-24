@@ -95,6 +95,8 @@ class InferenceGatewayService:
         from dataclasses import replace
 
         prov = self.get_provenance(normalized_name, version, instance_id=instance_id)
+        if prov is not None and prov.validation_snapshot == snapshot:
+            return
         if prov is not None:
             self._provenance[prov.runtime_key] = replace(prov, validation_snapshot=snapshot)
         update_fn = getattr(self._runtime, "update_validation_snapshot", None)

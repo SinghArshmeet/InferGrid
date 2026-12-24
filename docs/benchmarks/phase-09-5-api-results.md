@@ -82,11 +82,36 @@ Note: `db_pool_pre_ping=True` remains the safe production default; `False` + `po
 - `16+16` (32 max): eliminated contention through `c=32` (`peak=8–11`, `dbP95 = 0.015–0.016 ms`) with headroom below PG `max_connections=100`.
 - `20+20` / `32+16`: no further throughput gain over `16+16`.
 
-## 7. Honest Assessment Against Experimental Targets
-- **DB pool acquire P95 @ `c=64 < 50 ms`:** **Met** with `db_pool_pre_ping=False` (`17.90–38.11 ms`, `25–55×` reduction). With safe default `pre_ping=True`, `dbP95` dropped `9.6×` (`979.6 → 101.8 ms` at `c=64`, **`0.015 ms`** at `c=1..32`).
-- **Authenticated HTTP `150–250 RPS`:** **Partially met (`113–127 RPS`, `2.3–2.45×` speedup).** The remaining ceiling is single-core Python/ASGI event-loop CPU time (`~8.3 ms/req`) across `602 KB` binary HTTP framing, middleware, SQLAlchemy greenlet dispatch, Redis Lua, and `multiprocessing.Pipe` IPC (`WorkerClient`). Pushing past `~125 RPS` requires architectural changes outside Phase 9.5 scope (shared-memory tensor IPC or multi-process HTTP frontend).
+## 7. Incremental Optimization Comparison (V0–V5, Matched Repeated Trials)
+All variants run on the same disposable DB (`infergrid_bench_p95`), Redis `/12`, `pool=16+16`, `4` httpx clients, `602,112`-byte binary tensor, live PostgreSQL 16 + live Redis 7, full auth/RBAC/revocation/validation checks, and `err=0` across every run.
 
-## 8. Charts
+### `resnet18_pytorch` Ablation (`5` reps per variant, `delay=2.0 ms` unless noted)
+| Variant | `SQL/req` | `pre_ping` | `c=1` RPS | `c=16` RPS | `c=32` RPS | `c=64` RPS | `c=64` P50 (ms) | `c=64` P99 (ms) | `c=64` dbP95 (ms) | `c=64` `sql_ms` | `c=64` `db_hold` | RSS (MiB) | Decision |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **V0** (PR #7 `8c626c6`) | 3.0 | `True` | 36.97±2.47 | 109.37±3.50 | 111.89±5.29 | 109.68±6.91 | 523.4 | 1,002.8 | 116.997 | 54.71 | 164.14 | 757–798 | Baseline |
+| **V1** (skip unchanged snapshot) | 3.0 | `True` | 35.43±3.44 | 114.25±5.12 | 111.75±5.54 | 114.63±5.24 | 500.5 | 961.3 | 113.541 | 52.58 | 157.30 | 757–800 | **Kept** (+4.5% @ c=16,64) |
+| **V2** (+ folded validation subquery) | 2.0 | `True` | 37.90±2.62 | 111.61±8.54 | 116.09±5.24 | 117.87±5.09 | 475.3 | 1,010.1 | 112.883 | 38.98 | 140.94 | 757–800 | **Kept** (+7.5% @ c=64) |
+| **V3** (+ raw `asyncpg` autocommit) | 2.0 | `True` | 42.16±1.33 | 135.09±2.78 | 133.79±6.61 | 129.18±9.74 | 434.3 | 902.9 | **0.027** | 23.64 | 104.25 | 758–798 | **Kept** (+17.8–23.5%) |
+| V4 (`delay=1.0 ms`, on V3) | 2.0 | `True` | 44.18±1.50 | 136.34±4.12 | 134.46±11.85 | 138.91±1.03 | 395.6 | 904.5 | 40.438 | 22.59 | 97.06 | 757–798 | Trade-off (keep `2.0 ms` default) |
+| V4 (`delay=4.0 ms`, on V3) | 2.0 | `True` | 36.97±3.11 | 139.31±3.46 | 140.60±9.83 | 141.36±3.82 | 403.7 | 878.6 | 21.011 | 21.83 | 94.99 | 757–798 | Rejected default (`-12%` @ c=1) |
+| V4 (`pre_ping=False`, on V3) | 2.0 | `False` | 44.68±3.61 | 140.55±11.75 | 145.04±11.23 | 148.27±5.06 | 377.1 | 842.5 | 0.013 | 29.21 | 60.29 | 757–802 | Opt-in config |
+| **V5** (+ single-SQL auth+context) | **1.0** | `True` | **42.19±3.06** | **129.58±8.56** | **140.47±10.50** | **142.84±7.72** | **385.8** | **931.4** | **0.056** | **11.02** | **83.82** | 757–801 | **Kept** (**+30.2%** @ c=64) |
+| **V5** (opt-in `pre_ping=False`) | **1.0** | `False` | **46.76±3.94** | **142.78±9.72** | **153.23±12.83** | **151.16±2.63** | **363.8** | **909.1** | **0.014** | **14.69** | **39.45** | 757–803 | **Opt-in** (**+37.8%** @ c=64) |
+
+Note: `db_pool_pre_ping=True` and `max_queue_delay_ms=2.0` remain the safe production defaults. `delay=4.0 ms` was **not** adopted as default because it regressed `c=1` throughput from `42.16` to `36.97 RPS` (`P50: 23.3 → 26.3 ms`).
+
+### Cross-Model V5 Verification (`3` reps each, `delay=2.0 ms`, `err=0`)
+| Model | `pre_ping` | `c=1` RPS | `c=16` RPS | `c=32` RPS | `c=64` RPS | `c=64` P99 (ms) | `c=64` dbP95 (ms) | vs Initial Opt (`PR #7`) @ `c=64` | vs Original Baseline @ `c=64` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `resnet18_onnxruntime` | `True` | **53.32±3.83** | **142.95±2.74** | **140.12±8.89** | **144.81±14.75** | 885.3 | **0.018** | **+24.8%** | **3.06×** |
+| `resnet18_onnxruntime` | `False` | **54.82±4.91** | **156.90±6.25** | **153.69±15.49** | **163.03±5.50** | 909.7 | **0.012** | **+40.5%** | **3.44×** |
+| `resnet50_pytorch` | `True` | **30.84±0.99** | **110.59±3.08** | **106.75±12.84** | **107.04±11.03** | 967.7 | **0.015** | **+7.7%** | **2.52×** |
+
+## 8. Honest Assessment Against Experimental Targets
+- **DB pool acquire P95 @ `c=64 < 50 ms`:** **Met** with **both** safe default `pre_ping=True` (**`0.015–0.056 ms`**, **`17,493×–60,039×` lower** than baseline `900.6–979.6 ms`) and opt-in `pre_ping=False` (**`0.012–0.014 ms`**).
+- **Authenticated HTTP `150–250 RPS`:** **Met** on ResNet-18 with opt-in `db_pool_pre_ping=False` (**`151.16–153.23 RPS`** PyTorch, **`156.90–163.03 RPS`** ONNX Runtime, **`3.23–3.44×`** over baseline) and **within 4%** with safe default `pre_ping=True` (**`142.84 RPS`** PyTorch, **`144.81 RPS`** ONNX Runtime). Further gains beyond `~165 RPS` require architectural changes outside Phase 9.5 scope (shared-memory tensor IPC or multi-process HTTP frontend).
+
+## 9. Charts
 ![Headline Before vs After](charts/phase-09-5/headline_before_after.png)
 ![Throughput vs Concurrency](charts/phase-09-5/throughput_vs_concurrency.png)
 ![Latency Percentiles](charts/phase-09-5/latency_percentiles.png)

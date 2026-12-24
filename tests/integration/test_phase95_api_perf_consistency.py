@@ -280,23 +280,67 @@ async def p95_env(tmp_path: Path):
     async with app.router.lifespan_context(app):
         app.state.deployment_router = router
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            yield {
-                "app": app,
-                "client": client,
-                "sf": sf,
-                "user": user,
-                "api_key": created_key.plaintext_key,
-                "api_key_id": created_key.record.id,
-                "api_key2": created_key2.plaintext_key,
-                "api_key2_id": created_key2.record.id,
-                "model": model,
-                "version": ver,
-                "artifact": art,
-                "deployment": dep,
-                "store": store,
-                "runtime": rt,
-                "payload": struct.pack("<4f", 1.0, 2.0, 3.0, 4.0),
-            }
+            try:
+                yield {
+                    "app": app,
+                    "client": client,
+                    "sf": sf,
+                    "user": user,
+                    "api_key": created_key.plaintext_key,
+                    "api_key_id": created_key.record.id,
+                    "api_key2": created_key2.plaintext_key,
+                    "api_key2_id": created_key2.record.id,
+                    "model": model,
+                    "version": ver,
+                    "artifact": art,
+                    "deployment": dep,
+                    "store": store,
+                    "runtime": rt,
+                    "payload": struct.pack("<4f", 1.0, 2.0, 3.0, 4.0),
+                }
+            finally:
+                # Clean up disposable records so reconciler tests never inherit active rows.
+                async with session_scope(sf) as s:
+                    await s.execute(
+                        text("DELETE FROM model_routing WHERE model_id = :mid"),
+                        {"mid": model.id},
+                    )
+                    await s.execute(
+                        text("DELETE FROM deployment_events WHERE deployment_id = :did"),
+                        {"did": dep.id},
+                    )
+                    await s.execute(
+                        text("DELETE FROM deployment_operations WHERE deployment_id = :did"),
+                        {"did": dep.id},
+                    )
+                    await s.execute(
+                        text("DELETE FROM deployments WHERE model_id = :mid"),
+                        {"mid": model.id},
+                    )
+                    await s.execute(
+                        text("DELETE FROM validation_records WHERE artifact_id = :aid"),
+                        {"aid": art.id},
+                    )
+                    await s.execute(
+                        text("DELETE FROM model_artifacts WHERE id = :aid"),
+                        {"aid": art.id},
+                    )
+                    await s.execute(
+                        text("DELETE FROM model_versions WHERE model_id = :mid"),
+                        {"mid": model.id},
+                    )
+                    await s.execute(
+                        text("DELETE FROM models WHERE id = :mid"),
+                        {"mid": model.id},
+                    )
+                    await s.execute(
+                        text("DELETE FROM api_keys WHERE user_id = :uid"),
+                        {"uid": user.id},
+                    )
+                    await s.execute(
+                        text("DELETE FROM users WHERE id = :uid"),
+                        {"uid": user.id},
+                    )
     await eng.dispose()
 
 
@@ -320,7 +364,7 @@ async def test_single_checkout_sql_count_and_debounced_last_used(p95_env: dict[s
         assert k1 is not None and k1.last_used_at is not None
         ts1 = k1.last_used_at
 
-    # Concurrent calls within debounce window -> NO UPDATE, 3 SQL queries, 1 checkout!
+    # Concurrent calls within debounce window -> NO UPDATE, 1 SQL query, 1 checkout!
     app.state.request_profiler.reset()
     rs = await asyncio.gather(
         *(
@@ -334,7 +378,7 @@ async def test_single_checkout_sql_count_and_debounced_last_used(p95_env: dict[s
     )
     assert all(r.status_code == 200 for r in rs)
     snap = app.state.request_profiler.snapshot(path_contains="/inference/")
-    assert snap["sql_queries_per_req_mean"] == 3.0
+    assert snap["sql_queries_per_req_mean"] == 1.0
     assert snap["db_checkouts_per_req_mean"] == 1.0
     assert snap["tx_commits_per_req_mean"] == 0.0
     assert snap["metadata_cache_hit_ratio"] == 1.0
@@ -532,5 +576,193 @@ async def test_pool_exhaustion_and_no_connection_leak(p95_env: dict[str, Any]) -
             with pytest.raises(SATimeoutError):
                 async with eng.connect() as _conn2:
                     pass
+    finally:
+        await eng.dispose()
+
+
+@pytest.mark.asyncio
+async def test_hot_path_jwt_deployment_selector_and_sa_core_fallback(
+    p95_env: dict[str, Any],
+) -> None:
+    """Exercise single-SQL JWT/explicit-deployment paths AND real SQLAlchemy Core fallback."""
+    from uuid import uuid4
+
+    from backend.auth.service import AuthError
+    from backend.auth.tokens import create_access_token
+    from backend.database.repositories.inference_hot_path import (
+        authenticate_and_fetch_context_pg,
+        authenticate_api_key_core,
+        authenticate_jwt_core,
+        fetch_active_or_deployed_context_core,
+        fetch_exact_validation_snapshot_core,
+    )
+
+    user = p95_env["user"]
+    mid = p95_env["model"].id
+    dep_id = p95_env["deployment"].id
+    key = p95_env["api_key"]
+    key_id = p95_env["api_key_id"]
+    sf = p95_env["sf"]
+    cfg = AuthConfig(jwt_secret=_JWT_SECRET)
+    token, _ = create_access_token(
+        user_id=user.id,
+        role=Role.ADMIN.value,
+        secret=_JWT_SECRET,
+        issuer=cfg.jwt_issuer,
+        audience=cfg.jwt_audience,
+        ttl_seconds=300,
+    )
+    eng = create_engine_from_settings(
+        DatabaseSettings(database_url=os.environ["INFERGRID_DATABASE_URL"])
+    )
+    try:
+        # 1. Single-SQL asyncpg fast path: JWT active route, JWT explicit deployment,
+        #    API key explicit deployment, and auth error precedence.
+        async with eng.connect() as conn:
+            res_jwt = await authenticate_and_fetch_context_pg(
+                conn,
+                raw_api_key=None,
+                bearer_token=token,
+                auth_cfg=cfg,
+                debounce_s=60,
+                model_id=mid,
+                deployment_id=None,
+            )
+            assert res_jwt is not None and res_jwt[0].auth_method == "jwt"
+            assert res_jwt[1] is not None and res_jwt[1]["dep_id"] == dep_id
+
+            res_jwt_dep = await authenticate_and_fetch_context_pg(
+                conn,
+                raw_api_key=None,
+                bearer_token=token,
+                auth_cfg=cfg,
+                debounce_s=60,
+                model_id=mid,
+                deployment_id=dep_id,
+            )
+            assert res_jwt_dep is not None and res_jwt_dep[1] is not None
+
+            res_key_dep = await authenticate_and_fetch_context_pg(
+                conn,
+                raw_api_key=key,
+                bearer_token=None,
+                auth_cfg=cfg,
+                debounce_s=60,
+                model_id=mid,
+                deployment_id=dep_id,
+            )
+            assert res_key_dep is not None and res_key_dep[0].auth_method == "api_key"
+            assert (
+                await authenticate_and_fetch_context_pg(
+                    conn,
+                    raw_api_key=None,
+                    bearer_token=None,
+                    auth_cfg=cfg,
+                    debounce_s=60,
+                    model_id=mid,
+                    deployment_id=None,
+                )
+                is None
+            )
+            with pytest.raises(AuthError, match="Invalid API key"):
+                await authenticate_and_fetch_context_pg(
+                    conn,
+                    raw_api_key="not-a-valid-format",
+                    bearer_token=None,
+                    auth_cfg=cfg,
+                    debounce_s=60,
+                    model_id=mid,
+                    deployment_id=None,
+                )
+            with pytest.raises(AuthError):
+                await authenticate_and_fetch_context_pg(
+                    conn,
+                    raw_api_key=None,
+                    bearer_token="bad.jwt.token",
+                    auth_cfg=cfg,
+                    debounce_s=60,
+                    model_id=mid,
+                    deployment_id=None,
+                )
+
+        # 2. Mark API key expired, verify error precedence on single-SQL path, then restore.
+        async with session_scope(sf) as s:
+            await s.execute(
+                update(ApiKeyORM)
+                .where(ApiKeyORM.id == key_id)
+                .values(expires_at=datetime.now(tz=UTC) - timedelta(seconds=10))
+            )
+        async with eng.connect() as conn:
+            with pytest.raises(AuthError, match="expired"):
+                await authenticate_and_fetch_context_pg(
+                    conn,
+                    raw_api_key=key,
+                    bearer_token=None,
+                    auth_cfg=cfg,
+                    debounce_s=60,
+                    model_id=mid,
+                    deployment_id=None,
+                )
+        async with session_scope(sf) as s:
+            await s.execute(update(ApiKeyORM).where(ApiKeyORM.id == key_id).values(expires_at=None))
+
+        # 3. Transactional connection forces SQLAlchemy Core fallback (in_transaction()==True)
+        async with eng.begin() as tx_conn:
+            assert (
+                await authenticate_and_fetch_context_pg(
+                    tx_conn,
+                    raw_api_key=key,
+                    bearer_token=None,
+                    auth_cfg=cfg,
+                    debounce_s=60,
+                    model_id=mid,
+                    deployment_id=None,
+                )
+                is None
+            )
+            p_api, wrote = await authenticate_api_key_core(tx_conn, key, debounce_s=0)
+            assert p_api.auth_method == "api_key" and wrote is True
+            p_jwt = await authenticate_jwt_core(tx_conn, token, cfg)
+            assert p_jwt.auth_method == "jwt"
+
+            with pytest.raises(AuthError, match="Invalid API key"):
+                await authenticate_api_key_core(tx_conn, "bad-key")
+            with pytest.raises(AuthError):
+                await authenticate_jwt_core(tx_conn, "bad.jwt.token", cfg)
+
+            ctx_none, desc_none = await fetch_active_or_deployed_context_core(
+                tx_conn, model_id=uuid4(), deployment_id=None
+            )
+            assert ctx_none is None and desc_none is None
+
+            ctx_data, ctx_desc = await fetch_active_or_deployed_context_core(
+                tx_conn, model_id=mid, deployment_id=dep_id
+            )
+            assert ctx_data is not None and ctx_desc is not None
+            _, snap_folded = await fetch_exact_validation_snapshot_core(
+                tx_conn, data=ctx_data, descriptor=ctx_desc
+            )
+            assert snap_folded.passed_batch_sizes == frozenset({1})
+
+            # Explicit legacy query path (when validation_entries is absent)
+            ctx_no_entries = {k: v for k, v in ctx_data.items() if k != "validation_entries"}
+            _, snap_legacy = await fetch_exact_validation_snapshot_core(
+                tx_conn, data=ctx_no_entries, descriptor=ctx_desc
+            )
+            assert snap_legacy.passed_batch_sizes == frozenset({1})
+
+            # Blank CPU hardware identity path
+            ctx_blank_cpu = dict(ctx_no_entries, device_identity="   ")
+            _, snap_blank_cpu = await fetch_exact_validation_snapshot_core(
+                tx_conn, data=ctx_blank_cpu, descriptor=ctx_desc
+            )
+            assert snap_blank_cpu.passed_batch_sizes == frozenset({1})
+
+            # Blank CUDA hardware identity yields empty eligibility
+            ctx_blank_cuda = dict(ctx_no_entries, device_type="cuda", device_identity="")
+            _, snap_blank_cuda = await fetch_exact_validation_snapshot_core(
+                tx_conn, data=ctx_blank_cuda, descriptor=ctx_desc
+            )
+            assert snap_blank_cuda.passed_batch_sizes == frozenset()
     finally:
         await eng.dispose()

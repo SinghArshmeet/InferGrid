@@ -315,3 +315,103 @@ async def test_binary_selector_header_validation_after_auth() -> None:
             _req([(b"x-model-version", b"1.0.0"), (b"x-model-version", b"2.0.0")])
         )
     assert dup_hdr.value.status_code == 400
+
+
+def test_hot_path_json_decode_folded_validation_and_skip_unchanged_snapshot() -> None:
+    from backend.database.repositories.inference_hot_path import (
+        _decode_json_field,
+        build_validation_snapshot_from_entries,
+        materialize_descriptor_from_context_row,
+    )
+    from backend.services.inference import InferenceGatewayService, LoadedModelProvenance
+    from engine.runtime.precision import format_execution_config_signature
+
+    # 1. _decode_json_field handles None, JSON strings (asyncpg), and dicts/lists (SQLAlchemy)
+    assert _decode_json_field(None, {}) == {}
+    assert _decode_json_field('{"a": 1}', {}) == {"a": 1}
+    assert _decode_json_field('["models:read"]', []) == ["models:read"]
+    assert _decode_json_field({"b": 2}, {}) == {"b": 2}
+
+    # 2. materialize_descriptor_from_context_row decodes JSONB strings even with metadata_cache=None
+    model_id, ver_id, art_id, dep_id = uuid4(), uuid4(), uuid4(), uuid4()
+    sha = "c" * 64
+    expected_sig = format_execution_config_signature(
+        input_signature="(-1,3,224,224):float32",
+        backend="onnxruntime",
+        device_type="cuda",
+        onnx_cudnn_conv_algo_search="HEURISTIC",
+    )
+    other_sig = format_execution_config_signature(
+        input_signature="(-1,3,224,224):float32",
+        backend="onnxruntime",
+        device_type="cuda",
+        onnx_cudnn_conv_algo_search="EXHAUSTIVE",
+    )
+    assert expected_sig != other_sig
+    row = {
+        "model_id": model_id,
+        "normalized_name": "resnet18",
+        "dep_id": dep_id,
+        "model_version_id": ver_id,
+        "artifact_id": art_id,
+        "version": "1.0.0",
+        "framework": "onnx",
+        "input_schema": '{"name":"input","shape":[-1,3,224,224],"dtype":"float32"}',
+        "output_schema": '{"name":"logits","shape":[-1,1000],"dtype":"float32"}',
+        "artifact_format": "onnx",
+        "sha256_digest": sha,
+        "size_bytes": 42,
+        "deployment_config": '{"onnx_cudnn_conv_algo_search":"HEURISTIC"}',
+        "backend": "onnxruntime",
+        "backend_version": "1.32.0",
+        "device_type": "cuda",
+        "device_identity": "NVIDIA RTX 4060",
+        "precision": "fp32",
+        "validation_policy_version": "combined_v1",
+        "validation_entries": [
+            f"1|validated_pass|{expected_sig}",
+            f"2|validated_pass|{expected_sig}",
+            f"2|validated_fail|{expected_sig}",
+            f"4|validated_pass|{other_sig}",
+            "bad-entry",
+        ],
+    }
+    assert materialize_descriptor_from_context_row(None, model_id=model_id) is None
+    desc = materialize_descriptor_from_context_row(row, model_id=model_id, metadata_cache=None)
+    assert desc is not None
+    assert row["deployment_config"] == {"onnx_cudnn_conv_algo_search": "HEURISTIC"}
+    assert desc.input_schema["shape"] == [-1, 3, 224, 224]
+
+    # 3. Folded validation entries keep exact signature and fail-override-pass
+    sig, snap = build_validation_snapshot_from_entries(data=row, descriptor=desc)
+    assert sig == expected_sig
+    assert snap.passed_batch_sizes == frozenset({1})
+    assert snap.failed_batch_sizes == frozenset({2})
+
+    # Blank CUDA device_identity never trusts validation entries
+    row_blank_cuda = dict(row, device_identity="   ")
+    _, blank_snap = build_validation_snapshot_from_entries(data=row_blank_cuda, descriptor=desc)
+    assert blank_snap.passed_batch_sizes == frozenset()
+    assert blank_snap.failed_batch_sizes == frozenset()
+
+    # 4. Gateway skips redundant runtime snapshot update when snapshot is unchanged
+    rt = MagicMock()
+    gw = InferenceGatewayService(rt)
+    gw.register_loaded_provenance(
+        LoadedModelProvenance(
+            model_id=model_id,
+            normalized_name="resnet18",
+            version_id=ver_id,
+            version="1.0.0",
+            artifact_id=art_id,
+            artifact_sha256=sha,
+            device="cuda",
+            precision="fp32",
+            deployment_id=dep_id,
+            instance_id="inst-1",
+            backend="pytorch",
+        )
+    )
+    gw.update_validation_snapshot("resnet18", "1.0.0", snap, instance_id="inst-1")
+    gw.update_validation_snapshot("resnet18", "1.0.0", snap, instance_id="inst-1")
+    assert rt.update_validation_snapshot.call_count == 1

@@ -7,10 +7,11 @@ provenance, precision eligibility, execution leases, dynamic batching, and
 error mapping remain strictly identical.
 
 Phase 9.5 hot path:
-- Uses a single pooled SQLAlchemy Core ``AsyncConnection`` checkout for live
-  authentication (single ``api_keys JOIN users`` query + debounced conditional
-  ``last_used_at`` update), live authorization, live model/route/deployment/
-  version/artifact state, and live exact-config validation evidence.
+- Uses a single pooled connection checkout with a single-SQL ``asyncpg``
+  autocommit fast path (and SQLAlchemy Core fallback) for live authentication,
+  debounced conditional ``last_used_at`` update, authorization, live
+  model/route/deployment/version/artifact state, and folded exact-config
+  validation evidence (all security checks run before model fields are used).
 - Releases the database connection BEFORE Redis rate limiting, body reading,
   lease acquisition, dynamic batching, and GPU execution.
 - Evaluates ``api`` and ``inference`` rate-limit policies in a single atomic
@@ -27,7 +28,7 @@ import struct
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID, uuid4
 
 from engine.contracts.configuration import DeviceKind, ExecutionMode, PrecisionKind, TensorDType
@@ -76,10 +77,12 @@ from backend.core.logging import get_request_id
 from backend.core.profiling import get_active_stage_record, time_stage
 from backend.database.repositories.deployment_repo import DeploymentRepository
 from backend.database.repositories.inference_hot_path import (
+    authenticate_and_fetch_context_pg,
     authenticate_api_key_core,
     authenticate_jwt_core,
     fetch_active_or_deployed_context_core,
     fetch_exact_validation_snapshot_core,
+    materialize_descriptor_from_context_row,
 )
 from backend.database.repositories.registry_repo import SqlAlchemyRegistryRepository
 from backend.database.session import get_pool_diagnostics, session_scope
@@ -303,29 +306,46 @@ async def _resolve_core_auth_and_context(
         diag.enter_session()
     try:
         async with engine.connect() as conn:
-            # 1. Live authentication (1 SQL JOIN for API keys, 1 PK query for JWT).
+            prefetched_row: dict[str, Any] | None = None
+            used_combined = False
+            # 1. Fast path: single-round-trip asyncpg autocommit auth + live context.
             try:
-                with time_stage("auth_total_ms", accumulate=False):
-                    if raw_api_key:
-                        principal, did_write = await authenticate_api_key_core(
+                if raw_api_key or bearer_token:
+                    with time_stage("auth_total_ms", accumulate=False):
+                        combined = await authenticate_and_fetch_context_pg(
                             conn,
-                            raw_api_key,
+                            raw_api_key=raw_api_key,
+                            bearer_token=bearer_token,
+                            auth_cfg=cfg,
                             debounce_s=settings.api_key_last_used_debounce_s,
+                            model_id=model_id,
+                            deployment_id=deployment_id_selector,
                         )
-                        if did_write:
-                            t_c0 = time.perf_counter() if rec is not None else 0.0
-                            await conn.commit()
-                            if rec is not None:
-                                rec.record_commit(
-                                    (time.perf_counter() - t_c0) * 1000.0, bucket="auth"
-                                )
-                    elif bearer_token:
-                        principal = await authenticate_jwt_core(conn, bearer_token, cfg)
-                    else:
-                        raise HTTPException(
-                            status_code=status.HTTP_401_UNAUTHORIZED,
-                            detail="Authentication required.",
-                        )
+                    if combined is not None:
+                        principal, prefetched_row = combined
+                        used_combined = True
+                if not used_combined:
+                    with time_stage("auth_total_ms", accumulate=False):
+                        if raw_api_key:
+                            principal, did_write = await authenticate_api_key_core(
+                                conn,
+                                raw_api_key,
+                                debounce_s=settings.api_key_last_used_debounce_s,
+                            )
+                            if did_write:
+                                t_c0 = time.perf_counter() if rec is not None else 0.0
+                                await conn.commit()
+                                if rec is not None:
+                                    rec.record_commit(
+                                        (time.perf_counter() - t_c0) * 1000.0, bucket="auth"
+                                    )
+                        elif bearer_token:
+                            principal = await authenticate_jwt_core(conn, bearer_token, cfg)
+                        else:
+                            raise HTTPException(
+                                status_code=status.HTTP_401_UNAUTHORIZED,
+                                detail="Authentication required.",
+                            )
             except AuthError as exc:
                 raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
@@ -341,14 +361,22 @@ async def _resolve_core_auth_and_context(
             if post_auth_check is not None:
                 post_auth_check()
 
-            # 2. Live model/route/deployment/version/artifact state in 1 SQL JOIN.
+            # 2. Live model/route/deployment/version/artifact state + validation snapshot.
             with time_stage("meta_db_total_ms", accumulate=False):
-                raw_data, raw_desc = await fetch_active_or_deployed_context_core(
-                    conn,
-                    model_id=model_id,
-                    deployment_id=deployment_id_selector,
-                    metadata_cache=meta_cache,
-                )
+                if used_combined:
+                    raw_data = prefetched_row
+                    raw_desc = materialize_descriptor_from_context_row(
+                        raw_data,
+                        model_id=model_id,
+                        metadata_cache=meta_cache,
+                    )
+                else:
+                    raw_data, raw_desc = await fetch_active_or_deployed_context_core(
+                        conn,
+                        model_id=model_id,
+                        deployment_id=deployment_id_selector,
+                        metadata_cache=meta_cache,
+                    )
                 data, descriptor = _validate_core_context_row(
                     data=raw_data,
                     descriptor=raw_desc,
