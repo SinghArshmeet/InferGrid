@@ -167,6 +167,21 @@ _SQL_EXACT_VALIDATION_ROWS = text(
     """
 )
 
+_SQL_EXACT_VALIDATION_ROWS_ANY_CPU_HW = text(
+    """
+    SELECT batch_size, validation_status
+    FROM validation_records
+    WHERE artifact_id = :artifact_id
+      AND artifact_digest = :artifact_digest
+      AND backend = :backend
+      AND backend_version = :backend_version
+      AND device_type = :device_type
+      AND precision = :precision
+      AND input_signature = :input_signature
+      AND validation_policy_version = :validation_policy_version
+    """
+)
+
 
 @dataclass(frozen=True)
 class HotInferenceContext:
@@ -397,23 +412,24 @@ async def fetch_exact_validation_snapshot_core(
     passed: set[int] = set()
     failed: set[int] = set()
     if not (device_type == "cuda" and not hw_id):
+        params: dict[str, Any] = {
+            "artifact_id": descriptor.artifact_id,
+            "artifact_digest": descriptor.sha256_digest,
+            "backend": backend,
+            "backend_version": backend_version,
+            "device_type": device_type,
+            "precision": precision,
+            "input_signature": sig,
+            "validation_policy_version": policy_version,
+        }
+        if hw_id:
+            params["device_hardware_identity"] = hw_id
+            val_sql = _SQL_EXACT_VALIDATION_ROWS
+        else:
+            # Matches build_artifact_validation_snapshot when CPU device_identity is omitted.
+            val_sql = _SQL_EXACT_VALIDATION_ROWS_ANY_CPU_HW
         with time_stage("validation_lookup_ms"):
-            rows = (
-                await conn.execute(
-                    _SQL_EXACT_VALIDATION_ROWS,
-                    {
-                        "artifact_id": descriptor.artifact_id,
-                        "artifact_digest": descriptor.sha256_digest,
-                        "backend": backend,
-                        "backend_version": backend_version,
-                        "device_type": device_type,
-                        "device_hardware_identity": hw_id,
-                        "precision": precision,
-                        "input_signature": sig,
-                        "validation_policy_version": policy_version,
-                    },
-                )
-            ).all()
+            rows = (await conn.execute(val_sql, params)).all()
         for batch_size, val_status in rows:
             bs_int = int(str(batch_size))
             if val_status == "validated_pass":

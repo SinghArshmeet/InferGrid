@@ -282,6 +282,7 @@ async def _resolve_core_auth_and_context(
     deployment_id_selector: UUID | None,
     artifact_id_selector: UUID | None,
     artifact_sha256_selector: str | None,
+    post_auth_check: Callable[[], None] | None = None,
 ) -> tuple[AuthenticatedPrincipal, _ResolvedAdmissionContext]:
     """Single-checkout SQLAlchemy Core auth + live context + live validation."""
     raw_api_key, bearer_token = extract_auth_credentials(authorization, x_api_key)
@@ -336,6 +337,9 @@ async def _resolve_core_auth_and_context(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Insufficient permissions for this operation.",
                 )
+
+            if post_auth_check is not None:
+                post_auth_check()
 
             # 2. Live model/route/deployment/version/artifact state in 1 SQL JOIN.
             with time_stage("meta_db_total_ms", accumulate=False):
@@ -776,6 +780,31 @@ async def _dispatch_inference(
     return infer_resp, used_prov, ctx.version, resolved_deployment_id
 
 
+def _validate_binary_selector_headers(request: Request) -> None:
+    """Reject malformed or duplicate selector headers with HTTP 400 after auth."""
+    for hdr_name in (HDR_DEPLOYMENT_ID, HDR_ARTIFACT_ID):
+        vals = request.headers.getlist(hdr_name)
+        if len(vals) > 1:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Duplicate header '{hdr_name}' is not permitted.",
+            )
+        if len(vals) == 1 and vals[0].strip():
+            try:
+                UUID(vals[0].strip())
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Invalid UUID in '{hdr_name}'.",
+                ) from exc
+    for hdr_name in (HDR_MODEL_VERSION, HDR_ARTIFACT_SHA256):
+        if len(request.headers.getlist(hdr_name)) > 1:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Duplicate header '{hdr_name}' is not permitted.",
+            )
+
+
 def _can_use_core_hot_path(
     request: Request,
     *,
@@ -821,6 +850,7 @@ async def _admit_with_fallback(
             deployment_id_selector=deployment_id_selector,
             artifact_id_selector=artifact_id_selector,
             artifact_sha256_selector=artifact_sha256_selector,
+            post_auth_check=post_auth_check,
         )
         with time_stage("rate_limit_api_ms"):
             await enforce_rate_limits_many(
@@ -831,8 +861,6 @@ async def _admit_with_fallback(
                     ("inference", principal.actor_label),
                 ],
             )
-        if post_auth_check is not None:
-            post_auth_check()
         return ctx
 
     # Fallback path (e.g. unit test mocks or explicit version without deployment_id)
@@ -1036,6 +1064,7 @@ async def run_inference_binary(
         deployment_id_selector=_parse_optional_uuid_header(request, HDR_DEPLOYMENT_ID),
         artifact_id_selector=_parse_optional_uuid_header(request, HDR_ARTIFACT_ID),
         artifact_sha256_selector=_parse_optional_str_header(request, HDR_ARTIFACT_SHA256),
+        post_auth_check=lambda: _validate_binary_selector_headers(request),
     )
 
     with time_stage("binary_decode_ms", accumulate=False):

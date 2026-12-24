@@ -230,3 +230,89 @@ async def test_read_exact_binary_body_single_and_multi_chunk() -> None:
     with pytest.raises(HTTPException) as exc_nan:
         validate_binary_finite(bad, TensorDType.FLOAT32)
     assert exc_nan.value.status_code == 400
+
+
+def test_metadata_cache_invalidate_key_and_clear_bounded() -> None:
+    cache = ImmutableMetadataCache(max_entries=2, ttl_s=60.0)
+    d1 = _make_desc(sha="1" * 64)
+    k1 = cache.make_key(d1.version_id, d1.artifact_id, d1.sha256_digest)
+    cache.put(k1, d1)
+    gen0 = cache.metrics()["generation"]
+    cache.invalidate_key(k1)
+    assert cache.get(k1) is None
+    assert cache.put(k1, d1, expected_generation=gen0) is False
+    assert cache.metrics()["stale_writes_rejected"] == 1
+    assert cache.put(k1, d1) is True
+    cache.clear()
+    assert cache.metrics()["entries"] == 0
+    assert not hasattr(cache, "_key_generations")
+
+
+@pytest.mark.asyncio
+async def test_check_many_edge_cases_and_redis_error() -> None:
+    from redis.exceptions import RedisError
+
+    redis_mgr = MagicMock()
+    client = AsyncMock()
+    client.eval.return_value = [1, 1, 0]
+    redis_mgr.client = client
+    limiter = RedisRateLimiter(redis_mgr)
+    p_closed = RateLimitPolicy(name="api", limit=10, window_seconds=60, fail_closed=True)
+    p_open = RateLimitPolicy(name="open", limit=10, window_seconds=60, fail_closed=False)
+
+    assert await limiter.check_many([]) == []
+    single = await limiter.check_many([(p_closed, "u1")])
+    assert len(single) == 1 and single[0].allowed is True
+
+    client.eval.side_effect = RedisError("boom")
+    with pytest.raises(RateLimiterUnavailableError):
+        await limiter.check_many([(p_closed, "u1"), (p_open, "u1")])
+    degraded = await limiter.check_many([(p_open, "u1"), (p_open, "u2")])
+    assert len(degraded) == 2 and all(r.degraded and r.allowed for r in degraded)
+
+
+@pytest.mark.asyncio
+async def test_metadata_cache_loader_exception_propagates_and_cleans_inflight() -> None:
+    cache = ImmutableMetadataCache(max_entries=4, ttl_s=60.0)
+    desc = _make_desc()
+    key = cache.make_key(desc.version_id, desc.artifact_id, desc.sha256_digest)
+
+    async def _boom() -> ImmutableArtifactDescriptor | None:
+        raise RuntimeError("db down")
+
+    with pytest.raises(RuntimeError, match="db down"):
+        await cache.get_or_load(key, _boom)
+    assert cache.metrics()["inflight"] == 0
+    assert cache.get(key) is None
+
+
+def test_profiler_negative_and_rollback_counters() -> None:
+    rec = RequestStageRecord(path="/api/v1/inference/x", method="POST")
+    rec.add_ms("auth_total_ms", -5.0)
+    rec.record_db_checkout(0.5, bucket="meta")
+    rec.record_commit(0.4, bucket="meta")
+    rec.record_db_hold(1.2)
+    rec.record_rollback()
+    assert rec.stages_ms["auth_total_ms"] == 0.0
+    assert rec.stages_ms["meta_db_acquire_ms"] == 0.5
+    assert rec.stages_ms["meta_tx_commit_ms"] == 0.4
+    assert rec.tx_rollbacks == 1
+
+
+@pytest.mark.asyncio
+async def test_binary_selector_header_validation_after_auth() -> None:
+    from backend.api.routes_v1.inference import _validate_binary_selector_headers
+    from starlette.requests import Request
+
+    def _req(headers: list[tuple[bytes, bytes]]) -> Request:
+        return Request({"type": "http", "method": "POST", "path": "/", "headers": headers})
+
+    _validate_binary_selector_headers(_req([]))
+    with pytest.raises(HTTPException) as bad_uuid:
+        _validate_binary_selector_headers(_req([(b"x-deployment-id", b"not-a-uuid")]))
+    assert bad_uuid.value.status_code == 400
+    with pytest.raises(HTTPException) as dup_hdr:
+        _validate_binary_selector_headers(
+            _req([(b"x-model-version", b"1.0.0"), (b"x-model-version", b"2.0.0")])
+        )
+    assert dup_hdr.value.status_code == 400

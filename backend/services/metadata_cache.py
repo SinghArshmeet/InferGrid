@@ -63,7 +63,6 @@ class ImmutableMetadataCache:
         self._entries: OrderedDict[str, _CacheEntry] = OrderedDict()
         self._inflight: dict[str, asyncio.Future[ImmutableArtifactDescriptor | None]] = {}
         self._generation = 0
-        self._key_generations: dict[str, int] = {}
 
         # Bounded observability counters
         self._hits = 0
@@ -103,8 +102,8 @@ class ImmutableMetadataCache:
         *,
         expected_generation: int | None = None,
     ) -> bool:
-        """Insert value unless an invalidation bumped the global/key generation."""
-        cur_gen = max(self._generation, self._key_generations.get(key, 0))
+        """Insert value unless an invalidation bumped the global generation."""
+        cur_gen = self._generation
         if expected_generation is not None and expected_generation < cur_gen:
             self._stale_writes_rejected += 1
             return False
@@ -145,7 +144,7 @@ class ImmutableMetadataCache:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[ImmutableArtifactDescriptor | None] = loop.create_future()
         self._inflight[key] = fut
-        start_gen = max(self._generation, self._key_generations.get(key, 0))
+        start_gen = self._generation
         try:
             loaded = await loader()
             if loaded is not None:
@@ -163,7 +162,6 @@ class ImmutableMetadataCache:
 
     def invalidate_key(self, key: str) -> None:
         self._generation += 1
-        self._key_generations[key] = self._generation
         self._entries.pop(key, None)
         self._invalidations += 1
 
@@ -174,7 +172,6 @@ class ImmutableMetadataCache:
         removed = 0
         for k in [k for k in self._entries if k.startswith(prefix)]:
             self._entries.pop(k, None)
-            self._key_generations[k] = self._generation
             removed += 1
         self._invalidations += max(1, removed)
         return removed
@@ -182,7 +179,6 @@ class ImmutableMetadataCache:
     def clear(self) -> None:
         self._generation += 1
         self._entries.clear()
-        self._key_generations.clear()
         self._invalidations += 1
 
     def metrics(self) -> dict[str, int | float]:
