@@ -12,7 +12,10 @@ from engine.contracts.configuration import (
     ModelSpec,
     PrecisionKind,
 )
-from engine.runtime.precision import ArtifactBatchValidationSnapshot
+from engine.runtime.precision import (
+    ArtifactBatchValidationSnapshot,
+    format_execution_config_signature,
+)
 
 from backend.registry.contracts import (
     ArtifactFormat,
@@ -213,6 +216,10 @@ async def resolve_verified_model_spec(
     artifact_format: ArtifactFormat | None = None,
     instance_id: str | None = None,
     require_hardware_identity: bool | None = None,
+    allow_tf32: bool = False,
+    onnx_graph_opt_level: str = "all",
+    onnx_enable_io_binding: bool = False,
+    onnx_cudnn_conv_algo_search: str = "EXHAUSTIVE",
 ) -> tuple[ModelSpec, ArtifactRecord]:
     """Deterministically resolve, verify, and translate a registered artifact into ``ModelSpec``.
 
@@ -257,7 +264,16 @@ async def resolve_verified_model_spec(
         ev_list = await registry.list_validation_records_for_version(version.id)
         in_shape = tuple(int(d) for d in version.input_schema["shape"])
         in_dtype = str(version.input_schema.get("dtype", "float32"))
-        sig = f"({','.join(str(d) for d in in_shape)}):{in_dtype}"
+        base_sig = f"({','.join(str(d) for d in in_shape)}):{in_dtype}"
+        sig = format_execution_config_signature(
+            input_signature=base_sig,
+            backend=resolved_backend.value,
+            device_type=device.value,
+            allow_tf32=allow_tf32,
+            onnx_graph_opt_level=onnx_graph_opt_level,
+            onnx_enable_io_binding=onnx_enable_io_binding,
+            onnx_cudnn_conv_algo_search=onnx_cudnn_conv_algo_search,
+        )
         evidence = match_validation_evidence(
             ev_list,
             artifact=artifact,
@@ -300,6 +316,10 @@ async def resolve_verified_model_spec(
         warmup_iterations=warmup_iterations,
         artifact_path=str(resolved_path),
         instance_id=instance_id,
+        allow_tf32=allow_tf32,
+        onnx_graph_opt_level=onnx_graph_opt_level,
+        onnx_enable_io_binding=onnx_enable_io_binding,
+        onnx_cudnn_conv_algo_search=onnx_cudnn_conv_algo_search,
     )
     if snapshot is not None:
         spec = replace(spec, validation_snapshot=snapshot)

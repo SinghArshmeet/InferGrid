@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 from engine.contracts.configuration import DeviceKind, ModelIdentity, PrecisionKind
 from engine.contracts.metadata import HardwareCapabilities, ModelLifecycleState
 from engine.runtime.exceptions import EngineError, EngineErrorCode
+from engine.runtime.precision import format_execution_config_signature
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from backend.core.logging import get_logger
@@ -472,6 +473,10 @@ class DeploymentController:
                         artifact_sha256=dep.artifact_sha256,
                         instance_id=instance_id,
                         require_hardware_identity=(dep.device_type == "cuda"),
+                        allow_tf32=dep_cfg.allow_tf32,
+                        onnx_graph_opt_level=dep_cfg.onnx_graph_opt_level,
+                        onnx_enable_io_binding=dep_cfg.onnx_enable_io_binding,
+                        onnx_cudnn_conv_algo_search=dep_cfg.onnx_cudnn_conv_algo_search,
                     )
                 except RegistryError as exc:
                     raise _map_registry_error(exc) from exc
@@ -1043,6 +1048,7 @@ class DeploymentController:
                 model = await self._load_eligible_model(registry, tgt.model_id)
                 version = await self._load_eligible_version(registry, model, tgt.model_version_id)
                 try:
+                    tgt_cfg = DeploymentConfig.from_dict(tgt.deployment_config)
                     await resolve_verified_model_spec(
                         registry=registry,
                         store=self._store,
@@ -1052,14 +1058,16 @@ class DeploymentController:
                         device=DeviceKind(tgt.device_type),
                         precision=PrecisionKind(tgt.precision),
                         device_hardware_identity=tgt.device_identity or None,
-                        batch_size=DeploymentConfig.from_dict(
-                            tgt.deployment_config
-                        ).validation_batch_size,
+                        batch_size=tgt_cfg.validation_batch_size,
                         require_validation_evidence=True,
                         max_batch_size=tgt.max_batch_size,
                         artifact_id=tgt.artifact_id,
                         artifact_sha256=tgt.artifact_sha256,
                         require_hardware_identity=(tgt.device_type == "cuda"),
+                        allow_tf32=tgt_cfg.allow_tf32,
+                        onnx_graph_opt_level=tgt_cfg.onnx_graph_opt_level,
+                        onnx_enable_io_binding=tgt_cfg.onnx_enable_io_binding,
+                        onnx_cudnn_conv_algo_search=tgt_cfg.onnx_cudnn_conv_algo_search,
                     )
                 except RegistryError as exc:
                     raise _map_registry_error(exc) from exc
@@ -1105,7 +1113,17 @@ class DeploymentController:
             ev_list = await registry.list_validation_records_for_version(version.id)
             in_shape = tuple(int(d) for d in version.input_schema["shape"])
             in_dtype = str(version.input_schema.get("dtype", "float32"))
-            sig = f"({','.join(str(d) for d in in_shape)}):{in_dtype}"
+            base_sig = f"({','.join(str(d) for d in in_shape)}):{in_dtype}"
+            dep_cfg_ref = DeploymentConfig.from_dict(dep.deployment_config)
+            sig = format_execution_config_signature(
+                input_signature=base_sig,
+                backend=dep.backend,
+                device_type=dep.device_type,
+                allow_tf32=dep_cfg_ref.allow_tf32,
+                onnx_graph_opt_level=dep_cfg_ref.onnx_graph_opt_level,
+                onnx_enable_io_binding=dep_cfg_ref.onnx_enable_io_binding,
+                onnx_cudnn_conv_algo_search=dep_cfg_ref.onnx_cudnn_conv_algo_search,
+            )
             snapshot = build_artifact_validation_snapshot(
                 ev_list,
                 model=model,

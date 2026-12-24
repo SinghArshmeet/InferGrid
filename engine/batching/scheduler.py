@@ -28,6 +28,7 @@ from engine.runtime.exceptions import EngineError, EngineErrorCode
 from engine.runtime.precision import (
     ArtifactBatchValidationSnapshot,
     enforce_artifact_batch_eligibility,
+    format_execution_config_signature,
 )
 from engine.workers.protocol import MAX_FRAME_BYTES
 
@@ -404,6 +405,18 @@ class DynamicBatchScheduler:
 
         cfg = spec.backend_config
         eff_mode = ExecutionMode(compat_key.execution_mode)
+        base_sig = (
+            f"({','.join(str(d) for d in spec.input_spec.shape)}):{spec.input_spec.dtype.value}"
+        )
+        expected_sig = format_execution_config_signature(
+            input_signature=base_sig,
+            backend=cfg.backend.value,
+            device_type=cfg.device.value,
+            allow_tf32=cfg.precision.allow_tf32,
+            onnx_graph_opt_level=cfg.onnx_graph_opt_level,
+            onnx_enable_io_binding=cfg.onnx_enable_io_binding,
+            onnx_cudnn_conv_algo_search=cfg.onnx_cudnn_conv_algo_search,
+        )
         seen_snaps: set[int] = set()
         for snap in snapshots:
             sid = id(snap)
@@ -420,6 +433,8 @@ class DynamicBatchScheduler:
                 precision=cfg.precision.requested,
                 batch_size=total_samples,
                 execution_mode=eff_mode,
+                expected_input_signature=expected_sig,
+                expected_backend=cfg.backend.value,
             )
 
     def _purge_expired_items(self, now_ns: int) -> None:

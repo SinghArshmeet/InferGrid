@@ -36,6 +36,36 @@ _OPT_LEVEL_MAP: dict[str, str] = {
     "all": "ORT_ENABLE_ALL",
 }
 
+# Legitimate shape/metadata operators ORT may place on CPUExecutionProvider
+# without transferring compute tensors off the GPU.
+_ALLOWED_CPU_METADATA_OPS: frozenset[str] = frozenset(
+    {"Shape", "Constant", "ConstantOfShape", "Identity"}
+)
+
+
+def _check_graph_assignment_no_cpu_compute(assignments: Any) -> None:
+    """Reject CUDA sessions where compute operators were partitioned onto CPU."""
+    offending: list[str] = []
+    for subgraph in assignments or ():
+        ep_name = str(getattr(subgraph, "ep_name", ""))
+        if ep_name != "CPUExecutionProvider":
+            continue
+        get_nodes = getattr(subgraph, "get_nodes", None)
+        nodes = get_nodes() if callable(get_nodes) else ()
+        for node in nodes:
+            op_type = str(getattr(node, "op_type", "unknown"))
+            if op_type not in _ALLOWED_CPU_METADATA_OPS:
+                node_name = str(getattr(node, "name", ""))
+                offending.append(f"{op_type}({node_name})" if node_name else op_type)
+    if offending:
+        sample = ", ".join(offending[:5])
+        raise EngineError(
+            EngineErrorCode.UNSUPPORTED_DEVICE,
+            "ONNX Runtime partitioned compute operator(s) onto CPUExecutionProvider "
+            f"for a CUDA-requested session ({len(offending)} op(s): {sample}). "
+            "Refusing silent partial CPU execution.",
+        )
+
 
 def _is_oom_error(exc: BaseException) -> bool:
     msg = str(exc).lower()
@@ -128,6 +158,8 @@ class ONNXRuntimeBackend(InferenceBackend):
         self._norm_mean: np.ndarray[Any, Any] | None = None
         self._norm_std: np.ndarray[Any, Any] | None = None
         self._loaded: bool = False
+        self._provider_failed: bool = False
+        self._fallback_disabled: bool = False
         self._oom_count: int = 0
         self._session_init_ms: float = 0.0
         self._last_profile_file: str | None = None
@@ -139,6 +171,10 @@ class ONNXRuntimeBackend(InferenceBackend):
     @property
     def is_loaded(self) -> bool:
         return self._loaded and self._session is not None
+
+    @property
+    def fallback_disabled(self) -> bool:
+        return self._fallback_disabled
 
     @property
     def active_providers(self) -> tuple[str, ...]:
@@ -253,6 +289,12 @@ class ONNXRuntimeBackend(InferenceBackend):
             so.inter_op_num_threads = 1
 
         if cfg.device is DeviceKind.CUDA:
+            # Prevent ORT from silently partitioning compute onto CPU during session creation
+            # and record EP graph assignments so we can verify zero unexpected CPU compute ops.
+            so.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+            so.add_session_config_entry("session.record_ep_graph_assignment_info", "1")
+            # Do NOT explicitly list CPUExecutionProvider as a fallback provider.
+            # (ORT 1.32 still appends CPU internally for legitimate metadata/shape ops only.)
             providers: list[Any] = [
                 (
                     "CUDAExecutionProvider",
@@ -264,7 +306,6 @@ class ONNXRuntimeBackend(InferenceBackend):
                         "use_tf32": 1 if cfg.precision.allow_tf32 else 0,
                     },
                 ),
-                "CPUExecutionProvider",
             ]
         else:
             providers = ["CPUExecutionProvider"]
@@ -291,6 +332,10 @@ class ONNXRuntimeBackend(InferenceBackend):
             ) from exc
 
         self._session_init_ms = round(elapsed_ms(t0), 3)
+        fallback_disabled = False
+        if cfg.device is DeviceKind.CUDA and hasattr(session, "disable_fallback"):
+            session.disable_fallback()
+            fallback_disabled = True
         active = [str(p) for p in session.get_providers()]
         try:
             _check_provider_placement(
@@ -298,6 +343,10 @@ class ONNXRuntimeBackend(InferenceBackend):
                 available_providers=available_providers,
                 active_providers=active,
             )
+            if cfg.device is DeviceKind.CUDA and hasattr(
+                session, "get_provider_graph_assignment_info"
+            ):
+                _check_graph_assignment_no_cpu_compute(session.get_provider_graph_assignment_info())
         except EngineError:
             self.unload()
             raise
@@ -341,6 +390,8 @@ class ONNXRuntimeBackend(InferenceBackend):
         self._enable_io_binding = bool(cfg.onnx_enable_io_binding and cfg.device is DeviceKind.CUDA)
         self._norm_mean = norm_mean
         self._norm_std = norm_std
+        self._provider_failed = False
+        self._fallback_disabled = fallback_disabled
         self._loaded = True
         return metadata
 
@@ -433,6 +484,22 @@ class ONNXRuntimeBackend(InferenceBackend):
         d2h_ms = elapsed_ms(d2h_start)
         return out_np, h2d_ms, exec_ms, d2h_ms
 
+    def _verify_runtime_provider(self) -> None:
+        """Fail closed if a CUDA session ever loses CUDAExecutionProvider at runtime."""
+        if self._spec is None or self._session is None:
+            return
+        if self._spec.backend_config.device is not DeviceKind.CUDA:
+            return
+        active = [str(p) for p in self._session.get_providers()]
+        if not active or active[0] != "CUDAExecutionProvider":
+            self._provider_failed = True
+            self._active_providers = tuple(active)
+            raise EngineError(
+                EngineErrorCode.UNSUPPORTED_DEVICE,
+                "ONNX Runtime switched away from CUDAExecutionProvider at runtime "
+                f"(active={active}). Refusing silent CPU execution.",
+            )
+
     def infer(
         self,
         payload: TensorPayload,
@@ -443,9 +510,17 @@ class ONNXRuntimeBackend(InferenceBackend):
                 EngineErrorCode.MODEL_NOT_READY,
                 "Cannot infer: ONNX Runtime backend has no loaded model.",
             )
+        if self._provider_failed:
+            raise EngineError(
+                EngineErrorCode.UNSUPPORTED_DEVICE,
+                "ONNX Runtime CUDA session is unhealthy after an execution-provider failure; "
+                "reload required.",
+            )
 
         worker_start = now_ns()
         try:
+            self._verify_runtime_provider()
+
             # 1. Input prep
             prep_start = now_ns()
             np_in_dtype = np.float32 if payload.dtype is TensorDType.FLOAT32 else np.float16
@@ -465,6 +540,8 @@ class ONNXRuntimeBackend(InferenceBackend):
                 raw_outs = self._session.run([self._output_name], {self._input_name: arr})
                 exec_ms = elapsed_ms(exec_start)
                 out_np = np.ascontiguousarray(raw_outs[0], dtype=np.float32)
+
+            self._verify_runtime_provider()
 
             # 5. Output serialization
             out_prep_start = now_ns()
@@ -499,6 +576,11 @@ class ONNXRuntimeBackend(InferenceBackend):
                     f"ONNX Runtime ran out of memory during inference: {exc}",
                     retryable=True,
                 ) from exc
+            msg = str(exc).lower()
+            if self._spec.backend_config.device is DeviceKind.CUDA and (
+                "cuda" in msg or "cudnn" in msg or "execution provider" in msg or "ep " in msg
+            ):
+                self._provider_failed = True
             raise EngineError(
                 EngineErrorCode.BACKEND_ERROR,
                 f"ONNX Runtime inference failed: {exc}",
@@ -525,7 +607,7 @@ class ONNXRuntimeBackend(InferenceBackend):
         return MemoryUsage(cpu_rss_mib=read_process_rss_mib())
 
     def health_check(self) -> bool:
-        return self._loaded and self._session is not None
+        return self._loaded and not self._provider_failed and self._session is not None
 
     def unload(self) -> None:
         self._session = None
@@ -536,4 +618,6 @@ class ONNXRuntimeBackend(InferenceBackend):
         self._norm_mean = None
         self._norm_std = None
         self._loaded = False
+        self._provider_failed = False
+        self._fallback_disabled = False
         gc.collect()

@@ -62,6 +62,10 @@ class DeploymentConfig:
     require_memory_telemetry: bool = True
     unload_previous_on_activate: bool = True
     max_retries: int = 3
+    allow_tf32: bool = False
+    onnx_graph_opt_level: str = "all"
+    onnx_enable_io_binding: bool = False
+    onnx_cudnn_conv_algo_search: str = "EXHAUSTIVE"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -75,10 +79,20 @@ class DeploymentConfig:
             "require_memory_telemetry": self.require_memory_telemetry,
             "unload_previous_on_activate": self.unload_previous_on_activate,
             "max_retries": self.max_retries,
+            "allow_tf32": self.allow_tf32,
+            "onnx_graph_opt_level": self.onnx_graph_opt_level,
+            "onnx_enable_io_binding": self.onnx_enable_io_binding,
+            "onnx_cudnn_conv_algo_search": self.onnx_cudnn_conv_algo_search,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> DeploymentConfig:
+        opt_level = str(data.get("onnx_graph_opt_level", "all"))
+        algo = str(data.get("onnx_cudnn_conv_algo_search", "EXHAUSTIVE"))
+        if opt_level not in {"disabled", "basic", "extended", "all"}:
+            raise ValueError(f"Invalid onnx_graph_opt_level: '{opt_level}'.")
+        if algo not in {"EXHAUSTIVE", "HEURISTIC", "DEFAULT"}:
+            raise ValueError(f"Invalid onnx_cudnn_conv_algo_search: '{algo}'.")
         return cls(
             warmup_iterations=int(data.get("warmup_iterations", 1)),
             drain_timeout_s=float(data.get("drain_timeout_s", 30.0)),
@@ -94,6 +108,10 @@ class DeploymentConfig:
             require_memory_telemetry=bool(data.get("require_memory_telemetry", True)),
             unload_previous_on_activate=bool(data.get("unload_previous_on_activate", True)),
             max_retries=int(data.get("max_retries", 3)),
+            allow_tf32=bool(data.get("allow_tf32", False)),
+            onnx_graph_opt_level=opt_level,
+            onnx_enable_io_binding=bool(data.get("onnx_enable_io_binding", False)),
+            onnx_cudnn_conv_algo_search=algo,
         )
 
 

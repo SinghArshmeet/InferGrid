@@ -501,10 +501,22 @@ async def test_dynamic_batching_ineligible_batch_sizes_no_starvation() -> None:
     from engine.batching.contracts import BatchingConfig
     from engine.batching.scheduler import DynamicBatchScheduler
     from engine.contracts.responses import InferenceResponse, InferenceTiming
-    from engine.runtime.precision import ArtifactBatchValidationSnapshot
+    from engine.runtime.precision import (
+        ArtifactBatchValidationSnapshot,
+        format_execution_config_signature,
+    )
 
     sha = "a" * 64
     dispatched_sizes: list[int] = []
+    ort_sig = format_execution_config_signature(
+        input_signature="(-1,3,16,16):float32",
+        backend="onnxruntime",
+        device_type="cuda",
+        allow_tf32=False,
+        onnx_graph_opt_level="all",
+        onnx_enable_io_binding=False,
+        onnx_cudnn_conv_algo_search="EXHAUSTIVE",
+    )
 
     async def _fake_exec(
         batch_req: InferenceRequest,
@@ -550,7 +562,7 @@ async def test_dynamic_batching_ineligible_batch_sizes_no_starvation() -> None:
         device_type="cuda",
         device_hardware_identity="RTX",
         precision="fp32",
-        input_signature="(-1,3,16,16):float32",
+        input_signature=ort_sig,
         policy_version="combined_v1",
         passed_batch_sizes=frozenset({1, 4, 8}),
         failed_batch_sizes=frozenset({2}),
@@ -612,7 +624,7 @@ async def test_dynamic_batching_ineligible_batch_sizes_no_starvation() -> None:
             device_type="cuda",
             device_hardware_identity="RTX",
             precision="fp32",
-            input_signature="(-1,3,16,16):float32",
+            input_signature=ort_sig,
             policy_version="combined_v1",
             passed_batch_sizes=frozenset({4, 8, 16, 32}),
             failed_batch_sizes=frozenset({1, 2}),
@@ -745,6 +757,17 @@ async def test_controller_refresh_validation_snapshot_preserves_onnx_backend() -
         metadata={},
         created_at=now,
     )
+    from engine.runtime.precision import format_execution_config_signature
+
+    ort_r50_sig = format_execution_config_signature(
+        input_signature="(-1,3,224,224):float32",
+        backend="onnxruntime",
+        device_type="cuda",
+        allow_tf32=False,
+        onnx_graph_opt_level="all",
+        onnx_enable_io_binding=False,
+        onnx_cudnn_conv_algo_search="EXHAUSTIVE",
+    )
     ev = [
         ValidationEvidenceRecord(
             id=uuid4(),
@@ -756,7 +779,7 @@ async def test_controller_refresh_validation_snapshot_preserves_onnx_backend() -
             device_hardware_identity="RTX",
             precision="fp32",
             batch_size=4,
-            input_signature="(-1,3,224,224):float32",
+            input_signature=ort_r50_sig,
             validation_policy_version="combined_v1",
             numerical_metrics={},
             validation_status=ValidationOutcome.VALIDATED_PASS,
@@ -772,7 +795,7 @@ async def test_controller_refresh_validation_snapshot_preserves_onnx_backend() -
             device_hardware_identity="RTX",
             precision="fp32",
             batch_size=1,
-            input_signature="(-1,3,224,224):float32",
+            input_signature=ort_r50_sig,
             validation_policy_version="combined_v1",
             numerical_metrics={},
             validation_status=ValidationOutcome.VALIDATED_FAIL,
@@ -819,5 +842,273 @@ async def test_controller_refresh_validation_snapshot_preserves_onnx_backend() -
     assert ok is True
     snap = captured["snapshot"]
     assert snap.backend == "onnxruntime"
+    assert snap.input_signature == ort_r50_sig
     assert snap.passed_batch_sizes == frozenset({4})
     assert snap.failed_batch_sizes == frozenset({1})
+
+
+def test_ort_graph_assignment_and_runtime_provider_fallback_guards(tmp_path: Path) -> None:
+    """Phase 9.2: reject CPU compute partitioning, runtime EP switch, and unhealthy state."""
+    from types import SimpleNamespace
+
+    from engine.backends.onnxruntime import _check_graph_assignment_no_cpu_compute
+
+    # Legitimate metadata/shape ops on CPU are permitted.
+    ok_assign = [
+        SimpleNamespace(
+            ep_name="CUDAExecutionProvider",
+            get_nodes=lambda: [SimpleNamespace(op_type="Conv", name="c1")],
+        ),
+        SimpleNamespace(
+            ep_name="CPUExecutionProvider",
+            get_nodes=lambda: [
+                SimpleNamespace(op_type="Shape", name="s1"),
+                SimpleNamespace(op_type="Constant", name="k1"),
+                SimpleNamespace(op_type="ConstantOfShape", name="cs1"),
+                SimpleNamespace(op_type="Identity", name="id1"),
+            ],
+        ),
+    ]
+    _check_graph_assignment_no_cpu_compute(ok_assign)
+
+    # Unexpected compute operator partitioned onto CPU MUST raise UNSUPPORTED_DEVICE.
+    bad_assign = [
+        SimpleNamespace(
+            ep_name="CPUExecutionProvider",
+            get_nodes=lambda: [SimpleNamespace(op_type="Conv", name="/layer1/Conv")],
+        )
+    ]
+    with pytest.raises(EngineError) as exc_part:
+        _check_graph_assignment_no_cpu_compute(bad_assign)
+    assert exc_part.value.code is EngineErrorCode.UNSUPPORTED_DEVICE
+    assert "Conv" in exc_part.value.message
+
+    onnx_path = tmp_path / "tiny_rt_fb.onnx"
+    export_pytorch_model_to_onnx("tiny_conv", onnx_path, use_pretrained=False, seed=42)
+    payload = TensorPayload(
+        name="input",
+        shape=(1, 3, 16, 16),
+        dtype=TensorDType.FLOAT32,
+        data=struct.pack("<768f", *([0.1] * 768)),
+    )
+
+    def _retarget_cuda(be: ONNXRuntimeBackend) -> None:
+        assert be._spec is not None
+        be._spec = ModelSpec(
+            identity=be._spec.identity,
+            architecture=be._spec.architecture,
+            input_spec=be._spec.input_spec,
+            output_spec=be._spec.output_spec,
+            backend_config=BackendConfig(
+                backend=BackendType.ONNXRUNTIME,
+                device=DeviceKind.CUDA,
+                precision=PrecisionPolicy(
+                    requested=PrecisionKind.FP32, execution_mode=ExecutionMode.EXPERIMENTAL
+                ),
+                artifact_path=str(onnx_path),
+            ),
+        )
+
+    # 1. Provider switched away from CUDAExecutionProvider before execution.
+    be = ONNXRuntimeBackend()
+    be.load(_tiny_onnx_spec(onnx_path, device=DeviceKind.CPU))
+    _retarget_cuda(be)
+    fake_sess = MagicMock()
+    fake_sess.get_providers.return_value = ["CPUExecutionProvider"]
+    be._session = fake_sess
+    with pytest.raises(EngineError) as exc_sw:
+        be.infer(payload, 1)
+    assert exc_sw.value.code is EngineErrorCode.UNSUPPORTED_DEVICE
+    assert be.health_check() is False
+    # Subsequent calls stay fail-closed until unloaded/reloaded.
+    with pytest.raises(EngineError) as exc_unhealthy:
+        be.infer(payload, 1)
+    assert exc_unhealthy.value.code is EngineErrorCode.UNSUPPORTED_DEVICE
+    be.unload()
+
+    # 2. Execution-time CUDA/EP failure marks backend unhealthy.
+    be.load(_tiny_onnx_spec(onnx_path, device=DeviceKind.CPU))
+    _retarget_cuda(be)
+    boom_ep = MagicMock()
+    boom_ep.get_providers.return_value = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    boom_ep.run.side_effect = RuntimeError("CUDA execution provider internal failure")
+    be._session = boom_ep
+    with pytest.raises(EngineError) as exc_ep:
+        be.infer(payload, 1)
+    assert exc_ep.value.code is EngineErrorCode.BACKEND_ERROR
+    assert be.health_check() is False
+    be.unload()
+
+
+def test_execution_config_evidence_identity_isolation() -> None:
+    """Phase 9.2: DEFAULT evidence cannot authorize EXHAUSTIVE/HEURISTIC; legacy ORT fails safe."""
+    from backend.deployments.contracts import DeploymentConfig
+    from engine.runtime.precision import (
+        ArtifactBatchValidationSnapshot,
+        enforce_artifact_batch_eligibility,
+        format_execution_config_signature,
+    )
+
+    sha = "c" * 64
+    base_sig = "(-1,3,224,224):float32"
+
+    # PyTorch signature remains unchanged so legacy PyTorch evidence stays valid.
+    pt_sig = format_execution_config_signature(
+        input_signature=base_sig, backend="pytorch", device_type="cuda", allow_tf32=False
+    )
+    assert pt_sig == base_sig
+    pt_snap = ArtifactBatchValidationSnapshot(
+        model_id="r50",
+        model_version="1.0.0",
+        artifact_id="a1",
+        artifact_sha256=sha,
+        backend="pytorch",
+        backend_version="2.15.0+cu132",
+        device_type="cuda",
+        device_hardware_identity="RTX",
+        precision="fp32",
+        input_signature=base_sig,
+        policy_version="combined_v1",
+        passed_batch_sizes=frozenset({1}),
+    )
+    enforce_artifact_batch_eligibility(
+        snapshot=pt_snap,
+        architecture="resnet50",
+        model_id="r50",
+        model_version="1.0.0",
+        artifact_sha256=sha,
+        device=DeviceKind.CUDA,
+        precision=PrecisionKind.FP32,
+        batch_size=1,
+        execution_mode=ExecutionMode.STANDARD,
+        expected_input_signature=pt_sig,
+        expected_backend="pytorch",
+    )
+
+    # ORT signatures bind TF32, graph opt level, cuDNN algo search, and I/O binding.
+    sig_default = format_execution_config_signature(
+        input_signature=base_sig,
+        backend="onnxruntime",
+        device_type="cuda",
+        allow_tf32=False,
+        onnx_graph_opt_level="all",
+        onnx_enable_io_binding=False,
+        onnx_cudnn_conv_algo_search="DEFAULT",
+    )
+    sig_exh = format_execution_config_signature(
+        input_signature=base_sig,
+        backend="onnxruntime",
+        device_type="cuda",
+        allow_tf32=False,
+        onnx_graph_opt_level="all",
+        onnx_enable_io_binding=False,
+        onnx_cudnn_conv_algo_search="EXHAUSTIVE",
+    )
+    sig_heu = format_execution_config_signature(
+        input_signature=base_sig,
+        backend="onnxruntime",
+        device_type="cuda",
+        allow_tf32=False,
+        onnx_graph_opt_level="all",
+        onnx_enable_io_binding=False,
+        onnx_cudnn_conv_algo_search="HEURISTIC",
+    )
+    sig_tf32 = format_execution_config_signature(
+        input_signature=base_sig,
+        backend="onnxruntime",
+        device_type="cuda",
+        allow_tf32=True,
+        onnx_graph_opt_level="all",
+        onnx_enable_io_binding=False,
+        onnx_cudnn_conv_algo_search="DEFAULT",
+    )
+    assert len({sig_default, sig_exh, sig_heu, sig_tf32, base_sig}) == 5
+
+    # DEFAULT passing snapshot authorizes DEFAULT, MUST NOT authorize EXHAUSTIVE/HEURISTIC/TF32.
+    snap_default = ArtifactBatchValidationSnapshot(
+        model_id="r50-ort",
+        model_version="1.0.0",
+        artifact_id="a2",
+        artifact_sha256=sha,
+        backend="onnxruntime",
+        backend_version="1.32.0",
+        device_type="cuda",
+        device_hardware_identity="RTX",
+        precision="fp32",
+        input_signature=sig_default,
+        policy_version="combined_v1",
+        passed_batch_sizes=frozenset({1, 2, 4}),
+    )
+    enforce_artifact_batch_eligibility(
+        snapshot=snap_default,
+        architecture="resnet50",
+        model_id="r50-ort",
+        model_version="1.0.0",
+        artifact_sha256=sha,
+        device=DeviceKind.CUDA,
+        precision=PrecisionKind.FP32,
+        batch_size=1,
+        execution_mode=ExecutionMode.STANDARD,
+        expected_input_signature=sig_default,
+        expected_backend="onnxruntime",
+    )
+    for other_sig in (sig_exh, sig_heu, sig_tf32):
+        with pytest.raises(EngineError) as exc_cfg:
+            enforce_artifact_batch_eligibility(
+                snapshot=snap_default,
+                architecture="resnet50",
+                model_id="r50-ort",
+                model_version="1.0.0",
+                artifact_sha256=sha,
+                device=DeviceKind.CUDA,
+                precision=PrecisionKind.FP32,
+                batch_size=1,
+                execution_mode=ExecutionMode.STANDARD,
+                expected_input_signature=other_sig,
+                expected_backend="onnxruntime",
+            )
+        assert exc_cfg.value.code is EngineErrorCode.PRECISION_NOT_VALIDATED
+
+    # Legacy ORT evidence lacking execution-config identity MUST fail safely.
+    snap_legacy_ort = ArtifactBatchValidationSnapshot(
+        model_id="r50-ort",
+        model_version="1.0.0",
+        artifact_id="a2",
+        artifact_sha256=sha,
+        backend="onnxruntime",
+        backend_version="1.32.0",
+        device_type="cuda",
+        device_hardware_identity="RTX",
+        precision="fp32",
+        input_signature=base_sig,
+        policy_version="combined_v1",
+        passed_batch_sizes=frozenset({1, 2, 4}),
+    )
+    with pytest.raises(EngineError) as exc_leg:
+        enforce_artifact_batch_eligibility(
+            snapshot=snap_legacy_ort,
+            architecture="resnet50",
+            model_id="r50-ort",
+            model_version="1.0.0",
+            artifact_sha256=sha,
+            device=DeviceKind.CUDA,
+            precision=PrecisionKind.FP32,
+            batch_size=1,
+            execution_mode=ExecutionMode.STANDARD,
+            expected_input_signature=sig_default,
+            expected_backend="onnxruntime",
+        )
+    assert exc_leg.value.code is EngineErrorCode.PRECISION_NOT_VALIDATED
+
+    # DeploymentConfig round-trips and validates ONNX execution settings.
+    dc = DeploymentConfig.from_dict(
+        {
+            "allow_tf32": False,
+            "onnx_graph_opt_level": "extended",
+            "onnx_enable_io_binding": True,
+            "onnx_cudnn_conv_algo_search": "DEFAULT",
+        }
+    )
+    assert dc.to_dict()["onnx_cudnn_conv_algo_search"] == "DEFAULT"
+    with pytest.raises(ValueError, match="onnx_cudnn_conv_algo_search"):
+        DeploymentConfig.from_dict({"onnx_cudnn_conv_algo_search": "BAD"})

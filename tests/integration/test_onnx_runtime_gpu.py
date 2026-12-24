@@ -73,6 +73,9 @@ def test_ort_cuda_provider_activation_profiling_iobinding_and_parity(tmp_path: P
     assert ort_std.active_providers[0] == "CUDAExecutionProvider"
     assert ort_std.warmup(2) >= 0.0
 
+    # Verify execution-time fallback is disabled on CUDA sessions.
+    assert ort_std.fallback_disabled is True
+    assert ort_std.health_check() is True
     # ORT memory telemetry must not report PyTorch allocator stats.
     mem = ort_std.get_memory_usage()
     assert mem.gpu_allocated_mib is None
