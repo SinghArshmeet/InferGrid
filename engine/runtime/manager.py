@@ -821,6 +821,10 @@ class RuntimeManager:
                     onnx_graph_opt_level=cfg.onnx_graph_opt_level,
                     onnx_enable_io_binding=cfg.onnx_enable_io_binding,
                     onnx_cudnn_conv_algo_search=cfg.onnx_cudnn_conv_algo_search,
+                    trt_engine_sha256=cfg.artifact_sha256,
+                    trt_profile_id=cfg.trt_profile_id,
+                    trt_builder_opt_level=cfg.trt_builder_opt_level,
+                    trt_fp16_io=cfg.trt_fp16_io,
                 )
                 enforce_artifact_batch_eligibility(
                     snapshot=spec.validation_snapshot,

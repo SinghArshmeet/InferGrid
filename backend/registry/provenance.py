@@ -155,6 +155,11 @@ def build_engine_model_spec(
     onnx_graph_opt_level: str = "all",
     onnx_enable_io_binding: bool = False,
     onnx_cudnn_conv_algo_search: str = "EXHAUSTIVE",
+    trt_source_onnx_sha256: str | None = None,
+    trt_profile_id: str | None = None,
+    trt_builder_opt_level: int = 3,
+    trt_workspace_limit_bytes: int | None = None,
+    trt_fp16_io: bool = False,
 ) -> ModelSpec:
     """Validate ownership + provenance and construct an engine ``ModelSpec``."""
     if version.model_id != model.id:
@@ -205,5 +210,10 @@ def build_engine_model_spec(
             onnx_graph_opt_level=onnx_graph_opt_level,
             onnx_enable_io_binding=onnx_enable_io_binding,
             onnx_cudnn_conv_algo_search=onnx_cudnn_conv_algo_search,
+            trt_source_onnx_sha256=trt_source_onnx_sha256,
+            trt_profile_id=trt_profile_id,
+            trt_builder_opt_level=trt_builder_opt_level,
+            trt_workspace_limit_bytes=trt_workspace_limit_bytes,
+            trt_fp16_io=trt_fp16_io,
         ),
     )

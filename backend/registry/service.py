@@ -147,6 +147,30 @@ class RegistryRepositoryProtocol(Protocol):
     ) -> RegistryEventRecord: ...
 
 
+def _write_trt_manifest_sidecar(engine_blob_path: Path, manifest_bytes: bytes) -> None:
+    """Atomically write the verified TensorRT manifest sidecar next to the stored blob."""
+    import contextlib
+    import os
+    import tempfile
+
+    from engine.tensorrt.contracts import manifest_path_for
+
+    dest_manifest = manifest_path_for(engine_blob_path)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".trt-manifest-", suffix=".tmp", dir=str(dest_manifest.parent)
+    )
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(manifest_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, dest_manifest)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
 class ModelRegistryService:
     """High-level registry operations coordinating DB persistence and artifact storage."""
 
@@ -345,7 +369,21 @@ class ModelRegistryService:
                 f"Cannot attach artifacts to immutable version in state '{version.status.value}'.",
             )
 
+        manifest_bytes: bytes | None = None
+        if artifact_format is ArtifactFormat.TENSORRT_ENGINE:
+            from engine.tensorrt.contracts import TensorRTEngineManifest, manifest_path_for
+
+            src_manifest_path = manifest_path_for(source_path)
+            trt_manifest = TensorRTEngineManifest.from_json_file(src_manifest_path)
+            trt_manifest.verify_before_deserialize(
+                source_path,
+                expected_engine_sha256=expected_sha256,
+            )
+            manifest_bytes = trt_manifest.to_json().encode("utf-8")
+
         stored = self._store.put(source_path, expected_sha256=expected_sha256)
+        if manifest_bytes is not None:
+            _write_trt_manifest_sidecar(self._store.get(stored.storage_key), manifest_bytes)
         artifact = await self._repo.create_artifact(
             model_version_id=version_id,
             artifact_format=artifact_format,

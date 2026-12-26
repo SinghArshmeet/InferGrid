@@ -218,6 +218,7 @@ class LocalArtifactStore(ArtifactStore):
             if key not in referenced_keys:
                 path = self._resolve_key_path(key)
                 path.unlink(missing_ok=True)
+                path.with_suffix(".manifest.json").unlink(missing_ok=True)
                 deleted.append(key)
         return deleted
 

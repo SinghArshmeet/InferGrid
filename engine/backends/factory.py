@@ -23,9 +23,16 @@ def _make_onnxruntime_backend() -> InferenceBackend:
     return ONNXRuntimeBackend()
 
 
+def _make_tensorrt_backend() -> InferenceBackend:
+    from engine.backends.tensorrt import TensorRTBackend
+
+    return TensorRTBackend()
+
+
 _BACKEND_REGISTRY: dict[BackendType, BackendConstructor] = {
     BackendType.PYTORCH: _make_pytorch_backend,
     BackendType.ONNXRUNTIME: _make_onnxruntime_backend,
+    BackendType.TENSORRT: _make_tensorrt_backend,
 }
 
 

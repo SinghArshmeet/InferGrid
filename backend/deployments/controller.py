@@ -477,6 +477,11 @@ class DeploymentController:
                         onnx_graph_opt_level=dep_cfg.onnx_graph_opt_level,
                         onnx_enable_io_binding=dep_cfg.onnx_enable_io_binding,
                         onnx_cudnn_conv_algo_search=dep_cfg.onnx_cudnn_conv_algo_search,
+                        trt_source_onnx_sha256=dep_cfg.trt_source_onnx_sha256,
+                        trt_profile_id=dep_cfg.trt_profile_id,
+                        trt_builder_opt_level=dep_cfg.trt_builder_opt_level,
+                        trt_workspace_limit_bytes=dep_cfg.trt_workspace_limit_bytes,
+                        trt_fp16_io=dep_cfg.trt_fp16_io,
                     )
                 except RegistryError as exc:
                     raise _map_registry_error(exc) from exc
@@ -1068,6 +1073,11 @@ class DeploymentController:
                         onnx_graph_opt_level=tgt_cfg.onnx_graph_opt_level,
                         onnx_enable_io_binding=tgt_cfg.onnx_enable_io_binding,
                         onnx_cudnn_conv_algo_search=tgt_cfg.onnx_cudnn_conv_algo_search,
+                        trt_source_onnx_sha256=tgt_cfg.trt_source_onnx_sha256,
+                        trt_profile_id=tgt_cfg.trt_profile_id,
+                        trt_builder_opt_level=tgt_cfg.trt_builder_opt_level,
+                        trt_workspace_limit_bytes=tgt_cfg.trt_workspace_limit_bytes,
+                        trt_fp16_io=tgt_cfg.trt_fp16_io,
                     )
                 except RegistryError as exc:
                     raise _map_registry_error(exc) from exc
@@ -1123,6 +1133,10 @@ class DeploymentController:
                 onnx_graph_opt_level=dep_cfg_ref.onnx_graph_opt_level,
                 onnx_enable_io_binding=dep_cfg_ref.onnx_enable_io_binding,
                 onnx_cudnn_conv_algo_search=dep_cfg_ref.onnx_cudnn_conv_algo_search,
+                trt_engine_sha256=artifact.sha256_digest,
+                trt_profile_id=dep_cfg_ref.trt_profile_id,
+                trt_builder_opt_level=dep_cfg_ref.trt_builder_opt_level,
+                trt_fp16_io=dep_cfg_ref.trt_fp16_io,
             )
             snapshot = build_artifact_validation_snapshot(
                 ev_list,

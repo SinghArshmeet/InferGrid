@@ -66,6 +66,11 @@ class DeploymentConfig:
     onnx_graph_opt_level: str = "all"
     onnx_enable_io_binding: bool = False
     onnx_cudnn_conv_algo_search: str = "EXHAUSTIVE"
+    trt_source_onnx_sha256: str | None = None
+    trt_profile_id: str | None = None
+    trt_builder_opt_level: int = 3
+    trt_workspace_limit_bytes: int | None = None
+    trt_fp16_io: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -83,6 +88,11 @@ class DeploymentConfig:
             "onnx_graph_opt_level": self.onnx_graph_opt_level,
             "onnx_enable_io_binding": self.onnx_enable_io_binding,
             "onnx_cudnn_conv_algo_search": self.onnx_cudnn_conv_algo_search,
+            "trt_source_onnx_sha256": self.trt_source_onnx_sha256,
+            "trt_profile_id": self.trt_profile_id,
+            "trt_builder_opt_level": self.trt_builder_opt_level,
+            "trt_workspace_limit_bytes": self.trt_workspace_limit_bytes,
+            "trt_fp16_io": self.trt_fp16_io,
         }
 
     @classmethod
@@ -93,6 +103,17 @@ class DeploymentConfig:
             raise ValueError(f"Invalid onnx_graph_opt_level: '{opt_level}'.")
         if algo not in {"EXHAUSTIVE", "HEURISTIC", "DEFAULT"}:
             raise ValueError(f"Invalid onnx_cudnn_conv_algo_search: '{algo}'.")
+        trt_opt = int(data.get("trt_builder_opt_level", 3))
+        if not (0 <= trt_opt <= 5):
+            raise ValueError(f"Invalid trt_builder_opt_level: {trt_opt}.")
+        raw_trt_ws = data.get("trt_workspace_limit_bytes")
+        trt_ws = int(raw_trt_ws) if raw_trt_ws is not None else None
+        if trt_ws is not None and trt_ws <= 0:
+            raise ValueError("trt_workspace_limit_bytes must be positive.")
+        raw_trt_src = data.get("trt_source_onnx_sha256")
+        trt_src = str(raw_trt_src).strip().lower() if raw_trt_src is not None else None
+        raw_trt_prof = data.get("trt_profile_id")
+        trt_prof = str(raw_trt_prof).strip() if raw_trt_prof is not None else None
         return cls(
             warmup_iterations=int(data.get("warmup_iterations", 1)),
             drain_timeout_s=float(data.get("drain_timeout_s", 30.0)),
@@ -112,6 +133,11 @@ class DeploymentConfig:
             onnx_graph_opt_level=opt_level,
             onnx_enable_io_binding=bool(data.get("onnx_enable_io_binding", False)),
             onnx_cudnn_conv_algo_search=algo,
+            trt_source_onnx_sha256=trt_src,
+            trt_profile_id=trt_prof,
+            trt_builder_opt_level=trt_opt,
+            trt_workspace_limit_bytes=trt_ws,
+            trt_fp16_io=bool(data.get("trt_fp16_io", False)),
         )
 
 

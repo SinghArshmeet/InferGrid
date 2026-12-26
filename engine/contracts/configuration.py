@@ -138,6 +138,11 @@ class BackendConfig:
     onnx_graph_opt_level: str = "all"
     onnx_enable_io_binding: bool = False
     onnx_cudnn_conv_algo_search: str = "EXHAUSTIVE"
+    trt_source_onnx_sha256: str | None = None
+    trt_profile_id: str | None = None
+    trt_builder_opt_level: int = 3
+    trt_workspace_limit_bytes: int | None = None
+    trt_fp16_io: bool = False
 
     def __post_init__(self) -> None:
         if self.device_index < 0:
@@ -156,6 +161,15 @@ class BackendConfig:
                 f"invalid onnx_cudnn_conv_algo_search '{self.onnx_cudnn_conv_algo_search}'; "
                 "use EXHAUSTIVE|HEURISTIC|DEFAULT"
             )
+        if not (0 <= self.trt_builder_opt_level <= 5):
+            raise ValueError("trt_builder_opt_level must be in [0, 5]")
+        if self.trt_workspace_limit_bytes is not None and self.trt_workspace_limit_bytes <= 0:
+            raise ValueError("trt_workspace_limit_bytes must be positive when specified")
+        if self.trt_source_onnx_sha256 is not None:
+            src_digest = self.trt_source_onnx_sha256.strip().lower()
+            if len(src_digest) != 64 or any(ch not in "0123456789abcdef" for ch in src_digest):
+                raise ValueError("trt_source_onnx_sha256 must be a 64-character hex string")
+            object.__setattr__(self, "trt_source_onnx_sha256", src_digest)
         if self.artifact_sha256 is not None:
             digest = self.artifact_sha256.strip().lower()
             if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
