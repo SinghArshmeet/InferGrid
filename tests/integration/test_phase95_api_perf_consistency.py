@@ -766,3 +766,260 @@ async def test_hot_path_jwt_deployment_selector_and_sa_core_fallback(
             assert snap_blank_cuda.passed_batch_sizes == frozenset()
     finally:
         await eng.dispose()
+
+
+@pytest.mark.asyncio
+async def test_rate_limiting_applies_to_rejected_requests_and_matches_fallback(
+    p95_env: dict[str, Any],
+) -> None:
+    """Verify live Redis throttling on 200/404/409/403/503/400, exhaustion, and path parity."""
+    from uuid import uuid4
+
+    from backend.rate_limiting.policies import RateLimitPolicy
+
+    client: AsyncClient = p95_env["client"]
+    app = p95_env["app"]
+    sf = p95_env["sf"]
+    mid = p95_env["model"].id
+    vid = p95_env["version"].id
+    dep_id = p95_env["deployment"].id
+    key = p95_env["api_key"]
+    key2 = p95_env["api_key2"]
+    payload = p95_env["payload"]
+
+    # Create a second private model owned by a separate user (unauthorized 403 target)
+    # and a viewer user lacking INFERENCE_EXECUTE.
+    suffix = uuid4().hex[:8]
+    async with session_scope(sf) as s:
+        other_user = UserORM(
+            email=f"p95-other-{suffix}@infergrid.local",
+            display_name="Other Owner",
+            password_hash=hash_password("StrongPassword123!"),
+            role="developer",
+            is_active=True,
+        )
+        viewer_user = UserORM(
+            email=f"p95-viewer-{suffix}@infergrid.local",
+            display_name="Viewer",
+            password_hash=hash_password("StrongPassword123!"),
+            role="viewer",
+            is_active=True,
+        )
+        s.add_all([other_user, viewer_user])
+        await s.flush()
+
+        auth_svc = AuthService(AuthRepository(s), AuthConfig(jwt_secret=_JWT_SECRET))
+        viewer_key = await auth_svc.create_api_key(
+            principal=AuthenticatedPrincipal(
+                user_id=viewer_user.id,
+                email=viewer_user.email,
+                display_name=viewer_user.display_name,
+                role=Role.VIEWER,
+                auth_method="jwt",
+            ),
+            name=f"p95-viewer-key-{suffix}",
+            scopes=["models:read"],
+        )
+        other_reg = ModelRegistryService(SqlAlchemyRegistryRepository(s), p95_env["store"])
+        other_model = await other_reg.register_model(
+            name=f"p95-priv-{suffix}",
+            description="Private model owned by another user",
+            task_type="image_classification",
+            architecture="tiny_conv",
+            owner_user_id=other_user.id,
+            visibility="private",
+        )
+        # Non-admin operator used to probe the main private model (expects 403).
+        other_key = await auth_svc.create_api_key(
+            principal=AuthenticatedPrincipal(
+                user_id=other_user.id,
+                email=other_user.email,
+                display_name=other_user.display_name,
+                role=Role.DEVELOPER,
+                auth_method="jwt",
+            ),
+            name=f"p95-other-key-{suffix}",
+            scopes=["models:read", "inference:execute"],
+        )
+        await s.flush()
+
+    async def _zcard(policy: str, subject: str) -> int:
+        client_r = app.state.redis_manager.client
+        assert client_r is not None
+        return int(await client_r.zcard(f"infergrid:rl:{policy}:{subject}"))
+
+    key_id = p95_env["api_key_id"]
+    key2_id = p95_env["api_key2_id"]
+    actor1 = f"apikey:{key_id}"
+    actor2 = f"apikey:{key2_id}"
+    other_actor = f"apikey:{other_key.record.id}"
+    viewer_actor = f"apikey:{viewer_key.record.id}"
+
+    orig_policies = dict(app.state.rate_policies)
+    try:
+        # Tight isolated policies for exact token-decrement assertions
+        app.state.rate_policies["api"] = RateLimitPolicy(
+            name="api", limit=6, window_seconds=60, fail_closed=True
+        )
+        app.state.rate_policies["inference"] = RateLimitPolicy(
+            name="inference", limit=4, window_seconds=60, fail_closed=True
+        )
+
+        # 1. Valid request consumes EXACTLY 1 token from each bucket (no duplicate consumption)
+        r_ok = await client.post(
+            f"/api/v1/inference/{mid}/binary", content=payload, headers=_bin_headers(api_key=key)
+        )
+        assert r_ok.status_code == 200
+        assert await _zcard("api", actor1) == 1
+        assert await _zcard("inference", actor1) == 1
+
+        # 2. Missing model (404) MUST consume EXACTLY 1 token from both buckets
+        r_404 = await client.post(
+            f"/api/v1/inference/{uuid4()}/binary",
+            content=payload,
+            headers=_bin_headers(api_key=key),
+        )
+        assert r_404.status_code == 404
+        assert await _zcard("api", actor1) == 2
+        assert await _zcard("inference", actor1) == 2
+
+        # 3. Invalid deployment selector (404) MUST consume EXACTLY 1 token from both buckets
+        h_bad_dep = _bin_headers(api_key=key)
+        h_bad_dep["X-Deployment-ID"] = str(uuid4())
+        r_bad_dep = await client.post(
+            f"/api/v1/inference/{mid}/binary", content=payload, headers=h_bad_dep
+        )
+        assert r_bad_dep.status_code == 404
+        assert await _zcard("api", actor1) == 3
+        assert await _zcard("inference", actor1) == 3
+
+        # 4. Archived version (409) MUST consume EXACTLY 1 token from both buckets
+        async with session_scope(sf) as s:
+            await s.execute(
+                update(ModelVersionORM)
+                .where(ModelVersionORM.id == vid)
+                .values(status="archived", archived_at=datetime.now(tz=UTC))
+            )
+        r_arch_ver = await client.post(
+            f"/api/v1/inference/{mid}/binary", content=payload, headers=_bin_headers(api_key=key)
+        )
+        assert r_arch_ver.status_code == 409
+        assert await _zcard("api", actor1) == 4
+        assert await _zcard("inference", actor1) == 4
+
+        # 5. Exhausted inference bucket returns 429 even for missing/archived model!
+        r_429_inf = await client.post(
+            f"/api/v1/inference/{uuid4()}/binary",
+            content=payload,
+            headers=_bin_headers(api_key=key),
+        )
+        assert r_429_inf.status_code == 429
+        assert "Retry-After" in r_429_inf.headers
+        assert await _zcard("inference", actor1) == 4
+
+        # Restore version, archive model -> second key verifies 409 + fallback parity + api 429
+        async with session_scope(sf) as s:
+            await s.execute(
+                update(ModelVersionORM)
+                .where(ModelVersionORM.id == vid)
+                .values(status="ready", archived_at=None)
+            )
+            await s.execute(
+                update(ModelORM).where(ModelORM.id == mid).values(archived_at=datetime.now(tz=UTC))
+            )
+
+        app.state.rate_policies["api"] = RateLimitPolicy(
+            name="api", limit=2, window_seconds=60, fail_closed=True
+        )
+        app.state.rate_policies["inference"] = RateLimitPolicy(
+            name="inference", limit=10, window_seconds=60, fail_closed=True
+        )
+        r_arch_mod = await client.post(
+            f"/api/v1/inference/{mid}/binary", content=payload, headers=_bin_headers(api_key=key2)
+        )
+        assert r_arch_mod.status_code == 409
+        assert await _zcard("api", actor2) == 1
+        assert await _zcard("inference", actor2) == 1
+
+        # Fallback path parity (version-only selector) consumes 1 from both buckets
+        h_ver_fb = _bin_headers(api_key=key2)
+        h_ver_fb["X-Model-Version"] = "1.0.0"
+        r_fb = await client.post(
+            f"/api/v1/inference/{mid}/binary", content=payload, headers=h_ver_fb
+        )
+        assert r_fb.status_code == 409
+        assert await _zcard("api", actor2) == 2
+        assert await _zcard("inference", actor2) == 2
+
+        # Now `api` bucket (limit=2) is exhausted -> MUST short-circuit with 429 (no inference hit!)
+        r_429_api = await client.post(
+            f"/api/v1/inference/{mid}/binary", content=payload, headers=_bin_headers(api_key=key2)
+        )
+        assert r_429_api.status_code == 429
+        assert "Retry-After" in r_429_api.headers
+        assert await _zcard("api", actor2) == 2
+        assert await _zcard("inference", actor2) == 2
+
+        # Unauthorized private model (403) consumes both buckets on non-admin operator
+        app.state.rate_policies["api"] = RateLimitPolicy(
+            name="api", limit=5, window_seconds=60, fail_closed=True
+        )
+        app.state.rate_policies["inference"] = RateLimitPolicy(
+            name="inference", limit=5, window_seconds=60, fail_closed=True
+        )
+        r_unauth_mod = await client.post(
+            f"/api/v1/inference/{mid}/binary",
+            content=payload,
+            headers=_bin_headers(api_key=other_key.plaintext_key),
+        )
+        assert r_unauth_mod.status_code == 403
+        assert await _zcard("api", other_actor) == 1
+        assert await _zcard("inference", other_actor) == 1
+
+        # Viewer lacking INFERENCE_EXECUTE consumes `api` only, returns 403 (parity with fallback)
+        r_viewer = await client.post(
+            f"/api/v1/inference/{mid}/binary",
+            content=payload,
+            headers=_bin_headers(api_key=viewer_key.plaintext_key),
+        )
+        assert r_viewer.status_code == 403
+        assert await _zcard("api", viewer_actor) == 1
+        assert await _zcard("inference", viewer_actor) == 0
+
+        # Redis unavailable returns 503 even on missing models
+        orig_limiter = app.state.rate_limiter
+        app.state.rate_limiter = None
+        try:
+            r_no_redis = await client.post(
+                f"/api/v1/inference/{uuid4()}/binary",
+                content=payload,
+                headers=_bin_headers(api_key=other_key.plaintext_key),
+            )
+            assert r_no_redis.status_code == 503
+        finally:
+            app.state.rate_limiter = orig_limiter
+
+        # Unarchive model and confirm invalid deployment_id on valid model still works identically
+        async with session_scope(sf) as s:
+            await s.execute(update(ModelORM).where(ModelORM.id == mid).values(archived_at=None))
+            await s.execute(
+                update(DeploymentORM)
+                .where(DeploymentORM.id == dep_id)
+                .values(observed_state="active", desired_state="active")
+            )
+    finally:
+        app.state.rate_policies.clear()
+        app.state.rate_policies.update(orig_policies)
+        async with session_scope(sf) as s:
+            await s.execute(
+                text("DELETE FROM models WHERE id = :mid"),
+                {"mid": other_model.id},
+            )
+            await s.execute(
+                text("DELETE FROM api_keys WHERE user_id IN (:u1, :u2)"),
+                {"u1": other_user.id, "u2": viewer_user.id},
+            )
+            await s.execute(
+                text("DELETE FROM users WHERE id IN (:u1, :u2)"),
+                {"u1": other_user.id, "u2": viewer_user.id},
+            )

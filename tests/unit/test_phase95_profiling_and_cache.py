@@ -415,3 +415,550 @@ def test_hot_path_json_decode_folded_validation_and_skip_unchanged_snapshot() ->
     gw.update_validation_snapshot("resnet18", "1.0.0", snap, instance_id="inst-1")
     gw.update_validation_snapshot("resnet18", "1.0.0", snap, instance_id="inst-1")
     assert rt.update_validation_snapshot.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_admit_with_fallback_rate_limit_order_and_viewer_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rate limits MUST execute before post_auth_check and context validation on all paths."""
+    from types import SimpleNamespace
+
+    from backend.api.routes_v1 import inference as inf_mod
+    from backend.auth.permissions import AuthenticatedPrincipal, Permission, Role
+    from backend.core.config import Settings
+    from starlette.requests import Request
+    from starlette.responses import Response
+
+    def _make_req() -> Request:
+        app = SimpleNamespace(
+            state=SimpleNamespace(db_engine=object(), rate_policies={}),
+            dependency_overrides={},
+        )
+        return Request({"type": "http", "method": "POST", "path": "/", "headers": [], "app": app})
+
+    def _principal(role: Role, perms: frozenset[Permission]) -> AuthenticatedPrincipal:
+        return AuthenticatedPrincipal(
+            user_id=uuid4(),
+            email="u@infergrid.local",
+            display_name="User",
+            role=role,
+            auth_method="api_key",
+            api_key_id=uuid4(),
+            scopes=perms,
+        )
+
+    settings = Settings(_env_file=None, jwt_secret="test-jwt-secret-minimum-32-bytes-long!")  # type: ignore[call-arg]
+    events: list[str] = []
+
+    async def _fake_auth(
+        **kwargs: object,
+    ) -> tuple[AuthenticatedPrincipal, dict[str, object], bool]:
+        events.append("auth")
+        return (
+            _principal(
+                Role.ADMIN, frozenset({Permission.MODELS_READ, Permission.INFERENCE_EXECUTE})
+            ),
+            {"model_id": uuid4()},
+            True,
+        )
+
+    async def _fake_rl(req: Request, resp: Response, checks: list[tuple[str, str]]) -> None:
+        events.append("rl:" + ",".join(name for name, _ in checks))
+
+    async def _fake_validate(**kwargs: object) -> object:
+        events.append("validate")
+        raise HTTPException(status_code=404, detail="missing model")
+
+    monkeypatch.setattr(inf_mod, "_core_authenticate_and_prefetch", _fake_auth)
+    monkeypatch.setattr(inf_mod, "enforce_rate_limits_many", _fake_rl)
+    monkeypatch.setattr(inf_mod, "_core_validate_and_finalize_context", _fake_validate)
+
+    # 1. Authorized caller hitting 404 MUST run auth -> rl(api,inference) -> post_auth -> validate
+    with pytest.raises(HTTPException) as exc404:
+        await inf_mod._admit_with_fallback(
+            request=_make_req(),
+            response=Response(),
+            settings=settings,
+            store=MagicMock(),
+            model_id=uuid4(),
+            authorization=None,
+            x_api_key="igk_test",
+            version_selector=None,
+            deployment_id_selector=None,
+            artifact_id_selector=None,
+            artifact_sha256_selector=None,
+            post_auth_check=lambda: events.append("post_auth"),
+        )
+    assert exc404.value.status_code == 404
+    assert events == ["auth", "rl:api,inference", "post_auth", "validate"]
+
+    # 2. Exhausted rate limit (429) skips post_auth_check and context validation completely
+    events.clear()
+
+    async def _rl_429(req: Request, resp: Response, checks: list[tuple[str, str]]) -> None:
+        events.append("rl_429")
+        raise HTTPException(status_code=429, detail="Rate limit exceeded.")
+
+    monkeypatch.setattr(inf_mod, "enforce_rate_limits_many", _rl_429)
+    with pytest.raises(HTTPException) as exc429:
+        await inf_mod._admit_with_fallback(
+            request=_make_req(),
+            response=Response(),
+            settings=settings,
+            store=MagicMock(),
+            model_id=uuid4(),
+            authorization=None,
+            x_api_key="igk_test",
+            version_selector=None,
+            deployment_id_selector=None,
+            artifact_id_selector=None,
+            artifact_sha256_selector=None,
+            post_auth_check=lambda: events.append("post_auth"),
+        )
+    assert exc429.value.status_code == 429
+    assert events == ["auth", "rl_429"]
+
+    # 3. Missing INFERENCE_EXECUTE (viewer) consumes `api` only, never `inference`, raises 403
+    events.clear()
+
+    async def _viewer_auth(
+        **kwargs: object,
+    ) -> tuple[AuthenticatedPrincipal, dict[str, object], bool]:
+        events.append("auth")
+        return (_principal(Role.VIEWER, frozenset({Permission.MODELS_READ})), {}, True)
+
+    monkeypatch.setattr(inf_mod, "_core_authenticate_and_prefetch", _viewer_auth)
+    monkeypatch.setattr(inf_mod, "enforce_rate_limits_many", _fake_rl)
+    with pytest.raises(HTTPException) as exc403:
+        await inf_mod._admit_with_fallback(
+            request=_make_req(),
+            response=Response(),
+            settings=settings,
+            store=MagicMock(),
+            model_id=uuid4(),
+            authorization=None,
+            x_api_key="igk_test",
+            version_selector=None,
+            deployment_id_selector=None,
+            artifact_id_selector=None,
+            artifact_sha256_selector=None,
+            post_auth_check=lambda: events.append("post_auth"),
+        )
+    assert exc403.value.status_code == 403
+    assert events == ["auth", "rl:api"]
+
+
+def test_validate_core_context_row_all_error_branches() -> None:
+    from datetime import UTC, datetime
+
+    from backend.api.routes_v1.inference import _validate_core_context_row
+    from backend.auth.permissions import AuthenticatedPrincipal, Permission, Role
+
+    owner_id, other_id, model_id, dep_id, ver_id, art_id = (uuid4() for _ in range(6))
+    sha = "a" * 64
+    desc = _make_desc(version_id=ver_id, artifact_id=art_id, sha=sha)
+    user = AuthenticatedPrincipal(
+        user_id=other_id,
+        email="u@infergrid.local",
+        display_name="Other",
+        role=Role.DEVELOPER,
+        auth_method="jwt",
+        scopes=frozenset({Permission.MODELS_READ, Permission.INFERENCE_EXECUTE}),
+    )
+    owner = AuthenticatedPrincipal(
+        user_id=owner_id,
+        email="o@infergrid.local",
+        display_name="Owner",
+        role=Role.DEVELOPER,
+        auth_method="jwt",
+        scopes=frozenset({Permission.MODELS_READ, Permission.INFERENCE_EXECUTE}),
+    )
+    base: dict[str, object] = {
+        "model_id": model_id,
+        "owner_user_id": owner_id,
+        "visibility": "private",
+        "model_archived_at": None,
+        "active_deployment_id": dep_id,
+        "dep_id": dep_id,
+        "observed_state": "active",
+        "model_version_id": ver_id,
+        "version_status": "ready",
+        "version_archived_at": None,
+    }
+
+    def _call(
+        data: dict[str, object] | None,
+        *,
+        principal: AuthenticatedPrincipal = owner,
+        d: ImmutableArtifactDescriptor | None = desc,
+        dep_sel: object = None,
+        ver_sel: str | None = None,
+        art_sel: object = None,
+        sha_sel: str | None = None,
+    ) -> int:
+        with pytest.raises(HTTPException) as exc:
+            _validate_core_context_row(
+                data=data,
+                descriptor=d,
+                principal=principal,
+                model_id=model_id,
+                deployment_id_selector=dep_sel,  # type: ignore[arg-type]
+                version_selector=ver_sel,
+                artifact_id_selector=art_sel,  # type: ignore[arg-type]
+                artifact_sha256_selector=sha_sel,
+            )
+        return exc.value.status_code
+
+    assert _call(None) == 404
+    assert _call(base, principal=user) == 403
+    assert _call({**base, "model_archived_at": datetime.now(tz=UTC)}) == 409
+    assert _call({**base, "dep_id": None}, dep_sel=dep_id) == 404
+    assert _call({**base, "observed_state": "stopped"}, dep_sel=dep_id) == 503
+    assert _call({**base, "active_deployment_id": None}) == 404
+    assert _call({**base, "observed_state": "draining"}) == 503
+    assert _call(base, d=None, ver_sel="9.9.9") == 404
+    assert _call(base, ver_sel="2.0.0") == 409
+    assert _call({**base, "version_status": "archived"}) == 409
+    assert _call({**base, "version_status": "draft"}) == 503
+    assert _call(base, art_sel=uuid4()) == 404
+    assert _call(base, sha_sel="b" * 64) == 400
+
+
+def test_binary_protocol_and_credentials_error_branches() -> None:
+    from backend.api.binary_protocol import parse_binary_metadata, validate_binary_content_type
+    from backend.api.dependencies import extract_auth_credentials
+    from starlette.requests import Request
+
+    def _req(hdrs: dict[str, str], dup: list[tuple[str, str]] | None = None) -> Request:
+        raw = [(k.lower().encode(), v.encode()) for k, v in hdrs.items()]
+        if dup:
+            raw.extend((k.lower().encode(), v.encode()) for k, v in dup)
+        return Request({"type": "http", "method": "POST", "path": "/", "headers": raw})
+
+    def _bad_meta(hdrs: dict[str, str], dup: list[tuple[str, str]] | None = None) -> int:
+        with pytest.raises(HTTPException) as exc:
+            parse_binary_metadata(_req(hdrs, dup), max_inference_bytes=64)
+        return exc.value.status_code
+
+    ok = {"x-tensor-shape": "1,4", "x-tensor-dtype": "float32"}
+    assert _bad_meta(ok, dup=[("x-tensor-shape", "1,4")]) == 400
+    assert _bad_meta({"x-tensor-shape": "1,2,3,4,5,6,7,8,9", "x-tensor-dtype": "float32"}) == 422
+    assert _bad_meta({"x-tensor-shape": "1,abc", "x-tensor-dtype": "float32"}) == 400
+    assert _bad_meta({"x-tensor-shape": "1,0", "x-tensor-dtype": "float32"}) == 422
+    assert _bad_meta({"x-tensor-shape": "1,4", "x-tensor-dtype": "int8"}) == 422
+    assert _bad_meta({**ok, "x-tensor-byte-order": "big"}) == 400
+    assert _bad_meta({"x-tensor-shape": "1,100", "x-tensor-dtype": "float32"}) == 413
+    assert _bad_meta({**ok, "content-length": "not-int"}) == 400
+    assert _bad_meta({**ok, "content-length": "999"}) == 413
+    assert _bad_meta({**ok, "content-length": "8"}) == 400
+    assert _bad_meta({**ok, "x-tensor-name": "a" * 65}) == 400
+    assert _bad_meta({**ok, "x-model-version": "v" * 33}) == 400
+    assert _bad_meta({**ok, "x-deployment-id": "bad-uuid"}) == 400
+    assert _bad_meta({**ok, "x-artifact-id": "bad-uuid"}) == 400
+    assert _bad_meta({**ok, "x-artifact-sha256": "xyz"}) == 400
+    assert _bad_meta({**ok, "x-precision": "int4"}) == 400
+    assert _bad_meta({**ok, "x-timeout-ms": "abc"}) == 400
+    assert _bad_meta({**ok, "x-timeout-ms": "5"}) == 422
+
+    with pytest.raises(HTTPException) as bad_ct:
+        validate_binary_content_type(_req({"content-type": "application/json"}))
+    assert bad_ct.value.status_code == 415
+
+    with pytest.raises(HTTPException) as bad_scheme:
+        extract_auth_credentials("Basic abc", None)
+    assert bad_scheme.value.status_code == 401
+    with pytest.raises(HTTPException) as no_creds:
+        extract_auth_credentials(None, None)
+    assert no_creds.value.status_code == 401
+    api_k, jwt_tok = extract_auth_credentials("Bearer ig_live_abc_def", None)
+    assert api_k == "ig_live_abc_def" and jwt_tok is None
+
+
+@pytest.mark.asyncio
+async def test_enforce_rate_limits_many_and_inference_header_helpers() -> None:
+    from types import SimpleNamespace
+
+    from backend.api.dependencies import enforce_rate_limits_many
+    from backend.api.routes_v1.inference import (
+        _can_read_model_fields,
+        _parse_optional_str_header,
+        _parse_optional_uuid_header,
+    )
+    from backend.auth.permissions import AuthenticatedPrincipal, Permission, Role
+    from backend.rate_limiting.limiter import RateLimitResult
+    from starlette.requests import Request
+    from starlette.responses import Response
+
+    def _req(
+        headers: list[tuple[bytes, bytes]],
+        *,
+        limiter: object = None,
+        fail_closed: bool = True,
+    ) -> Request:
+        policies = {
+            "api": RateLimitPolicy(name="api", limit=2, window_seconds=60, fail_closed=fail_closed)
+        }
+        app = SimpleNamespace(state=SimpleNamespace(rate_policies=policies, rate_limiter=limiter))
+        return Request(
+            {"type": "http", "method": "POST", "path": "/", "headers": headers, "app": app}
+        )
+
+    # Unavailable limiter: fail-closed -> 503, fail-open -> no error
+    with pytest.raises(HTTPException) as exc503:
+        await enforce_rate_limits_many(
+            _req([], limiter=None, fail_closed=True), Response(), [("api", "u")]
+        )
+    assert exc503.value.status_code == 503
+    await enforce_rate_limits_many(
+        _req([], limiter=None, fail_closed=False), Response(), [("api", "u")]
+    )
+
+    # Backend raises RateLimiterUnavailableError -> 503
+    down_lim = MagicMock()
+    down_lim.check_many = AsyncMock(side_effect=RateLimiterUnavailableError("redis down"))
+    with pytest.raises(HTTPException) as exc_down:
+        await enforce_rate_limits_many(_req([], limiter=down_lim), Response(), [("api", "u")])
+    assert exc_down.value.status_code == 503
+
+    # Rejected decision -> 429 with Retry-After header
+    rl_429 = MagicMock()
+    rl_429.check_many = AsyncMock(return_value=[RateLimitResult(False, 2, 0, 7, "api")])
+    with pytest.raises(HTTPException) as exc_429:
+        await enforce_rate_limits_many(_req([], limiter=rl_429), Response(), [("api", "u")])
+    assert exc_429.value.status_code == 429
+    assert exc_429.value.headers is not None and exc_429.value.headers["Retry-After"] == "7"
+
+    # Header parsing helpers
+    uid = uuid4()
+    assert _parse_optional_uuid_header(_req([(b"x-dep", str(uid).encode())]), "x-dep") == uid
+    assert _parse_optional_uuid_header(_req([(b"x-dep", b"  ")]), "x-dep") is None
+    assert _parse_optional_uuid_header(_req([(b"x-dep", b"not-uuid")]), "x-dep") is None
+    assert _parse_optional_str_header(_req([(b"x-ver", b"1.0.0")]), "x-ver") == "1.0.0"
+    assert _parse_optional_str_header(_req([(b"x-ver", b"1"), (b"x-ver", b"2")]), "x-ver") is None
+
+    # Ownership / visibility check helper
+    owner_id = uuid4()
+    viewer = AuthenticatedPrincipal(
+        user_id=uuid4(),
+        email="v@infergrid.local",
+        display_name="V",
+        role=Role.VIEWER,
+        auth_method="jwt",
+        scopes=frozenset(),
+    )
+    no_read = AuthenticatedPrincipal(
+        user_id=owner_id,
+        email="n@infergrid.local",
+        display_name="N",
+        role=Role.DEVELOPER,
+        auth_method="api_key",
+        api_key_id=uuid4(),
+        scopes=frozenset({Permission.INFERENCE_EXECUTE}),
+    )
+    assert _can_read_model_fields(viewer, owner_id, "shared") is True
+    assert _can_read_model_fields(viewer, owner_id, "private") is False
+    assert _can_read_model_fields(no_read, owner_id, "shared") is False
+
+
+@pytest.mark.asyncio
+async def test_core_auth_and_finalize_non_asyncpg_fallback_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover non-asyncpg Core fallback branches in auth prefetch and context finalization."""
+    from types import SimpleNamespace
+
+    from backend.api.routes_v1 import inference as inf_mod
+    from backend.auth.permissions import AuthenticatedPrincipal, Permission, Role
+    from backend.auth.service import AuthError
+    from backend.core.config import Settings
+    from engine.runtime.precision import ArtifactBatchValidationSnapshot
+    from starlette.requests import Request
+
+    class _FakeConn:
+        def __init__(self, *, in_tx: bool = True) -> None:
+            self._in_tx = in_tx
+            self.commits = 0
+            self.rollbacks = 0
+
+        def in_transaction(self) -> bool:
+            return self._in_tx
+
+        async def commit(self) -> None:
+            self.commits += 1
+
+        async def rollback(self) -> None:
+            self.rollbacks += 1
+
+    class _FakeCtx:
+        def __init__(self, conn: _FakeConn) -> None:
+            self._conn = conn
+
+        async def __aenter__(self) -> _FakeConn:
+            return self._conn
+
+        async def __aexit__(self, *args: object) -> bool:
+            return False
+
+    class _FakeEngine:
+        def __init__(self, conn: _FakeConn) -> None:
+            self.conn = conn
+
+        def connect(self) -> _FakeCtx:
+            return _FakeCtx(self.conn)
+
+    def _req(engine: object | None) -> Request:
+        app = SimpleNamespace(
+            state=SimpleNamespace(db_engine=engine, inference_metadata_cache=None),
+            dependency_overrides={},
+        )
+        return Request({"type": "http", "method": "POST", "path": "/", "headers": [], "app": app})
+
+    settings = Settings(_env_file=None, jwt_secret="test-jwt-secret-minimum-32-bytes-long!")  # type: ignore[call-arg]
+    owner_id, model_id, dep_id, ver_id, art_id = (uuid4() for _ in range(5))
+    principal = AuthenticatedPrincipal(
+        user_id=owner_id,
+        email="o@infergrid.local",
+        display_name="Owner",
+        role=Role.ADMIN,
+        auth_method="api_key",
+        api_key_id=uuid4(),
+        scopes=frozenset({Permission.MODELS_READ, Permission.INFERENCE_EXECUTE}),
+    )
+
+    # 1. Missing db_engine -> 503 on both helpers
+    with pytest.raises(HTTPException) as exc_no_eng:
+        await inf_mod._core_authenticate_and_prefetch(
+            request=_req(None),
+            settings=settings,
+            model_id=model_id,
+            authorization=None,
+            x_api_key="ig_live_a_b",
+            deployment_id_selector=None,
+        )
+    assert exc_no_eng.value.status_code == 503
+    with pytest.raises(HTTPException) as exc_no_eng2:
+        await inf_mod._core_validate_and_finalize_context(
+            request=_req(None),
+            principal=principal,
+            model_id=model_id,
+            prefetched_row=None,
+            used_combined=False,
+            version_selector=None,
+            deployment_id_selector=None,
+            artifact_id_selector=None,
+            artifact_sha256_selector=None,
+        )
+    assert exc_no_eng2.value.status_code == 503
+
+    # 2. Combined returns None -> falls back to Core API-key auth + commit + rollback
+    conn = _FakeConn(in_tx=True)
+    monkeypatch.setattr(inf_mod, "authenticate_and_fetch_context_pg", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        inf_mod, "authenticate_api_key_core", AsyncMock(return_value=(principal, True))
+    )
+    p_out, row_out, used_comb = await inf_mod._core_authenticate_and_prefetch(
+        request=_req(_FakeEngine(conn)),
+        settings=settings,
+        model_id=model_id,
+        authorization=None,
+        x_api_key="ig_live_a_b",
+        deployment_id_selector=None,
+    )
+    assert p_out == principal and row_out is None and used_comb is False
+    assert conn.commits == 1 and conn.rollbacks == 1
+
+    # 3. Combined returns None + Bearer JWT -> Core JWT auth; AuthError maps to HTTP status
+    conn_jwt = _FakeConn(in_tx=True)
+    jwt_p = AuthenticatedPrincipal(
+        user_id=owner_id,
+        email="o@infergrid.local",
+        display_name="Owner",
+        role=Role.ADMIN,
+        auth_method="jwt",
+    )
+    monkeypatch.setattr(inf_mod, "authenticate_jwt_core", AsyncMock(return_value=jwt_p))
+    p_jwt, _, used_comb_jwt = await inf_mod._core_authenticate_and_prefetch(
+        request=_req(_FakeEngine(conn_jwt)),
+        settings=settings,
+        model_id=model_id,
+        authorization="Bearer some.jwt.token",
+        x_api_key=None,
+        deployment_id_selector=None,
+    )
+    assert p_jwt.auth_method == "jwt" and used_comb_jwt is False
+
+    monkeypatch.setattr(
+        inf_mod,
+        "authenticate_jwt_core",
+        AsyncMock(side_effect=AuthError("invalid_token", "Bad JWT", 401)),
+    )
+    with pytest.raises(HTTPException) as exc_jwt:
+        await inf_mod._core_authenticate_and_prefetch(
+            request=_req(_FakeEngine(_FakeConn())),
+            settings=settings,
+            model_id=model_id,
+            authorization="Bearer bad.jwt",
+            x_api_key=None,
+            deployment_id_selector=None,
+        )
+    assert exc_jwt.value.status_code == 401
+
+    # 4. _core_validate_and_finalize_context non-combined Core fallback path
+    desc = _make_desc(version_id=ver_id, artifact_id=art_id, sha="d" * 64)
+    ctx_row: dict[str, object] = {
+        "model_id": model_id,
+        "normalized_name": "tiny",
+        "architecture": "tiny_conv",
+        "owner_user_id": owner_id,
+        "visibility": "private",
+        "model_archived_at": None,
+        "active_deployment_id": dep_id,
+        "dep_id": dep_id,
+        "model_version_id": ver_id,
+        "runtime_instance_key": f"tiny:1.0.0#inst-{dep_id}",
+        "observed_state": "active",
+        "version_status": "ready",
+        "version_archived_at": None,
+        "backend": "pytorch",
+    }
+    snap = ArtifactBatchValidationSnapshot(
+        model_id="tiny",
+        model_version="1.0.0",
+        artifact_id=str(art_id),
+        artifact_sha256="d" * 64,
+        backend="pytorch",
+        backend_version="2.15.0+cpu",
+        device_type="cpu",
+        device_hardware_identity="cpu",
+        precision="fp32",
+        input_signature="(-1,3,224,224):float32",
+        policy_version="combined_v1",
+        passed_batch_sizes=frozenset({1}),
+        failed_batch_sizes=frozenset(),
+    )
+    conn_val = _FakeConn(in_tx=True)
+    monkeypatch.setattr(
+        inf_mod,
+        "fetch_active_or_deployed_context_core",
+        AsyncMock(return_value=(ctx_row, desc)),
+    )
+    monkeypatch.setattr(
+        inf_mod,
+        "fetch_exact_validation_snapshot_core",
+        AsyncMock(return_value=("(-1,3,224,224):float32", snap)),
+    )
+    resolved = await inf_mod._core_validate_and_finalize_context(
+        request=_req(_FakeEngine(conn_val)),
+        principal=principal,
+        model_id=model_id,
+        prefetched_row=None,
+        used_combined=False,
+        version_selector=None,
+        deployment_id_selector=None,
+        artifact_id_selector=None,
+        artifact_sha256_selector=None,
+    )
+    assert resolved.resolved_deployment_id == dep_id
+    assert resolved.resolved_instance_id == f"inst-{dep_id}"
+    assert conn_val.rollbacks == 1

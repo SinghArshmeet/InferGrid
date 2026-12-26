@@ -97,6 +97,8 @@ All variants run on the same disposable DB (`infergrid_bench_p95`), Redis `/12`,
 | V4 (`pre_ping=False`, on V3) | 2.0 | `False` | 44.68±3.61 | 140.55±11.75 | 145.04±11.23 | 148.27±5.06 | 377.1 | 842.5 | 0.013 | 29.21 | 60.29 | 757–802 | Opt-in config |
 | **V5** (+ single-SQL auth+context) | **1.0** | `True` | **42.19±3.06** | **129.58±8.56** | **140.47±10.50** | **142.84±7.72** | **385.8** | **931.4** | **0.056** | **11.02** | **83.82** | 757–801 | **Kept** (**+30.2%** @ c=64) |
 | **V5** (opt-in `pre_ping=False`) | **1.0** | `False` | **46.76±3.94** | **142.78±9.72** | **153.23±12.83** | **151.16±2.63** | **363.8** | **909.1** | **0.014** | **14.69** | **39.45** | 757–803 | **Opt-in** (**+37.8%** @ c=64) |
+| **V6** (V5 + rate-limit order fix) | **1.0** | `True` | **39.98±3.45** | **131.46±6.56** | **140.15±9.92** | **143.80±9.91** | **376.2** | **922.8** | **0.022** | **10.31** | **76.48** | 757–799 | **Kept** (no regression) |
+| **V6** (V5 + RL fix, `pre_ping=False`) | **1.0** | `False` | **48.29±3.41** | **153.99±6.19** | **153.14±12.65** | **154.29±10.90** | **340.7** | **890.9** | **0.013** | **11.86** | **31.35** | 757–803 | **Opt-in** (no regression) |
 
 Note: `db_pool_pre_ping=True` and `max_queue_delay_ms=2.0` remain the safe production defaults. `delay=4.0 ms` was **not** adopted as default because it regressed `c=1` throughput from `42.16` to `36.97 RPS` (`P50: 23.3 → 26.3 ms`).
 
@@ -106,6 +108,25 @@ Note: `db_pool_pre_ping=True` and `max_queue_delay_ms=2.0` remain the safe produ
 | `resnet18_onnxruntime` | `True` | **53.32±3.83** | **142.95±2.74** | **140.12±8.89** | **144.81±14.75** | 885.3 | **0.018** | **+24.8%** | **3.06×** |
 | `resnet18_onnxruntime` | `False` | **54.82±4.91** | **156.90±6.25** | **153.69±15.49** | **163.03±5.50** | 909.7 | **0.012** | **+40.5%** | **3.44×** |
 | `resnet50_pytorch` | `True` | **30.84±0.99** | **110.59±3.08** | **106.75±12.84** | **107.04±11.03** | 967.7 | **0.015** | **+7.7%** | **2.52×** |
+
+### Tail-Latency Breakdown at `c=64` (`tail_latency_postfix.json`, Single Diagnostic Capture)
+| Stage / Metric (ms) | `resnet18_pytorch` (`pre_ping=True`) P50 / P95 / P99 / max | `resnet18_pytorch` (`pre_ping=False`) P50 / P95 / P99 / max | `resnet50_pytorch` (`pre_ping=True`) P50 / P95 / P99 / max |
+|---|---|---|---|
+| Client end-to-end | 400.1 / 596.3 / 707.5 / 785.3 | 410.1 / 644.4 / 771.4 / 883.6 | 540.3 / 786.0 / 861.5 / 935.3 |
+| Server `total_ms` | 366.9 / — / 466.8 / — | 347.5 / — / 585.5 / — | 508.3 / — / 778.6 / — |
+| Client − Server overhead | 33.2 P50 / 240.7 P99 | 62.6 P50 / 185.9 P99 | 32.0 P50 / 82.9 P99 |
+| `event_loop_lag` | 13.00 / 19.80 / 21.18 / 22.00 | 11.00 / 21.60 / 62.88 / **246.00** | 3.00 / 15.20 / 21.44 / **230.00** |
+| `db_pool` acquire wait (`peak/32`) | 0.000 / 0.000 / 0.000 (`peak=9`) | 0.000 / 0.000 / 0.000 (`peak=11`) | 0.000 / 0.000 / 0.000 (`peak=7`) |
+| `db_hold_ms` | 86.98 / 100.16 / 188.77 / 193.54 | 48.75 / 72.81 / 285.45 / 286.10 | 53.51 / 93.87 / 227.55 / 261.69 |
+| `sql_exec_ms` | 11.45 / 18.61 / 63.49 / 75.09 | 18.32 / 25.26 / 32.73 / 249.13 | 8.73 / 16.74 / 59.21 / 238.45 |
+| `rate_limit_api_ms` | 18.13 / 25.26 / 26.25 / 26.41 | 17.11 / 28.29 / 247.93 / 248.04 | 11.98 / 22.18 / 28.07 / 237.84 |
+| `body_read_ms` | 21.69 / 27.93 / 34.72 / 37.20 | 21.57 / 33.08 / 39.20 / 252.78 | 12.87 / 26.42 / 35.58 / 36.42 |
+| `binary_decode` / `validate` / `serialize` | 0.05 / 0.17 / 0.06 (P50) | 0.05 / 0.17 / 0.06 (P50) | 0.05 / 0.17 / 0.06 (P50) |
+| `scheduler_queue_ms` | 26.56 / 41.62 / 47.84 / 48.63 | 43.31 / 68.80 / 280.35 / 294.59 | **224.92 / 622.16 / 626.46 / 630.15** |
+| `worker_ipc_overhead_ms` | 61.19 / 73.49 / 76.22 / 80.42 | 59.16 / 285.05 / 295.05 / 296.41 | 62.57 / 88.14 / 290.29 / 294.16 |
+| `gpu_exec_ms` | 6.19 / 8.75 / 10.29 / 11.03 | 6.69 / 9.00 / 10.62 / 13.23 | 14.23 / 19.84 / 24.82 / 25.44 |
+
+**Interpretation:** DB pool contention is completely eliminated (`0.000 ms` acquire wait, `peak=7–11/32`) and serialization/validation is `< 1.5 ms` P99. On **ResNet-18**, tail latency is driven by single-core event-loop saturation (`event_loop_lag P99=21–63 ms`, occasional `~246 ms` synchronous stall freezing `sql_exec`, `rate_limit_api`, `body_read`, and `worker_ipc_overhead` simultaneously while `gpu_exec max=13.2 ms`) plus client/loopback HTTP queuing. On **ResNet-50**, `scheduler_queue_ms` dominates (`80%` of server P99 `778.6 ms`) because the model is GPU-bound (`14.23 ms` @ `BS≈2`).
 
 ## 8. Honest Assessment Against Experimental Targets
 - **DB pool acquire P95 @ `c=64 < 50 ms`:** **Met** with **both** safe default `pre_ping=True` (**`0.015–0.056 ms`**, **`17,493×–60,039×` lower** than baseline `900.6–979.6 ms`) and opt-in `pre_ping=False` (**`0.012–0.014 ms`**).

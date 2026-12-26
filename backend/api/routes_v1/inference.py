@@ -80,6 +80,7 @@ from backend.database.repositories.inference_hot_path import (
     authenticate_and_fetch_context_pg,
     authenticate_api_key_core,
     authenticate_jwt_core,
+    build_validation_snapshot_from_entries,
     fetch_active_or_deployed_context_core,
     fetch_exact_validation_snapshot_core,
     materialize_descriptor_from_context_row,
@@ -274,20 +275,22 @@ def _validate_core_context_row(
     return data, descriptor
 
 
-async def _resolve_core_auth_and_context(
+async def _core_authenticate_and_prefetch(
     *,
     request: Request,
     settings: Settings,
     model_id: UUID,
     authorization: str | None,
     x_api_key: str | None,
-    version_selector: str | None,
     deployment_id_selector: UUID | None,
-    artifact_id_selector: UUID | None,
-    artifact_sha256_selector: str | None,
-    post_auth_check: Callable[[], None] | None = None,
-) -> tuple[AuthenticatedPrincipal, _ResolvedAdmissionContext]:
-    """Single-checkout SQLAlchemy Core auth + live context + live validation."""
+) -> tuple[AuthenticatedPrincipal, dict[str, Any] | None, bool]:
+    """Authenticate in a short-lived DB checkout and release before Redis rate limiting.
+
+    On pooled non-transactional ``asyncpg`` connections, executes ONE autocommit
+    query that returns ``(principal, prefetched_row, True)``. All authentication
+    checks (``401``) run before returning. The caller MUST enforce rate limits
+    (with zero DB connections held) before inspecting ``prefetched_row``.
+    """
     raw_api_key, bearer_token = extract_auth_credentials(authorization, x_api_key)
     cfg = get_auth_config(settings)
     engine: AsyncEngine | None = getattr(request.app.state, "db_engine", None)
@@ -296,9 +299,6 @@ async def _resolve_core_auth_and_context(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Database is not configured or unavailable.",
         )
-    meta_cache: ImmutableMetadataCache | None = getattr(
-        request.app.state, "inference_metadata_cache", None
-    )
     diag = get_pool_diagnostics(engine)
     rec = get_active_stage_record()
     t_hold0 = time.perf_counter() if rec is not None else 0.0
@@ -308,7 +308,6 @@ async def _resolve_core_auth_and_context(
         async with engine.connect() as conn:
             prefetched_row: dict[str, Any] | None = None
             used_combined = False
-            # 1. Fast path: single-round-trip asyncpg autocommit auth + live context.
             try:
                 if raw_api_key or bearer_token:
                     with time_stage("auth_total_ms", accumulate=False):
@@ -346,67 +345,108 @@ async def _resolve_core_auth_and_context(
                                 status_code=status.HTTP_401_UNAUTHORIZED,
                                 detail="Authentication required.",
                             )
-            except AuthError as exc:
-                raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
-
-            if rec is not None:
-                rec.auth_method = principal.auth_method
-
-            if not principal.has_permission(Permission.INFERENCE_EXECUTE):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Insufficient permissions for this operation.",
-                )
-
-            if post_auth_check is not None:
-                post_auth_check()
-
-            # 2. Live model/route/deployment/version/artifact state + validation snapshot.
-            with time_stage("meta_db_total_ms", accumulate=False):
-                if used_combined:
-                    raw_data = prefetched_row
-                    raw_desc = materialize_descriptor_from_context_row(
-                        raw_data,
-                        model_id=model_id,
-                        metadata_cache=meta_cache,
-                    )
-                else:
-                    raw_data, raw_desc = await fetch_active_or_deployed_context_core(
-                        conn,
-                        model_id=model_id,
-                        deployment_id=deployment_id_selector,
-                        metadata_cache=meta_cache,
-                    )
-                data, descriptor = _validate_core_context_row(
-                    data=raw_data,
-                    descriptor=raw_desc,
-                    principal=principal,
-                    model_id=model_id,
-                    deployment_id_selector=deployment_id_selector,
-                    version_selector=version_selector,
-                    artifact_id_selector=artifact_id_selector,
-                    artifact_sha256_selector=artifact_sha256_selector,
-                )
-                # 3. Live exact-config validation evidence (zero N+1, immediate fail visibility).
-                expected_exec_sig, live_snapshot = await fetch_exact_validation_snapshot_core(
-                    conn,
-                    data=data,
-                    descriptor=descriptor,
-                )
-                # Ensure read-only transaction ends cleanly without an extra COMMIT round-trip.
                 if conn.in_transaction():
                     await conn.rollback()
+            except AuthError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     finally:
         if rec is not None:
             rec.record_db_hold((time.perf_counter() - t_hold0) * 1000.0)
         if diag is not None:
             diag.exit_session()
 
+    if rec is not None:
+        rec.auth_method = principal.auth_method
+    return principal, prefetched_row, used_combined
+
+
+async def _core_validate_and_finalize_context(
+    *,
+    request: Request,
+    principal: AuthenticatedPrincipal,
+    model_id: UUID,
+    prefetched_row: dict[str, Any] | None,
+    used_combined: bool,
+    version_selector: str | None,
+    deployment_id_selector: UUID | None,
+    artifact_id_selector: UUID | None,
+    artifact_sha256_selector: str | None,
+) -> _ResolvedAdmissionContext:
+    """Validate live model/deployment/artifact/validation state after rate limiting."""
+    meta_cache: ImmutableMetadataCache | None = getattr(
+        request.app.state, "inference_metadata_cache", None
+    )
+    if used_combined:
+        with time_stage("meta_db_total_ms", accumulate=False):
+            raw_desc = materialize_descriptor_from_context_row(
+                prefetched_row,
+                model_id=model_id,
+                metadata_cache=meta_cache,
+            )
+            data, descriptor = _validate_core_context_row(
+                data=prefetched_row,
+                descriptor=raw_desc,
+                principal=principal,
+                model_id=model_id,
+                deployment_id_selector=deployment_id_selector,
+                version_selector=version_selector,
+                artifact_id_selector=artifact_id_selector,
+                artifact_sha256_selector=artifact_sha256_selector,
+            )
+            with time_stage("validation_lookup_ms"):
+                expected_exec_sig, live_snapshot = build_validation_snapshot_from_entries(
+                    data=data,
+                    descriptor=descriptor,
+                )
+    else:
+        engine: AsyncEngine | None = getattr(request.app.state, "db_engine", None)
+        if engine is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Database is not configured or unavailable.",
+            )
+        diag = get_pool_diagnostics(engine)
+        rec = get_active_stage_record()
+        t_hold0 = time.perf_counter() if rec is not None else 0.0
+        if diag is not None:
+            diag.enter_session()
+        try:
+            async with engine.connect() as conn:
+                with time_stage("meta_db_total_ms", accumulate=False):
+                    raw_data, raw_desc = await fetch_active_or_deployed_context_core(
+                        conn,
+                        model_id=model_id,
+                        deployment_id=deployment_id_selector,
+                        metadata_cache=meta_cache,
+                    )
+                    data, descriptor = _validate_core_context_row(
+                        data=raw_data,
+                        descriptor=raw_desc,
+                        principal=principal,
+                        model_id=model_id,
+                        deployment_id_selector=deployment_id_selector,
+                        version_selector=version_selector,
+                        artifact_id_selector=artifact_id_selector,
+                        artifact_sha256_selector=artifact_sha256_selector,
+                    )
+                    expected_exec_sig, live_snapshot = await fetch_exact_validation_snapshot_core(
+                        conn,
+                        data=data,
+                        descriptor=descriptor,
+                    )
+                    if conn.in_transaction():
+                        await conn.rollback()
+        finally:
+            if rec is not None:
+                rec.record_db_hold((time.perf_counter() - t_hold0) * 1000.0)
+            if diag is not None:
+                diag.exit_session()
+
     dep_id_val = data["dep_id"]
     assert isinstance(dep_id_val, UUID)  # noqa: S101
     rt_key = str(data.get("runtime_instance_key") or "")
     inst_id = rt_key.split("#", 1)[1] if "#" in rt_key else str(dep_id_val)
-    ctx = _ResolvedAdmissionContext(
+    return _ResolvedAdmissionContext(
         model_normalized_name=str(data["normalized_name"]),
         model_architecture=str(data["architecture"]),
         version=descriptor.version,
@@ -418,7 +458,6 @@ async def _resolve_core_auth_and_context(
         expected_exec_sig=expected_exec_sig,
         expected_backend=str(data["backend"]),
     )
-    return principal, ctx
 
 
 async def _resolve_orm_context_fallback(
@@ -868,18 +907,30 @@ async def _admit_with_fallback(
         version_selector=version_selector,
         deployment_id_selector=deployment_id_selector,
     ):
-        principal, ctx = await _resolve_core_auth_and_context(
+        principal, prefetched_row, used_combined = await _core_authenticate_and_prefetch(
             request=request,
             settings=settings,
             model_id=model_id,
             authorization=authorization,
             x_api_key=x_api_key,
-            version_selector=version_selector,
             deployment_id_selector=deployment_id_selector,
-            artifact_id_selector=artifact_id_selector,
-            artifact_sha256_selector=artifact_sha256_selector,
-            post_auth_check=post_auth_check,
         )
+        # DB connection is already released BEFORE Redis rate limiting.
+        # Match fallback path semantics exactly:
+        # 1. Missing INFERENCE_EXECUTE consumes `api` only, then raises 403.
+        # 2. Authorized callers evaluate `api` + `inference` in ONE Lua round-trip
+        #    BEFORE post_auth_check and model/deployment/artifact admission validation.
+        if not principal.has_permission(Permission.INFERENCE_EXECUTE):
+            with time_stage("rate_limit_api_ms"):
+                await enforce_rate_limits_many(
+                    request,
+                    response,
+                    [("api", _rate_limit_subject(principal))],
+                )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Insufficient permissions for this operation.",
+            )
         with time_stage("rate_limit_api_ms"):
             await enforce_rate_limits_many(
                 request,
@@ -889,7 +940,19 @@ async def _admit_with_fallback(
                     ("inference", principal.actor_label),
                 ],
             )
-        return ctx
+        if post_auth_check is not None:
+            post_auth_check()
+        return await _core_validate_and_finalize_context(
+            request=request,
+            principal=principal,
+            model_id=model_id,
+            prefetched_row=prefetched_row,
+            used_combined=used_combined,
+            version_selector=version_selector,
+            deployment_id_selector=deployment_id_selector,
+            artifact_id_selector=artifact_id_selector,
+            artifact_sha256_selector=artifact_sha256_selector,
+        )
 
     # Fallback path (e.g. unit test mocks or explicit version without deployment_id)
     override = request.app.dependency_overrides.get(get_current_principal)

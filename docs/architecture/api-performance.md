@@ -25,6 +25,12 @@ Total DB work per request: **2 checkouts, 12 ORM SQL statements, 2 `COMMIT`s, 2 
      - **Skip Unchanged Provenance Updates:** `InferenceGatewayService.update_validation_snapshot` skips `replace()` and the `RuntimeManager` lock when the snapshot already matches the stored provenance snapshot.
    - **SQLAlchemy Core fallback:** Cleanly retained for non-`asyncpg` drivers, transactional connections, or unit mocks (`authenticate_api_key_core` / `authenticate_jwt_core` / `fetch_active_or_deployed_context_core` / `fetch_exact_validation_snapshot_core`), sharing `_decode_json_field` and `_build_descriptor_from_row` (including when `metadata_cache=None`).
    - Releases the DB connection **before** Redis rate limiting, body reading, lease acquisition, scheduling, and GPU work.
+   - **Rate-Limiting Execution Order (Fixed Post-`da51eb1`):** `_admit_with_fallback` splits authentication/prefetch (`_core_authenticate_and_prefetch`) from admission validation (`_core_validate_and_finalize_context`):
+     1. Live authentication (`401` immediately, no rate-limit consumption).
+     2. DB connection released **before** Redis network I/O.
+     3. Missing `INFERENCE_EXECUTE` (`viewer`): consumes `api` only, then raises `403` (matching `get_current_principal` fallback parity).
+     4. Authorized callers: single atomic `enforce_rate_limits_many([("api", ...), ("inference", ...)])` Lua round-trip **before** `post_auth_check` and **before** any `404`/`409`/`403`/`503`/`400` model/deployment/artifact validation (`429` skips metadata caching, JSON decoding, and validation completely; Redis outage fails closed with `503`).
+     5. Non-`asyncpg` Core fallback (`used_combined=False`) opens a second short-lived connection strictly after rate limiting passes.
 3. **Single-Round-Trip Atomic Redis Limiter** (`RedisRateLimiter.check_many`):
    - Evaluates `api` and `inference` sliding windows in one Lua script (`_MULTI_SLIDING_WINDOW_LUA`), short-circuiting without consuming an `inference` token when `api` rejects.
    - Uses process-scoped prefix + monotonic counter (`itertools.count`) instead of per-request `os.urandom` syscalls.
