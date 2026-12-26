@@ -138,6 +138,9 @@ async def upload_artifact(
             actor=principal.actor_label,
             correlation_id=get_request_id(),
         )
+        meta_cache = getattr(request.app.state, "inference_metadata_cache", None)
+        if meta_cache is not None:
+            meta_cache.invalidate_version(version_id)
     except RegistryError as exc:
         raise_for_registry_error(exc)
     finally:
@@ -195,6 +198,7 @@ async def list_artifacts(
 @router.post("/{version_id}/archive", response_model=VersionResponse, summary="Archive a version")
 async def archive_version(
     version_id: UUID,
+    request: Request,
     principal: Annotated[
         AuthenticatedPrincipal, Depends(require_permission(Permission.MODELS_ARCHIVE))
     ],
@@ -210,6 +214,9 @@ async def archive_version(
             actor=principal.actor_label,
             correlation_id=get_request_id(),
         )
+        meta_cache = getattr(request.app.state, "inference_metadata_cache", None)
+        if meta_cache is not None:
+            meta_cache.invalidate_version(version_id)
     except RegistryError as exc:
         raise_for_registry_error(exc)
     return VersionResponse(

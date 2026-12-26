@@ -23,6 +23,7 @@ from backend.api.routes_v1 import (
 from backend.api.schemas import ComponentStatus
 from backend.core.config import Settings, get_settings
 from backend.core.logging import configure_logging, get_logger
+from backend.core.profiling import EventLoopLagMonitor, RequestProfiler
 from backend.database.configuration import DatabaseSettings
 from backend.database.session import (
     create_engine_from_settings,
@@ -38,6 +39,7 @@ from backend.rate_limiting.limiter import RedisRateLimiter
 from backend.rate_limiting.policies import build_default_policies
 from backend.rate_limiting.redis_client import RedisManager
 from backend.services.inference import InferenceGatewayService
+from backend.services.metadata_cache import ImmutableMetadataCache
 from backend.services.startup import load_startup_models
 from backend.storage.local import LocalArtifactStore
 
@@ -71,10 +73,27 @@ def _build_lifespan(
         redis_mgr: RedisManager | None = None
         owned_runtime = None
         dep_controller: DeploymentController | None = None
+        lag_monitor: EventLoopLagMonitor | None = getattr(app.state, "event_loop_lag_monitor", None)
+        if lag_monitor is not None:
+            lag_monitor.start()
         try:
             if settings.database_url is not None:
-                db_settings = DatabaseSettings(database_url=settings.database_url)
-                db_engine = create_engine_from_settings(db_settings)
+                db_kwargs: dict[str, object] = {
+                    "database_url": settings.database_url,
+                    "db_pool_pre_ping": settings.db_pool_pre_ping,
+                    "db_pool_recycle_s": settings.db_pool_recycle_s,
+                }
+                if settings.db_pool_size is not None:
+                    db_kwargs["db_pool_size"] = settings.db_pool_size
+                if settings.db_max_overflow is not None:
+                    db_kwargs["db_max_overflow"] = settings.db_max_overflow
+                if settings.db_pool_timeout_s is not None:
+                    db_kwargs["db_pool_timeout_s"] = settings.db_pool_timeout_s
+                db_settings = DatabaseSettings(**db_kwargs)  # type: ignore[arg-type]
+                db_engine = create_engine_from_settings(
+                    db_settings,
+                    enable_sql_profiling=settings.request_profiling_enabled,
+                )
                 app.state.db_engine = db_engine
                 app.state.db_session_factory = create_session_factory(db_engine)
                 app.state.db_pool_diagnostics = get_pool_diagnostics(db_engine)
@@ -250,6 +269,8 @@ def _build_lifespan(
                 await db_engine.dispose()
                 app.state.db_engine = None
                 app.state.db_session_factory = None
+            if lag_monitor is not None:
+                await lag_monitor.stop()
             raise
 
         app.state.readiness = readiness
@@ -282,6 +303,8 @@ def _build_lifespan(
                 await redis_mgr.close()
             if db_engine is not None:
                 await db_engine.dispose()
+            if lag_monitor is not None:
+                await lag_monitor.stop()
             logger.info(
                 "application_shutdown",
                 app_name=settings.app_name,
@@ -375,7 +398,26 @@ def create_app(
             "X-RateLimit-Policy",
         ],
     )
-    app.add_middleware(RequestCorrelationMiddleware)
+    profiler: RequestProfiler | None = (
+        RequestProfiler(max_samples=resolved_settings.request_profiling_max_samples)
+        if resolved_settings.request_profiling_enabled
+        else None
+    )
+    app.state.inference_metadata_cache = (
+        ImmutableMetadataCache(
+            max_entries=resolved_settings.metadata_cache_max_entries,
+            ttl_s=resolved_settings.metadata_cache_ttl_s,
+        )
+        if resolved_settings.metadata_cache_enabled
+        else None
+    )
+    app.state.request_profiler = profiler
+    app.state.event_loop_lag_monitor = (
+        EventLoopLagMonitor(max_samples=resolved_settings.request_profiling_max_samples)
+        if resolved_settings.request_profiling_enabled
+        else None
+    )
+    app.add_middleware(RequestCorrelationMiddleware, profiler=profiler)
 
     prefix = resolved_settings.api_prefix
     app.include_router(system_router)

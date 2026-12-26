@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -138,6 +138,19 @@ class AuthRepository:
         stmt = select(ApiKeyORM).where(ApiKeyORM.public_id == public_id)
         return (await self._session.execute(stmt)).scalar_one_or_none()
 
+    async def get_api_key_with_owner_by_public_id(
+        self, public_id: str
+    ) -> tuple[ApiKeyORM, UserORM] | None:
+        stmt = (
+            select(ApiKeyORM, UserORM)
+            .join(UserORM, UserORM.id == ApiKeyORM.user_id)
+            .where(ApiKeyORM.public_id == public_id)
+        )
+        row = (await self._session.execute(stmt)).first()
+        if row is None:
+            return None
+        return row[0], row[1]
+
     async def get_api_key_by_id(self, key_id: UUID) -> ApiKeyORM | None:
         return await self._session.get(ApiKeyORM, key_id)
 
@@ -160,6 +173,18 @@ class AuthRepository:
     async def touch_api_key_used(self, row: ApiKeyORM) -> None:
         row.last_used_at = datetime.now(tz=UTC)
         await self._session.flush()
+
+    async def touch_api_key_used_conditional(self, key_id: UUID, *, debounce_s: int) -> bool:
+        now = datetime.now(tz=UTC)
+        stmt = update(ApiKeyORM).where(ApiKeyORM.id == key_id)
+        if debounce_s > 0:
+            cutoff = now - timedelta(seconds=debounce_s)
+            stmt = stmt.where(
+                (ApiKeyORM.last_used_at.is_(None)) | (ApiKeyORM.last_used_at < cutoff)
+            )
+        res = await self._session.execute(stmt.values(last_used_at=now))
+        await self._session.flush()
+        return bool(getattr(res, "rowcount", 0))
 
     async def append_security_event(
         self,

@@ -25,6 +25,8 @@ class DatabaseSettings(BaseSettings):
     db_pool_size: int = Field(default=5, ge=1, le=100)
     db_max_overflow: int = Field(default=10, ge=0, le=100)
     db_pool_timeout_s: float = Field(default=30.0, gt=0.0)
+    db_pool_pre_ping: bool = Field(default=True)
+    db_pool_recycle_s: int = Field(default=1800, ge=0, le=86400)
     db_echo: bool = Field(default=False)
 
     @field_validator("database_url")

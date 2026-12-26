@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import AsyncAdaptedQueuePool
 
+from backend.core.profiling import get_active_stage_record
 from backend.database.configuration import DatabaseSettings
 
 _DEFAULT_SAMPLE_WINDOW = 4096
@@ -171,7 +172,11 @@ def get_pool_diagnostics(
     return None
 
 
-def create_engine_from_settings(settings: DatabaseSettings) -> AsyncEngine:
+def create_engine_from_settings(
+    settings: DatabaseSettings,
+    *,
+    enable_sql_profiling: bool = False,
+) -> AsyncEngine:
     """Create a pooled async PostgreSQL engine with bounded diagnostic counters."""
     url = settings.database_url
     if url.startswith("postgresql://"):
@@ -183,7 +188,8 @@ def create_engine_from_settings(settings: DatabaseSettings) -> AsyncEngine:
         pool_size=settings.db_pool_size,
         max_overflow=settings.db_max_overflow,
         pool_timeout=settings.db_pool_timeout_s,
-        pool_pre_ping=True,
+        pool_pre_ping=settings.db_pool_pre_ping,
+        pool_recycle=settings.db_pool_recycle_s if settings.db_pool_recycle_s > 0 else -1,
         echo=settings.db_echo,
     )
 
@@ -194,6 +200,10 @@ def create_engine_from_settings(settings: DatabaseSettings) -> AsyncEngine:
     @event.listens_for(engine.sync_engine, "checkout")
     def _on_checkout(_dbapi_conn: Any, conn_record: Any, _conn_proxy: Any) -> None:
         diag.record_checkout(id(conn_record))
+        if enable_sql_profiling:
+            rec = get_active_stage_record()
+            if rec is not None:
+                rec.db_checkouts += 1
 
     @event.listens_for(engine.sync_engine, "checkin")
     def _on_checkin(_dbapi_conn: Any, conn_record: Any) -> None:
@@ -202,6 +212,44 @@ def create_engine_from_settings(settings: DatabaseSettings) -> AsyncEngine:
     @event.listens_for(engine.sync_engine, "invalidate")
     def _on_invalidate(_dbapi_conn: Any, conn_record: Any, _exc: Any) -> None:
         diag.record_invalidate(id(conn_record))
+
+    if enable_sql_profiling:
+
+        @event.listens_for(engine.sync_engine, "before_cursor_execute")
+        def _before_cursor_execute(
+            conn: Any,
+            _cursor: Any,
+            _statement: str,
+            _parameters: Any,
+            _context: Any,
+            _executemany: bool,
+        ) -> None:
+            conn.info.setdefault("_ig_sql_t0", []).append(time.perf_counter())
+
+        @event.listens_for(engine.sync_engine, "after_cursor_execute")
+        def _after_cursor_execute(
+            conn: Any,
+            _cursor: Any,
+            _statement: str,
+            _parameters: Any,
+            _context: Any,
+            _executemany: bool,
+        ) -> None:
+            stack: list[float] | None = conn.info.get("_ig_sql_t0")
+            if not stack:
+                return
+            elapsed_ms = (time.perf_counter() - stack.pop()) * 1000.0
+            rec = get_active_stage_record()
+            if rec is not None:
+                rec.record_sql(elapsed_ms)
+
+        @event.listens_for(engine.sync_engine, "handle_error")
+        def _on_handle_error(exception_context: Any) -> None:
+            conn = exception_context.connection
+            if conn is not None:
+                stack: list[float] | None = conn.info.get("_ig_sql_t0")
+                if stack:
+                    stack.pop()
 
     _ENGINE_DIAGNOSTICS[engine] = diag
     return engine
@@ -224,19 +272,35 @@ def create_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSessi
 @asynccontextmanager
 async def session_scope(
     factory: async_sessionmaker[AsyncSession],
+    *,
+    profile_bucket: str | None = None,
+    readonly: bool = False,
 ) -> AsyncIterator[AsyncSession]:
     """Provide a transactional async session scope (commit on success, rollback on error)."""
     diag = _FACTORY_DIAGNOSTICS.get(factory)
     if diag is not None:
         diag.enter_session()
+    rec = get_active_stage_record()
+    t_enter = time.perf_counter() if rec is not None else 0.0
     try:
         async with factory() as session:
             try:
                 yield session
-                await session.commit()
+                if readonly:
+                    return
+                if rec is not None:
+                    t_c0 = time.perf_counter()
+                    await session.commit()
+                    rec.record_commit((time.perf_counter() - t_c0) * 1000.0, bucket=profile_bucket)
+                else:
+                    await session.commit()
             except Exception:
                 await session.rollback()
+                if rec is not None:
+                    rec.record_rollback()
                 raise
     finally:
+        if rec is not None:
+            rec.record_db_hold((time.perf_counter() - t_enter) * 1000.0)
         if diag is not None:
             diag.exit_session()

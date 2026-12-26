@@ -52,6 +52,7 @@ benchmarks/results/**/raw_*.json
 benchmarks/results/phase-07/
 benchmarks/results/phase-08/
 benchmarks/results/phase-09/
+benchmarks/results/phase-09-5/
 evaluation/results/
 evaluation/datasets_cache/
 
