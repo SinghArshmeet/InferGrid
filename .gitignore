@@ -43,6 +43,7 @@ cmake-build-*/
 *.engine
 *.plan
 *.trt
+*.timing.cache
 artifacts/
 artifact_store/
 data/
@@ -53,6 +54,7 @@ benchmarks/results/phase-07/
 benchmarks/results/phase-08/
 benchmarks/results/phase-09/
 benchmarks/results/phase-09-5/
+benchmarks/results/phase-10/
 evaluation/results/
 evaluation/datasets_cache/
 

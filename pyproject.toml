@@ -50,6 +50,9 @@ gpu = [
     "torch>=2.14.0,<2.16.0",
     "torchvision>=0.27.0,<0.30.0",
 ]
+tensorrt = [
+    "tensorrt-cu13==11.5.0.63",
+]
 
 [tool.uv]
 package = false
@@ -71,6 +74,11 @@ name = "pytorch-cu132"
 url = "https://download.pytorch.org/whl/cu132"
 explicit = true
 
+[[tool.uv.index]]
+name = "nvidia-pypi"
+url = "https://pypi.nvidia.com"
+explicit = true
+
 [tool.uv.sources]
 torch = [
     { index = "pytorch-cpu", group = "cpu" },
@@ -80,6 +88,7 @@ torchvision = [
     { index = "pytorch-cpu", group = "cpu" },
     { index = "pytorch-cu132", group = "gpu" },
 ]
+tensorrt-cu13 = { index = "nvidia-pypi", group = "tensorrt" }
 
 [tool.ruff]
 target-version = "py312"
@@ -133,6 +142,7 @@ module = [
     "PIL.*",
     "asyncpg.*",
     "pynvml.*",
+    "tensorrt.*",
     "torch.*",
     "torchvision.*",
 ]

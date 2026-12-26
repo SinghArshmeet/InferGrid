@@ -517,6 +517,9 @@ gpu = [
     { name = "torch", version = "2.15.0+cu132", source = { registry = "https://download.pytorch.org/whl/cu132" } },
     { name = "torchvision", version = "0.29.2+cu132", source = { registry = "https://download.pytorch.org/whl/cu132" } },
 ]
+tensorrt = [
+    { name = "tensorrt-cu13" },
+]
 
 [package.metadata]
 requires-dist = [
@@ -565,6 +568,7 @@ gpu = [
     { name = "torch", specifier = ">=2.14.0,<2.16.0", index = "https://download.pytorch.org/whl/cu132", conflict = { package = "infergrid", group = "gpu" } },
     { name = "torchvision", specifier = ">=0.27.0,<0.30.0", index = "https://download.pytorch.org/whl/cu132", conflict = { package = "infergrid", group = "gpu" } },
 ]
+tensorrt = [{ name = "tensorrt-cu13", specifier = "==11.5.0.63", index = "https://pypi.nvidia.com/", conflict = { package = "infergrid", group = "tensorrt" } }]
 
 [[package]]
 name = "iniconfig"
@@ -1476,6 +1480,33 @@ sdist = { url = "https://files.pythonhosted.org/packages/83/d3/803453b36afefb7c2
 wheels = [
     { url = "https://files.pythonhosted.org/packages/a2/09/77d55d46fd61b4a135c444fc97158ef34a095e5681d0a6c10b75bf356191/sympy-1.14.0-py3-none-any.whl", hash = "sha256:e091cc3e99d2141a0ba2847328f5479b05d94a6635cb96148ccb3f34671bd8f5", size = 6299353, upload-time = "2025-04-27T18:04:59.103Z" },
 ]
+
+[[package]]
+name = "tensorrt-cu13"
+version = "11.5.0.63"
+source = { registry = "https://pypi.nvidia.com/" }
+dependencies = [
+    { name = "tensorrt-cu13-bindings" },
+    { name = "tensorrt-cu13-libs" },
+]
+sdist = { url = "https://pypi.nvidia.com/tensorrt-cu13/tensorrt_cu13-11.5.0.63.tar.gz", hash = "sha256:4c76804934c95650235d4d982d82a7778d5eac2b94455ab742c8bada9cfa252d" }
+
+[[package]]
+name = "tensorrt-cu13-bindings"
+version = "11.5.0.63"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/33/f3/9fa6861701114a7d4cdbbeb40515966928a8203063cdf7f3cc131292363d/tensorrt_cu13_bindings-11.5.0.63-cp312-none-manylinux_2_28_x86_64.whl", hash = "sha256:fb210dd6fd291c57c449f18a4ae5fffd1ccd6598bd2ccc420e51d253fbb9d16a", size = 1259559, upload-time = "2026-11-17T19:45:19.181Z" },
+    { url = "https://files.pythonhosted.org/packages/68/38/66536cdaeca518c5ac1dc151a9f0593ab365f0ec9acd1239df0d672cbfb0/tensorrt_cu13_bindings-11.5.0.63-cp312-none-manylinux_2_35_aarch64.whl", hash = "sha256:a92154698ad0665896cad29974ef8d0b9f4fac8528bc9420e57a64b773eff3db", size = 1231852, upload-time = "2026-11-17T19:45:57.246Z" },
+    { url = "https://files.pythonhosted.org/packages/53/2f/5d72dfd0a59a1f8f44fe5707c7b241c79cafad1df6935ab28bbabbd0c783/tensorrt_cu13_bindings-11.5.0.63-cp312-none-win_amd64.whl", hash = "sha256:f33ec48e513dc3c68a075b109f50893c06968d42a615b6b05047345fda39ca0f", size = 900515, upload-time = "2026-11-17T19:46:23.353Z" },
+    { url = "https://files.pythonhosted.org/packages/0f/cd/f8d18cb8709c1801c267fbee40e6d7ac6af7e2570a73e3e8e63b6af73d20/tensorrt_cu13_bindings-11.5.0.63-cp312-none-win_arm64.whl", hash = "sha256:47e2e72339fb5360388edde49d572fcb55695816e6f788f6f58c919a36fd0cc2", size = 837009, upload-time = "2026-11-17T19:46:48.274Z" },
+]
+
+[[package]]
+name = "tensorrt-cu13-libs"
+version = "11.5.0.63"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/71/14/2e4d8a4b12eba823609b6fcfb5d2f7d4783798aa0b6a39029bb6fa5f22b3/tensorrt_cu13_libs-11.5.0.63.tar.gz", hash = "sha256:6d385462778b233d5a3fdbddd20fba37a0500d1a9aaa6ef06a17e7a40f715dfe", size = 15502, upload-time = "2026-11-17T19:44:07.791Z" }
 
 [[package]]
 name = "torch"
