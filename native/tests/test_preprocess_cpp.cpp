@@ -138,6 +138,47 @@ int main() {
             return EXIT_FAILURE;
         }
 
+        // Verify stale output is invalidated on failed run & invalid/host pointers rejected.
+        {
+            infergrid::PreprocessWorkspace safe_ws(48, 0, true);
+            std::vector<std::uint8_t> small(48, 128);
+            std::vector<float> out_buf(48, 0.0F);
+            infergrid::PreprocessParams ok;
+            (void)safe_ws.run_fused(small.data(), out_buf.data(), 1, 4, 4, ok, 64, true, false, false);
+            bool caught_host_ptr = false;
+            try {
+                safe_ws.copy_output_to_device_ptr(reinterpret_cast<std::uintptr_t>(out_buf.data()), 48);
+            } catch (const std::invalid_argument&) {
+                caught_host_ptr = true;
+            }
+            if (!caught_host_ptr) {
+                std::cerr << "FAIL: host pointer was not rejected by copy_output_to_device_ptr\n";
+                return EXIT_FAILURE;
+            }
+            // Trigger failed run (std=0) -> output must be invalidated so download_output throws.
+            bool caught_bad_run = false;
+            try {
+                infergrid::PreprocessParams bad;
+                bad.std[0] = 0.0F;
+                (void)safe_ws.run_fused(small.data(), out_buf.data(), 1, 4, 4, bad, 64, true, false, false);
+            } catch (const std::invalid_argument&) {
+                caught_bad_run = true;
+            }
+            if (!caught_bad_run) {
+                return EXIT_FAILURE;
+            }
+            bool caught_stale = false;
+            try {
+                safe_ws.download_output(out_buf.data(), 48);
+            } catch (const std::runtime_error&) {
+                caught_stale = true;
+            }
+            if (!caught_stale) {
+                std::cerr << "FAIL: stale output was readable after failed run\n";
+                return EXIT_FAILURE;
+            }
+        }
+
         std::cout << "PASS: preprocess standalone + separate + fused + workspace + error paths\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& exc) {

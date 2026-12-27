@@ -263,18 +263,72 @@ def test_cuda_preprocess_patterns_standalone_and_d2d_copy() -> None:
     ref_pat, _ = preprocess_numpy_ref(ch_pat)
     np.testing.assert_allclose(normed, ref_pat, rtol=1e-6, atol=1e-6)
 
-    # Zero-host-roundtrip D2D copy directly into a PyTorch CUDA tensor
+    # Zero-host-roundtrip owner-aware D2D copy directly into a PyTorch CUDA tensor
     ws = PreprocessWorkspace(ch_pat.size, allocate_pinned_host=True)
     ws.run_fused(ch_pat, use_pinned_staging=True, copy_to_host=False)
     dst_gpu = torch.empty((1, 3, 17, 19), dtype=torch.float32, device="cuda")
-    ws.copy_output_to_device_ptr(int(dst_gpu.data_ptr()), ch_pat.size)
+    ws.copy_output_to_torch_tensor(dst_gpu, batch=1, height=17, width=19)
     torch.cuda.synchronize()
     np.testing.assert_allclose(dst_gpu.cpu().numpy(), ref_pat, rtol=1e-6, atol=1e-6)
 
-    # Repeated reuse stability
+    # Owner-aware validation rejects CPU, wrong-shape, wrong-dtype, and non-contiguous tensors.
+    with pytest.raises(EngineError) as exc_cpu_dst:
+        ws.copy_output_to_torch_tensor(
+            torch.empty((1, 3, 17, 19), dtype=torch.float32), batch=1, height=17, width=19
+        )
+    assert exc_cpu_dst.value.code is EngineErrorCode.UNSUPPORTED_DEVICE
+    with pytest.raises(EngineError) as exc_sh_dst:
+        ws.copy_output_to_torch_tensor(
+            torch.empty((1, 3, 8, 8), dtype=torch.float32, device="cuda"),
+            batch=1,
+            height=17,
+            width=19,
+        )
+    assert exc_sh_dst.value.code is EngineErrorCode.INVALID_SHAPE
+    with pytest.raises(EngineError) as exc_dt_dst:
+        ws.copy_output_to_torch_tensor(
+            torch.empty((1, 3, 17, 19), dtype=torch.float16, device="cuda"),
+            batch=1,
+            height=17,
+            width=19,
+        )
+    assert exc_dt_dst.value.code is EngineErrorCode.UNSUPPORTED_DTYPE
+    non_c_dst = torch.empty((1, 17, 19, 3), dtype=torch.float32, device="cuda").permute(0, 3, 1, 2)
+    with pytest.raises(EngineError) as exc_nc_dst:
+        ws.copy_output_to_torch_tensor(non_c_dst, batch=1, height=17, width=19)
+    assert exc_nc_dst.value.code is EngineErrorCode.INVALID_INPUT
+
+    # Raw pointer escape hatch rejects unregistered / host pointers cleanly.
+    with pytest.raises(EngineError) as exc_host_ptr:
+        ws.copy_output_to_device_ptr(int(ch_pat.ctypes.data), ch_pat.size)
+    assert exc_host_ptr.value.code is EngineErrorCode.INVALID_INPUT
+
+    # Failed native execution (exceeds workspace capacity) invalidates previous output.
+    with pytest.raises(EngineError) as exc_cap:
+        ws.run_fused(np.zeros((2, 17, 19, 3), dtype=np.uint8), use_pinned_staging=True)
+    assert exc_cap.value.code is EngineErrorCode.INVALID_INPUT
+    with pytest.raises(EngineError):
+        ws.download_output(1, 17, 19)
+
+    # Concurrent multi-threaded reuse on the same workspace is mutex-serialized & accurate.
+    import threading
+
     rng = np.random.default_rng(99)
-    for _ in range(15):
-        x = rng.integers(0, 256, size=(1, 17, 19, 3), dtype=np.uint8)
-        got, _ = ws.run_fused(x, use_pinned_staging=True)
-        xr, _ = preprocess_numpy_ref(x)
-        np.testing.assert_allclose(got, xr, rtol=1e-6, atol=1e-6)
+    xs = [rng.integers(0, 256, size=(1, 17, 19, 3), dtype=np.uint8) for _ in range(8)]
+    errs: list[BaseException] = []
+
+    def _worker(idx: int) -> None:
+        try:
+            for _ in range(5):
+                got, _ = ws.run_fused(xs[idx], use_pinned_staging=True)
+                xr, _ = preprocess_numpy_ref(xs[idx])
+                np.testing.assert_allclose(got, xr, rtol=1e-6, atol=1e-6)
+        except BaseException as exc:
+            errs.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+    assert not errs, errs

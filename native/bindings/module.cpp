@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -604,11 +605,20 @@ PYBIND11_MODULE(_infergrid_cuda, m) {
                std::size_t batch,
                std::size_t height,
                std::size_t width) {
+                const std::size_t hw_check = height > 0 && width > (std::numeric_limits<std::size_t>::max() / height)
+                    ? throw std::overflow_error("H*W overflow in download_output"), 0
+                    : height * width;
+                const std::size_t bhw_check = batch > 0 && hw_check > (std::numeric_limits<std::size_t>::max() / batch)
+                    ? throw std::overflow_error("B*H*W overflow in download_output"), 0
+                    : batch * hw_check;
+                if (bhw_check > (std::numeric_limits<std::size_t>::max() / 3U)) {
+                    throw std::overflow_error("B*3*H*W overflow in download_output");
+                }
+                const std::size_t count = bhw_check * 3U;
                 py::array_t<float, py::array::c_style> out(
                     {static_cast<py::ssize_t>(batch), py::ssize_t{3},
                      static_cast<py::ssize_t>(height), static_cast<py::ssize_t>(width)}
                 );
-                const std::size_t count = batch * 3U * height * width;
                 {
                     py::gil_scoped_release release;
                     ws.download_output(static_cast<float*>(out.mutable_data()), count);

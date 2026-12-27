@@ -442,7 +442,57 @@ class PreprocessWorkspace:
         return np.asarray(out, dtype=np.float32)
 
     def copy_output_to_device_ptr(self, dst_device_ptr: int, count: int) -> None:
+        """Low-level expert API copying into a validated CUDA device-memory pointer.
+
+        Caller MUST guarantee ``dst_device_ptr`` remains alive and holds at least
+        ``count * 4`` writable bytes on ``self.device_index``. Prefer
+        ``copy_output_to_torch_tensor()`` for owner-aware bounds-checked copies.
+        """
         try:
             self._inner.copy_output_to_device_ptr(dst_device_ptr, count)
         except (ValueError, TypeError, RuntimeError) as exc:
             raise _translate_native_error(exc) from exc
+
+    def copy_output_to_torch_tensor(
+        self,
+        dst_tensor: Any,
+        *,
+        batch: int,
+        height: int,
+        width: int,
+    ) -> None:
+        """Owner-aware, bounds-checked D2D copy straight into a PyTorch CUDA tensor.
+
+        Validates CUDA storage, matching device index, float32 dtype, C-contiguity,
+        and exact ``(batch, 3, height, width)`` shape while retaining ``dst_tensor``
+        alive across the copy.
+        """
+        expected_shape = (int(batch), 3, int(height), int(width))
+        if not getattr(dst_tensor, "is_cuda", False):
+            raise EngineError(
+                EngineErrorCode.UNSUPPORTED_DEVICE,
+                "Destination tensor must reside on a CUDA device.",
+            )
+        if tuple(dst_tensor.shape) != expected_shape:
+            raise EngineError(
+                EngineErrorCode.INVALID_SHAPE,
+                f"Destination tensor shape {tuple(dst_tensor.shape)} != expected {expected_shape}.",
+            )
+        if str(dst_tensor.dtype) != "torch.float32":
+            raise EngineError(
+                EngineErrorCode.UNSUPPORTED_DTYPE,
+                f"Destination tensor must be float32, got {dst_tensor.dtype}.",
+            )
+        if not dst_tensor.is_contiguous():
+            raise EngineError(
+                EngineErrorCode.INVALID_INPUT,
+                "Destination tensor must be C-contiguous.",
+            )
+        dst_dev_idx = dst_tensor.get_device()
+        if int(dst_dev_idx) != self.device_index:
+            raise EngineError(
+                EngineErrorCode.UNSUPPORTED_DEVICE,
+                f"Destination tensor device {dst_dev_idx} != workspace device {self.device_index}.",
+            )
+        count = int(batch) * 3 * int(height) * int(width)
+        self.copy_output_to_device_ptr(int(dst_tensor.data_ptr()), count)

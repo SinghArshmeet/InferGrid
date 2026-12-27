@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -569,6 +570,8 @@ struct PreprocessWorkspace::Impl {
     std::size_t capacity = 0;
     int device_index = 0;
     bool has_pinned = false;
+    mutable std::mutex mutex;
+    std::size_t last_valid_elements = 0;
     DeviceBuffer<std::uint8_t> d_in_u8;
     DeviceBuffer<float> d_tmp_a;
     DeviceBuffer<float> d_tmp_b;
@@ -601,6 +604,16 @@ struct PreprocessWorkspace::Impl {
         }
     }
 
+    void ensure_valid_output(std::size_t count) const {
+        if (count > last_valid_elements) {
+            throw std::runtime_error(
+                "No valid preprocessing output available for " + std::to_string(count) +
+                " elements (last_valid_elements=" + std::to_string(last_valid_elements) +
+                "). Run preprocessing successfully before reading output."
+            );
+        }
+    }
+
     PreprocessTimings run_impl(
         bool fused,
         const std::uint8_t* in_nhwc,
@@ -614,6 +627,8 @@ struct PreprocessWorkspace::Impl {
         bool sync_transfers,
         bool copy_to_host
     ) {
+        // Invalidate previous output before attempting execution so failures cannot leak stale data.
+        last_valid_elements = 0;
         validate_preprocess_args(batch, height, width, params, block_size, device_index);
         const std::size_t count = checked_image_elements(batch, height, width);
         ensure_not_exceeded(count);
@@ -714,6 +729,7 @@ struct PreprocessWorkspace::Impl {
         t.h2d_ms = CudaEvent::elapsed_ms(ev0, ev1);
         t.kernel_ms = CudaEvent::elapsed_ms(ev1, ev2);
         t.total_ms = elapsed_ms_cpu(t0, SteadyClock::now());
+        last_valid_elements = count;
         return t;
     }
 };
@@ -758,6 +774,7 @@ PreprocessTimings PreprocessWorkspace::run_separate(
     if (!impl_) {
         throw std::runtime_error("PreprocessWorkspace has been moved from");
     }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->run_impl(
         false, in_nhwc, out_nchw, batch, height, width, params, block_size,
         use_pinned_staging, sync_transfers, copy_to_host
@@ -779,6 +796,7 @@ PreprocessTimings PreprocessWorkspace::run_fused(
     if (!impl_) {
         throw std::runtime_error("PreprocessWorkspace has been moved from");
     }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->run_impl(
         true, in_nhwc, out_nchw, batch, height, width, params, block_size,
         use_pinned_staging, sync_transfers, copy_to_host
@@ -789,6 +807,8 @@ void PreprocessWorkspace::upload_uint8(const std::uint8_t* in_nhwc, std::size_t 
     if (!impl_) {
         throw std::runtime_error("PreprocessWorkspace has been moved from");
     }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->last_valid_elements = 0;
     impl_->ensure_not_exceeded(count);
     if (count == 0) {
         return;
@@ -816,6 +836,8 @@ PreprocessTimings PreprocessWorkspace::run_separate_resident(
     if (!impl_) {
         throw std::runtime_error("PreprocessWorkspace has been moved from");
     }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->last_valid_elements = 0;
     validate_preprocess_args(batch, height, width, params, block_size, impl_->device_index);
     const std::size_t count = checked_image_elements(batch, height, width);
     impl_->ensure_not_exceeded(count);
@@ -849,6 +871,7 @@ PreprocessTimings PreprocessWorkspace::run_separate_resident(
 
     t.kernel_ms = CudaEvent::elapsed_ms(impl_->ev1, impl_->ev2);
     t.total_ms = elapsed_ms_cpu(t0, SteadyClock::now());
+    impl_->last_valid_elements = count;
     return t;
 }
 
@@ -862,6 +885,8 @@ PreprocessTimings PreprocessWorkspace::run_fused_resident(
     if (!impl_) {
         throw std::runtime_error("PreprocessWorkspace has been moved from");
     }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->last_valid_elements = 0;
     validate_preprocess_args(batch, height, width, params, block_size, impl_->device_index);
     const std::size_t count = checked_image_elements(batch, height, width);
     impl_->ensure_not_exceeded(count);
@@ -886,6 +911,7 @@ PreprocessTimings PreprocessWorkspace::run_fused_resident(
 
     t.kernel_ms = CudaEvent::elapsed_ms(impl_->ev1, impl_->ev2);
     t.total_ms = elapsed_ms_cpu(t0, SteadyClock::now());
+    impl_->last_valid_elements = count;
     return t;
 }
 
@@ -893,10 +919,12 @@ void PreprocessWorkspace::download_output(float* out_nchw, std::size_t count) {
     if (!impl_) {
         throw std::runtime_error("PreprocessWorkspace has been moved from");
     }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->ensure_not_exceeded(count);
     if (count == 0) {
         return;
     }
+    impl_->ensure_valid_output(count);
     if (out_nchw == nullptr) {
         throw std::invalid_argument("download_output received null pointer");
     }
@@ -917,18 +945,41 @@ void PreprocessWorkspace::copy_output_to_device_ptr(
     if (!impl_) {
         throw std::runtime_error("PreprocessWorkspace has been moved from");
     }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->ensure_not_exceeded(count);
     if (count == 0) {
         return;
     }
+    impl_->ensure_valid_output(count);
     if (dst_device_ptr == 0) {
         throw std::invalid_argument("copy_output_to_device_ptr received null device pointer");
     }
     ensure_device_selected(impl_->device_index);
+    void* dst_ptr = reinterpret_cast<void*>(dst_device_ptr);
+    cudaPointerAttributes attrs{};
+    const cudaError_t attr_err = cudaPointerGetAttributes(&attrs, dst_ptr);
+    if (attr_err != cudaSuccess) {
+        // Clear sticky last error and fail closed on unregistered/invalid pointers.
+        (void)cudaGetLastError();
+        throw std::invalid_argument(
+            "copy_output_to_device_ptr rejected unregistered or invalid destination pointer"
+        );
+    }
+    if (attrs.type != cudaMemoryTypeDevice) {
+        throw std::invalid_argument(
+            "copy_output_to_device_ptr requires a CUDA device-memory pointer"
+        );
+    }
+    if (attrs.device != impl_->device_index) {
+        throw std::invalid_argument(
+            "copy_output_to_device_ptr destination device " + std::to_string(attrs.device) +
+            " does not match workspace device " + std::to_string(impl_->device_index)
+        );
+    }
     const std::size_t out_bytes = checked_buffer_bytes<float>(count);
     INFERGRID_CUDA_CHECK(
         cudaMemcpyAsync(
-            reinterpret_cast<void*>(dst_device_ptr),
+            dst_ptr,
             impl_->d_out_f32.get(),
             out_bytes,
             cudaMemcpyDeviceToDevice,
