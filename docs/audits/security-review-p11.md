@@ -83,8 +83,12 @@ All routes verified directly via AST inspection of `backend/api/routes.py` and `
 3. **Production OpenAPI/docs exposure (`backend/api/app.py`):** Disabled `/docs`, `/redoc`, and `/openapi.json` automatically when `environment == PRODUCTION` (verified `404`).
 4. **Auth response caching (`backend/api/routes_v1/auth.py`, `api_keys.py`):** Added `Cache-Control: no-store` and `Pragma: no-cache` headers on `/auth/login`, `/auth/refresh`, `/auth/me`, and `POST /api-keys`.
 
-### Remaining P2 Hardening Items
-- Add Gitleaks / secret scanning and `pip-audit` to `.github/workflows/ci.yml`.
-- Add explicit `production` validator blocking `INFERGRID_DB_ECHO=true` in `backend/database/configuration.py` (already defaults to `False` and not passed through `Settings`).
-- Align ORM fallback rate-limit charging on 403 (`INFERENCE_EXECUTE` missing) with the Core hot path.
+### Phase 11.2.3 Closure Items Completed
+- **CI secret scanning & dependency audit:** Added least-privilege `security-audit` job (`gitleaks v8.21.2` + `pip-audit==2.7.3 --strict`) to `.github/workflows/ci.yml`. Local `pip-audit==2.7.3` against locked `uv.lock` reported **`No known vulnerabilities found`**.
+- **Production `db_echo` guard:** Added `model_validator` in `backend/database/configuration.py` rejecting `db_echo=True` when `INFERGRID_ENVIRONMENT=production`.
+- **Rate-limit parity:** Confirmed `get_current_principal()` already charges `api` once on real ORM fallback requests; closed the `dependency_overrides` bypass without double charging.
+- **Full multi-branch secret/privacy scan:** See [repository-wide-audit-p01-p11.md](repository-wide-audit-p01-p11.md) (`91` commits, `11` branches, `9` tags, `2` worktrees, `0` real secrets, `0` flagged filenames).
+
+### Remaining P2/P3 Hardening Items
+- Verify remote execution of the new `security-audit` GitHub Actions job on the future PR.
 - Consider adding `Cache-Control: no-store` on `GET /api/v1/api-keys` if key metadata should never be cached by proxies.

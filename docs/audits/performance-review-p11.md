@@ -105,3 +105,7 @@ Measured on the **corrected code** (`P0: 1890 MHz SM / 8001 MHz MEM`, `sql/req=1
 | PG Connections | 1 | 5 | 5 | 5 (all idle) | **Zero leak** |
 | Active Reservations | 0 | — | — | 0 | **Zero leak** |
 | Queue Depth | 0 | — | — | 0 | **Zero leak** |
+
+### Phase 11.2.3 Extensions
+- **Complete 3-backend HTTP matrix (`trt_manifest_v2` signed, `30` rows, `3,840` HTTP 200, `0` errors)** and **15-minute continuous soak (`900.2 s`, `44` cycles, `7` reloads, `91,465` OK, `0` errors)** are recorded in [repository-wide-audit-p01-p11.md](repository-wide-audit-p01-p11.md).
+- Honest NVML note on 15-min soak: device-wide `vram_used_mib` fluctuated `1,551.90–2,091.72 MiB` (while worker child RSS remained flat at `1,624.98 → 1,623.86 MiB`, `-1.12 MiB`, and server RSS `786.36 → 786.45 MiB`, `+0.09 MiB`). Future soak harnesses should log per-process `torch_allocated_bytes` / `torch_reserved_bytes` alongside NVML.

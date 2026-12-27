@@ -199,10 +199,12 @@ Measured against the **corrected code** on disposable DB `infergrid_p1122_soak` 
 
 ---
 
-## 8. Prioritized Remediation Roadmap
-
-1. **Next (P2):** Update `scripts/bench_phase10_three_backend.py` to generate ephemeral HMAC-signed `trt_manifest_v2` test manifests so the 3-backend benchmark script is reproducible again.
-2. **Next (P2):** Add Gitleaks (or equivalent) secret-scanning step and `pip-audit` dependency check to `.github/workflows/ci.yml`.
-3. **Next (P2):** Add production guard preventing `INFERGRID_DB_ECHO=true` when `environment == production`; align fallback ORM path rate-limit order with Core hot path.
-4. **Later (P3):** Deduplicate historical ADR numbering notes (`ADR-008`, `ADR-009` index README) and reduce bidirectional imports when refactoring modules naturally.
-5. **Phase 11.3+:** Only consider integrating fused CUDA preprocessing into production worker after solving CPU `PIL` JPEG decode + resize/center-crop (`70–85%` of E2E runtime) and profiling with warm P0 clocks.
+## 8. Phase 11.2.3 Final Closure Status
+All Phase 11.2.2 P2 items targeted for closure are now resolved (see [repository-wide-audit-p01-p11.md](repository-wide-audit-p01-p11.md) for the complete 91-commit cross-branch matrix, redacted secret scan, and `pip-audit` results):
+1. **ORM fallback rate-limit parity:** verified `get_current_principal()` already charges `api` once for real requests; fixed `dependency_overrides` bypass without double charging (`test_orm_fallback_rate_limit_parity_and_no_double_charge`).
+2. **CUDA output ownership strictness:** Python request-level APIs (`download_output`, `copy_output_to_device_ptr`, `copy_output_to_torch_tensor`) now **require `expected_generation >= 1`**; added owner-aware `run_fused_to_torch_tensor()`.
+3. **`scripts/bench_phase10_three_backend.py`:** updated to ephemeral HMAC-signed **`trt_manifest_v2`** disposable fixtures (never weakens trust gate or re-signs historical unsigned artifacts); 30-row 3-backend HTTP matrix passed (`3,840` HTTP 200, `0` errors).
+4. **CI security automation & `db_echo` guard:** added least-privilege `security-audit` job (`gitleaks v8.21.2` + `pip-audit==2.7.3`) to `.github/workflows/ci.yml` and rejected `db_echo=True` when `INFERGRID_ENVIRONMENT=production`. Local `pip-audit==2.7.3` passed with `0` known vulnerabilities.
+5. **Duplicate ADR numbering:** disambiguated via [docs/decisions/README.md](../decisions/README.md) canonical aliases (`ADR-008a/b`, `ADR-009a/b`) without breaking historical links.
+6. **Mypy `161 → 159` confirmed:** `backend/`, `engine/`, `benchmarks/`, and `evaluation/` contain exactly `159` `.py` files (Phase 11.2.1 passed 2 extra scripts explicitly).
+7. **Continuous 15-minute soak completed:** `900.2 s`, `44` cycles, `7` reloads, `91,465` OK requests, `0` errors.
