@@ -341,3 +341,38 @@ async def test_trt_worker_isolation_and_dynamic_batching() -> None:
         assert metrics.total_batches_executed < 8  # actually batched!
     finally:
         rt.shutdown()
+
+
+def test_trt_worker_crash_restart_and_recovery() -> None:
+    """Verify RuntimeManager recovers cleanly after an abrupt TensorRT worker termination."""
+    import signal
+
+    from engine.contracts.requests import InferenceRequest
+    from engine.runtime.manager import RuntimeManager
+
+    spec = _tiny_trt_spec("tiny_conv_fp32_strict", instance_id="trt-crash-rec")
+    rt = RuntimeManager()
+    rt.start()
+    try:
+        rt.load_model(spec)
+        arr = np.zeros((1, 3, 16, 16), dtype=np.float32)
+        payload = TensorPayload("input", arr.shape, TensorDType.FLOAT32, arr.tobytes())
+        r1 = rt.infer(InferenceRequest("pre-crash", spec.identity, payload, deadline_ms=30000.0))
+        assert r1.output.shape == (1, 10)
+        pid = r1.worker_pid
+        assert pid is not None
+        os.kill(pid, signal.SIGKILL)
+
+        # Restart worker, reload engine, verify inference succeeds again.
+        rt.restart_worker()
+        rt.load_model(spec)
+        r2 = rt.infer(InferenceRequest("post-crash", spec.identity, payload, deadline_ms=30000.0))
+        assert r2.output.shape == (1, 10)
+        assert r2.worker_pid != pid
+        assert np.allclose(
+            np.frombuffer(r1.output.data, dtype=np.float32),
+            np.frombuffer(r2.output.data, dtype=np.float32),
+            atol=1e-6,
+        )
+    finally:
+        rt.shutdown()

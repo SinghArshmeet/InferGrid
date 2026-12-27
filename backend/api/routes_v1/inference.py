@@ -841,7 +841,11 @@ async def _dispatch_inference(
             if exc.code is EngineErrorCode.BACKEND_ERROR
             else exc.message
         )
-        raise HTTPException(status_code=http_status, detail=safe_msg) from exc
+        raise HTTPException(
+            status_code=http_status,
+            detail=safe_msg,
+            headers={"X-InferGrid-Error-Code": exc.code.value.lower()},
+        ) from exc
     finally:
         if lease is not None:
             await lease.release_caller(succeeded=succeeded)

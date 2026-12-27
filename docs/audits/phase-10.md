@@ -42,6 +42,20 @@ Serialized TensorRT `.engine` plans are opaque native binaries and are **never**
 6. **Evaluation preprocessing stall:** During `eval_phase10_imagenetv2_trt.py`, `~273 ms` of synchronous CPU Pillow decode/preprocess between batches prevented GPU clock ramp-up and dominated E2E throughput across all three backends.
 7. **HTTP single-process ceiling:** Authenticated HTTP throughput remains bounded by the single-process Python/ASGI event loop and `multiprocessing.Pipe` binary IPC (detailed in `docs/benchmarks/phase-10-tensorrt-results.md`).
 
+## 6. Phase 10.1 Root-Cause Investigation Summary (`resnet50_onnxruntime` `DEFAULT` HTTP `504`/`429`)
+- **Finding:** **Not** a GPU, cuDNN, TensorRT, PostgreSQL, Redis, or Phase 10 regression (note Phase 9.5 excluded `resnet50_onnxruntime` and redirected server `stderr` to a file).
+- **Proven Mechanism (`scripts/repro_phase101_r50_ort.py`):**
+  1. `DEFAULT` emits **`53` `conv.cc:439 UpdateState` WARNING lines (`8,801` bytes) per unique batch size**.
+  2. At `c>=8`, `DynamicBatchScheduler` produces `8+` unique batch sizes (`70+ KB > 65,536-byte` Linux pipe buffer).
+  3. Phase 10's benchmark harness spawned Uvicorn with an undrained `stderr=subprocess.PIPE`, blocking the worker's `write(2)` syscall at `66,317` bytes (`371` warnings) → `REQUEST_TIMEOUT` (`HTTP 504`) → `QUEUE_FULL` (`HTTP 429` backpressure, *not* Redis rate limiting).
+  4. Switching **only** `stderr` to a regular log file yielded **`100% HTTP 200`** (`115.2 RPS` peak, `1,288,678` bytes / `7,314` warnings across `640` requests).
+- **Minimal Fixes Applied:**
+  1. `engine/backends/onnxruntime.py`: `so.log_severity_level = 3` (suppresses per-batch WARNING floods while keeping ERROR/FATAL diagnostics; boosted `resnet50_onnxruntime` peak from `115.2` → **`129.0 RPS`**, `100% HTTP 200`).
+  2. `scripts/bench_phase10_three_backend.py`: file-backed `stderr` (matching Phase 9.5).
+  3. `backend/api/routes_v1/inference.py`: emits `X-InferGrid-Error-Code: <engine_error_code>` header on `EngineError` responses so `QUEUE_FULL` `429` is explicitly distinguishable from Redis rate limiting `429`.
+- **Two-Layer Engine SHA-256 Identity Verified:** `validation_records.artifact_digest` enforces the **full 64-char SHA-256** (`256` bits), while `input_signature` includes `eng=<sha16>` to remain safely inside `String(128)`. Proven by `test_full_64char_trt_engine_sha256_evidence_isolation`.
+- **Note on Existing Phase 10 Findings:** All items in §4 remain accurate except #7's clean peak range is now `112.2–147.4 RPS` across all 6 `STANDARD`-eligible models with `0` errors.
+
 ## 5. INT8 Quantization — Future Feasibility Only (NOT Implemented)
 - **Hardware:** RTX 4060 Laptop GPU (`sm_89`) supports native INT8 Tensor Cores (and FP8).
 - **TensorRT 11.5 note:** Legacy `BuilderFlag.INT8` and `IInt8EntropyCalibrator2` workflows are deprecated/removed in favor of **explicitly quantized (Q/DQ)** strongly typed graphs exported via NVIDIA ModelOpt / PyTorch quantization tooling.

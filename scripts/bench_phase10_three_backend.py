@@ -1094,6 +1094,7 @@ async def _bench_http(builds: dict[str, Any]) -> dict[str, Any]:
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}"
     proc: subprocess.Popen[str] | None = None
+    server_log_fh: Any = None
     rows: list[dict[str, Any]] = []
     try:
         seeded = await _seed_http_fixtures(db_url, store_root, weights_dir, builds)
@@ -1109,10 +1110,12 @@ async def _bench_http(builds: dict[str, Any]) -> dict[str, Any]:
             ),
             encoding="utf-8",
         )
+        server_log_path = tmp_dir / "server_stderr.log"
+        server_log_fh = server_log_path.open("w", encoding="utf-8")
         proc = subprocess.Popen(  # noqa: ASYNC220, S603
             [sys.executable, __file__, "--server-cfg", str(cfg_file)],
-            stderr=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
+            stderr=subprocess.STDOUT,
+            stdout=server_log_fh,
             text=True,
         )
         # Wait for readiness
@@ -1120,9 +1123,9 @@ async def _bench_http(builds: dict[str, Any]) -> dict[str, Any]:
         async with httpx.AsyncClient(base_url=base_url, timeout=10.0) as client:
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
-                    raise RuntimeError(
-                        f"Server exited: {proc.stderr.read() if proc.stderr else ''}"
-                    )
+                    server_log_fh.flush()
+                    tail = server_log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+                    raise RuntimeError(f"Server exited: {tail}")
                 try:
                     if (await client.get("/ready")).status_code == 200:
                         break
@@ -1285,6 +1288,8 @@ async def _bench_http(builds: dict[str, Any]) -> dict[str, Any]:
                 proc.wait(timeout=10.0)
             except subprocess.TimeoutExpired:
                 proc.kill()
+        if server_log_fh is not None:
+            server_log_fh.close()
         _redis_flush()
         _pg_exec(f"DROP DATABASE IF EXISTS {BENCH_DB} WITH (FORCE);")
         import shutil

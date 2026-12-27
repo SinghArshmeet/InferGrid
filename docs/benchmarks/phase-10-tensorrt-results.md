@@ -117,14 +117,17 @@ FP32 tolerance: `atol=1e-5, rtol=1.3e-6`. FP16 tolerance: `atol=1e-2, rtol=1e-2`
 - `resnet18_trt_fp16_mixed`: `13,952` reqs, **`464.82 RPS`**, `p50=69.72 ms`, `p99=100.14 ms`, `31.0%` GPU util, **`8.67 W`**, `37°C`, peak VRAM `1,605.3 MiB`.
 
 ## 6. Authenticated Binary HTTP Benchmark (Live PostgreSQL 16 + Redis 7, `STANDARD` Only)
+
+> **Phase 10.1 RCA Update:** The initial Phase 10 run observed `resnet50_onnxruntime` (`DEFAULT`) collapsing to `0.1 RPS` (`504`/`429`) at `c>=8`. Controlled A/B reproduction (`scripts/repro_phase101_r50_ort.py`) proved the root cause was an **undrained `65,536`-byte `stderr=subprocess.PIPE`** inside the Phase 10 benchmark harness overflowing on ORT's `53` `conv.cc:439 UpdateState` WARNING lines per unique batch size (`8,801` bytes/BS; `66,317` bytes at `c=8` vs `1,288,678` bytes / `7,314` lines to a regular file!). The `429`s were `QUEUE_FULL` backpressure behind the blocked worker — **not** Redis rate limiting. Fixing both the harness (`stderr` → file) and `ONNXRuntimeBackend` (`so.log_severity_level = 3`) restored **`100% HTTP 200` across all `3,840` requests**.
+
 | Model / Backend | Peak RPS (conc) | P50 @ Peak (ms) | P95 @ Peak (ms) | Statuses |
 |---|---:|---:|---:|---|
-| `resnet18_onnxruntime` | **140.2** (`c=16`) | 101.30 | 169.17 | `200: 100%` |
-| `resnet18_pytorch` | 136.9 (`c=16`) | 104.91 | 163.18 | `200: 100%` |
-| `resnet18_trt_fp32` | 121.8 (`c=64`) | 371.99 | 1,281.94 | `200: 100%` |
-| `resnet50_pytorch` | 108.2 (`c=32`) | 264.66 | 427.34 | `200: 100%` |
-| **`resnet50_trt_fp32`** | **138.4 (`c=16`)** | **102.58** | **164.86** | **`200: 100%` (+27.9% vs PT)** |
-| `resnet50_onnxruntime` (`DEFAULT`) | 32.7 (`c=1`) | 29.61 | 33.83 | Stalled (`504`/`429` at `c>=8`) |
+| `resnet18_onnxruntime` (`EXHAUSTIVE`) | **147.4** (`c=16`) | 95.96 | 198.12 | `200: 100%` |
+| `resnet18_trt_fp32` | **143.0** (`c=32`) | 202.57 | 329.66 | `200: 100%` |
+| `resnet18_pytorch` | 131.8 (`c=16`) | 102.47 | 166.95 | `200: 100%` |
+| **`resnet50_trt_fp32`** | **133.1 (`c=16`)** | **105.46** | **184.96** | **`200: 100%` (+18.6% vs PT; `c=1`: `43.9` vs `28.8`)** |
+| **`resnet50_onnxruntime` (`DEFAULT`)** | **129.0 (`c=16`)** | **102.62** | **188.75** | **`200: 100%` (was `0.1 RPS` before fix!)** |
+| `resnet50_pytorch` | 112.2 (`c=32`) | 251.00 | 360.72 | `200: 100%` |
 
 ![Worker vs HTTP](charts/phase-10/07_worker_vs_http_rps.png)
 ![HTTP Tail Latency](charts/phase-10/08_http_tail_latency_c32.png)
@@ -153,4 +156,4 @@ FP32 tolerance: `atol=1e-5, rtol=1.3e-6`. FP16 tolerance: `atol=1e-2, rtol=1e-2`
 | ResNet-18 `BS=1` latency | `< 2.0 ms` | **`1.807 ms` (`fixed1` FP32 strict)**, `1.352 ms` (`FP16 mixed`), `2.030 ms` (dynamic `1-16-32` FP32 strict) | **MET** |
 | Worker throughput | `> 400 RPS` | **`409.0 RPS`** (`FP16 mixed` unbatched `c=16`), `291.8 RPS` (FP32 strict unbatched) | **MET (FP16m)** / partial (FP32) |
 | Dynamic batching throughput | `> 500 RPS` | **`508.0 RPS` (FP32 strict `c=64`)**, **`684.8 RPS` (FP16 mixed `c=64`)** | **MET** |
-| Authenticated HTTP throughput | `> 170 RPS` | **`138.4 RPS` (R50 TRT FP32)**, `140.2 RPS` (R18 ORT FP32), `121.8 RPS` (R18 TRT FP32) | **NOT MET** — bounded by single-process ASGI + `multiprocessing.Pipe` IPC, NOT GPU compute |
+| Authenticated HTTP throughput | `> 170 RPS` | **`147.4 RPS` (R18 ORT)**, **`143.0 RPS` (R18 TRT)**, **`133.1 RPS` (R50 TRT)**, **`129.0 RPS` (R50 ORT)** | **NOT MET** — bounded by single-process ASGI + `multiprocessing.Pipe` IPC, NOT GPU compute |

@@ -41,7 +41,7 @@ Original FP32 ONNX artifacts under `artifacts/onnx/` are **never mutated**.
 
 ## 4. Integration Seams Across InferGrid
 - **`engine/contracts/configuration.py`:** `BackendConfig` adds validated `trt_source_onnx_sha256`, `trt_profile_id`, `trt_builder_opt_level`, `trt_workspace_limit_bytes`, and `trt_fp16_io`.
-- **`engine/runtime/precision.py`:** `format_execution_config_signature()` encodes `|tf32=|opt=|prof=|fp16io=|eng=<sha16>` for `backend == "tensorrt"`, isolating validation evidence across every build configuration.
+- **`engine/runtime/precision.py`:** `format_execution_config_signature()` encodes `|tf32=|opt=|prof=|fp16io=|eng=<sha16>` for `backend == "tensorrt"` (fitting inside `String(128)` `input_signature`), while `validation_records.artifact_digest` independently enforces the **full 64-char SHA-256** (`256` bits) in `match_validation_evidence()`.
 - **`engine/batching/contracts.py`:** `BatchCompatibilityKey` includes `trt_profile_id`, `trt_builder_opt_level`, and `trt_fp16_io`, preventing incompatible engines from ever sharing a batch.
 - **`engine/workers/protocol.py` & `process.py`:** IPC carries all `trt_*` fields; `get_hardware_capabilities(backend="tensorrt")` reports `trt.__version__`; TensorRT is excluded from PyTorch caching-allocator telemetry.
 - **`backend/services/registry_adapter.py` & `provenance.py`:** Maps `ArtifactFormat.TENSORRT_ENGINE -> BackendType.TENSORRT` and forwards all `trt_*` metadata and signatures.
