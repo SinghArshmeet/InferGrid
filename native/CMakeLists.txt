@@ -23,6 +23,7 @@ find_package(CUDAToolkit REQUIRED)
 add_library(infergrid_cuda_core STATIC
     src/vector_add_cpu.cpp
     cuda/vector_add.cu
+    cuda/preprocess.cu
 )
 set_target_properties(infergrid_cuda_core PROPERTIES
     POSITION_INDEPENDENT_CODE ON
@@ -43,6 +44,13 @@ if(INFERGRID_BUILD_CPP_TESTS)
     target_compile_options(test_vector_add_cpp PRIVATE -O2 -Wall -Wextra -Wpedantic)
     # RPATH points at build-time CUDA toolkit lib64 strictly for the standalone C++ binary.
     set_target_properties(test_vector_add_cpp PROPERTIES
+        BUILD_RPATH "${CUDAToolkit_LIBRARY_DIR}"
+    )
+
+    add_executable(test_preprocess_cpp tests/test_preprocess_cpp.cpp)
+    target_link_libraries(test_preprocess_cpp PRIVATE infergrid_cuda_core)
+    target_compile_options(test_preprocess_cpp PRIVATE -O2 -Wall -Wextra -Wpedantic)
+    set_target_properties(test_preprocess_cpp PROPERTIES
         BUILD_RPATH "${CUDAToolkit_LIBRARY_DIR}"
     )
 endif()
