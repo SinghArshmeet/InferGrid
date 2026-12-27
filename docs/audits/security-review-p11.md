@@ -13,6 +13,8 @@
 | Tracked sensitive filenames (`.env`, `.pem`, `.key`, `.pt`, `.pth`, `.onnx`, `.engine`, `.plan`) | `git ls-files` regex | **0 flagged** | Only `.env.example` tracked |
 | Current working tree & untracked files | Local Python regex scan (private keys, GitHub/AWS/OpenAI/Slack tokens, `ig_live_`/`ig_test_` keys, JWTs, DSNs, personal paths) | **4 placeholder DSNs only** | `.env.example:22`, `.github/workflows/ci.yml:47,115`, `backend/database/configuration.py:22` — all documented placeholder/CI values |
 | Full Git history (`git log --all -p`) | Local Python high-signal secret scan | **0 matches** | Clean across all branches/commits |
+| `docs/` and tracked files for personal paths | Local regex scan | **0 matches** | Clean across all tracked documentation |
+| Gitignored local result manifests (`benchmarks/results/phase-10/engine_builds.json`, `evaluation/results/*/manifest.json`) | Local regex scan | **26 files (P3)** | Local workspace absolute paths recorded in gitignored local JSON artifacts (not tracked/published) |
 | CI automated secret scanning | Inspection of `.github/workflows/ci.yml` | **Gap (P2)** | No Gitleaks/trufflehog step currently configured |
 
 *Note:* Dedicated third-party binaries (`gitleaks`, `trufflehog`, `detect-secrets`, `bandit`, `semgrep`, `pip-audit`) are not installed locally in this WSL environment.

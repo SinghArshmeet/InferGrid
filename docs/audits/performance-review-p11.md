@@ -33,6 +33,32 @@ Live server subprocess (`deployment_manager_enabled=True`, `batching_enabled=Tru
 
 ---
 
+## 1.5 Fresh Server-Side Stage Breakdown (In-Process ASGI, `resnet18_pytorch` CUDA FP32)
+
+Measured on the **corrected code** (`P0: 1890 MHz SM / 8001 MHz MEM`, `sql/req=1.0`, `checkouts/req=1.0`, `commits/req=0.0`, `metadata_cache_hit=100%`, `pool=5+10`, `max_batch_size=32`, `max_queue_delay_ms=2.0`):
+
+| Stage (`P50 / P95 ms`) | `c=1` (`46.6 RPS`, GPU `9%`, `13.4W`) | `c=16` (`122.0 RPS`, GPU `19%`, `17.1W`) | `c=32` (`101.1 RPS`, GPU `18%`, `15.4W`) |
+|---|---:|---:|---:|
+| `total_ms` | `20.45 / 22.54` | `107.61 / 220.90` | `260.28 / 503.55` |
+| `auth_total_ms` (incl. `sql_exec_ms`) | `1.58 / 3.36` | `9.00 / 48.18` | `19.46 / 68.29` |
+| `db_hold_ms` | `4.03 / 5.71` | `36.29 / 142.63` | `99.31 / 331.75` |
+| `db_pool` acquire wait (`peak/15`) | `0.010 / 0.013` (`1`) | `0.010 / 81.05` (`13`) | `0.011 / 99.84` (`15` — saturated) |
+| `rate_limit_api_ms` | `1.02 / 1.15` | `6.18 / 9.81` | `15.64 / 22.35` |
+| `body_read_ms` | `0.024 / 0.028` | `0.026 / 0.052` | `0.031 / 0.061` |
+| `binary_decode_ms` | `0.052 / 0.075` | `0.053 / 0.109` | `0.064 / 0.136` |
+| `input_validate_ms` | `0.095 / 0.147` | `0.116 / 0.572` | `0.107 / 0.454` |
+| `scheduler_queue_ms` | `2.52 / 2.69` | `3.61 / 8.98` | `5.36 / 13.06` |
+| `worker_ipc_overhead_ms` | `2.95 / 3.50` | **`18.93 / 36.29`** | **`38.78 / 61.45`** |
+| `gpu_exec_ms` | `5.85 / 8.66` | `6.01 / 10.59` | `7.03 / 10.31` |
+| `worker_total_ms` | `6.92 / 9.78` | `7.09 / 12.09` | `8.16 / 11.78` |
+| `response_serialize_ms` | `0.063 / 0.085` | `0.058 / 0.104` | `0.061 / 0.125` |
+| `event_loop_lag` (`P50/P95/P99`) | `0.30 / 1.60 / 50.58` | `0.50 / 8.52 / 56.60` | `0.75 / 19.77 / 74.69` |
+| `avg_batch_size` (`max=32`) | `1.000` | `1.725` | `1.646` |
+
+*Note:* `loop_lag max=6204 ms` occurred once during cold model load/warmup prior to `c=1` (`EventLoopLagMonitor` was not reset between warmup and load). Notice `gpu_exec_ms` stays nearly flat (`5.85–7.03 ms`, `9–19%` GPU util at steady `P0`), while `worker_ipc_overhead_ms` grows `13×` (`2.95 → 38.78 ms`) and `db_hold_ms` grows `25×` (`4.03 → 99.31 ms`) under single-core Python event-loop contention.
+
+---
+
 ## 2. Historical Comparison (Equivalent Binary HTTP Boundaries)
 
 | Model (`c=16`, Binary HTTP) | Phase 9.5 Baseline (`ORM`, 12 SQL) | Phase 9.5 Opt V6 (`1 SQL`, `pool=16+16`) | Phase 10 (`bench_phase10`) | Phase 11.2.2 (`1 SQL`, `pool=5+10`, Post-Fix) |
@@ -63,7 +89,7 @@ Live server subprocess (`deployment_manager_enabled=True`, `batching_enabled=Tru
 4. **Worker IPC + `db_pool_pre_ping=True` round-trip per request:** Phase 9.5 measured `db_hold_ms` dropping from `76–87 ms` (`pre_ping=True`) to `31–49 ms` (`pre_ping=False`) and `+10–14%` RPS gain when co-located; safe default remains `pre_ping=True`.
 5. **Laptop GPU dynamic P-states (`P0 ↔ P8`) under WSL2:** Causes `~9×` SM / `~19.8×` memory clock swings whenever CPU-heavy loops interleave with short GPU kernels (refuted Phase 11.2's `82.6×` artifact).
 
-*Observability caveat:* In the scratch audit server, `/__audit_diagnostics` returned empty/null profiler dicts due to a scratch route lookup mismatch; server-side per-stage breakdowns (`sql_ms`, `event_loop_lag`, `db_hold_ms`) above cite the verified Phase 9.5 `benchmarks/results/phase-09-5/tail_latency_postfix.json` and `docs/benchmarks/phase-09-5-api-results.md` evidence rather than synthetic estimates.
+*Note:* Fresh Phase 11.2.2 in-process ASGI stage timings are in Section 1.5 above (`task-6043`); Phase 9.5 `tail_latency_postfix.json` provides the matching `c=64` subprocess comparison (`pool=16+16`).
 
 ---
 

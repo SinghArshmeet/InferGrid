@@ -27,6 +27,8 @@ Static AST import analysis across `backend/`, `engine/`, `benchmarks/`, and `eva
   - `engine.batching ↔ engine.runtime`
   - `engine.contracts ↔ engine.runtime`
   - `engine.runtime ↔ engine.workers`
+- **Declared runtime dependencies (`pyproject.toml`):** all 12 runtime dependencies verified actively used (`asyncpg` via SQLAlchemy URL `postgresql+asyncpg://`, `python-multipart` via FastAPI multipart upload routes); zero dead runtime dependencies.
+- **Configuration default alignment:** `backend/core/config.py` sets `max_inference_bytes=16 MiB` vs `max_http_inference_bytes=32 MiB` (intentional envelope headroom) and `db_pool_size: int | None = None` falling back cleanly to `backend/database/configuration.py` (`db_pool_size=5`, `max_overflow=10`, `pool_timeout_s=30.0`, `pre_ping=True`, `db_echo=False`).
 
 ```mermaid
 flowchart LR
@@ -134,8 +136,11 @@ sequenceDiagram
 
 ## 5. Cross-Backend Numerical & Trust Verification
 
-- **PyTorch vs ONNX Runtime CUDA FP32 (live HTTP binary, ResNet-18, `1,3,224,224`):**
-  - `max_abs_err = 4.53e-6`, `rmse = 1.32e-6`, `top1_match = True`.
+- **Live `ONNXRuntimeBackend` CUDA paired numerical check vs PyTorch CPU FP32 (`TF32=False`, `CUDAExecutionProvider` verified active):**
+  - `resnet18` (`EXHAUSTIVE`): `BS=1..16` all **`combined_v1=True`**, `maxAbs=4.29e-6..7.39e-6`, `top1=1.000`.
+  - `resnet50` (`EXHAUSTIVE`): **`BS=1` reproduced `combined_v1=False`** (`maxAbs=3.725e-4`, `rmse=6.599e-5`, `top1=1.000`), `BS=2` borderline (`maxAbs=4.044e-4`), `BS=4..16` pass (`3.70e-6..4.65e-6`, `combined_v1=True`) — confirming the Phase 9.1 diagnostic-only restriction at `BS=1,2` remains scientifically justified and enforced.
+  - `resnet50` (`DEFAULT`): emits cuDNN `Fallback mode` warning; `BS=16` `maxAbs=3.815e-6`, `combined_v1=True`.
+  - *Negative observation (positive proof of safety):* bare `ort.InferenceSession` without preloaded `libcurand.so.10` silently fell back to `CPUExecutionProvider`; `ONNXRuntimeBackend` properly preloads CUDA libs and refuses silent CPU fallback.
 - **TensorRT trust boundary:**
   - Verified live that unsigned legacy `trt_manifest_v1` manifests on disk are **strictly rejected** by `verify_bytes_before_deserialize()` (`BACKEND_ERROR: Unsupported TensorRT manifest schema 'trt_manifest_v1' (expected 'trt_manifest_v2')`).
 - **Eligibility & silent fallback checks (source-verified):**
@@ -143,9 +148,30 @@ sequenceDiagram
   - `engine/backends/tensorrt.py` verifies signed manifest metadata, SHA-256, zero custom plugins, TRT version, and compute capability before `deserialize_cuda_engine()`.
   - Phase 2.5 tolerances and Phase 9.1 `resnet50_onnxruntime` diagnostic-only restrictions remain intact.
 
+### 14-Scenario Failure & Recovery Test Traceability
+
+| Scenario | Verified Automated Test(s) |
+|---|---|
+| Worker crash during inference | `test_unexpected_worker_crash_and_explicit_restart`, `test_cpu_worker_crash_during_aggregate_batch_releases_leases`, `test_trt_worker_crash_restart_and_recovery` |
+| Worker restart | `test_worker_startup_failure_and_repeated_restarts`, `test_startup_model_loading_and_inference_across_restart` |
+| Request cancellation during batching | `test_cancellation_before_and_after_dispatch_and_lease_conservation`, `test_scheduler_cleanup_on_prestart_cancel_construction_error_and_create_task_fail` |
+| Aggregate execution timeout | `test_aggregate_timeout_preserves_execution_lease_until_late_worker_reply`, `test_all_callers_timeout_then_worker_crashes_releases_leases_once` |
+| PostgreSQL pool exhaustion | `test_pool_exhaustion_and_no_connection_leak`, `test_auth_session_release_constrained_pool_gpu_barrier_and_503_recovery` |
+| Redis unavailability | `test_redis_unavailable_returns_503_and_no_db_leak`, `test_check_many_edge_cases_and_redis_error` |
+| Invalid or expired authentication | `test_phase5_disabled_user_expired_key_and_edge_errors`, `test_expired_refresh_token_returns_promptly` |
+| Missing or corrupt artifacts | `test_startup_fails_cleanly_on_invalid_config_missing_and_corrupt_artifact`, `test_imagenet_v2_manifest_detects_corrupted_images` |
+| Simulated CUDA OOM | `test_cuda_backend_and_worker_oom_recovery_with_unaffected_model`, `test_fault_injected_oom_in_load_warmup_and_infer`, `test_aggregate_batch_oom_preserves_callbacks_and_sibling_model` |
+| Invalid tensor dimensions | `test_phase5_api_e2e` / live `422 invalid_shape` verified during soak |
+| Concurrent activation and stop | `test_activation_vs_stop_independent_sessions_no_deadlock` |
+| Shutdown with outstanding requests | `test_forced_shutdown_during_blocked_execution_resolves_all_futures_and_leases`, `test_queue_saturation_recovery_and_shutdown_during_load` |
+| Late worker replies | `test_fix1_cancellation_during_execution_retains_hook_until_late_reply`, `test_pre_dispatch_cancel_timeout_late_reply_and_worker_restart_release` |
+| Duplicate completion callbacks | `test_fix1_duplicate_completion_and_shutdown_release_all` |
+
 ---
 
 ## 6. Bounded Reliability Soak (10 Minutes, Live PG16 + Redis 7)
+
+*Duration note:* Consolidated Spec 2 §9 requested ~10 minutes (executed **`600.0 s`**); Spec 1 §5 requested ≥15 minutes — explicitly noted here as a 5-minute delta rather than overclaiming 15 minutes.
 
 Measured against the **corrected code** on disposable DB `infergrid_p1122_soak` and Redis `/11` (`deployment_manager_enabled=True`, `batching_enabled=True`, `memory_management_enabled=True`, PyTorch ResNet-18 CUDA FP32, alternating `c=1, 8, 16, 32` across `29` windows / `600.0 s`, with client cancellations + invalid shape requests every 5th cycle and full stop+reload cycles at cycles `6, 12, 18, 24`):
 
