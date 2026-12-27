@@ -1,4 +1,7 @@
+#include "infergrid/gemm.hpp"
+#include "infergrid/postprocess.hpp"
 #include "infergrid/preprocess.hpp"
+#include "infergrid/reduce.hpp"
 #include "infergrid/vector_add.hpp"
 
 #include <pybind11/numpy.h>
@@ -648,6 +651,473 @@ PYBIND11_MODULE(_infergrid_cuda, m) {
             },
             py::arg("dst_device_ptr"),
             py::arg("count"),
+            py::arg("expected_generation") = 0
+        );
+
+    // --- Phase 11.3: Parallel Reduction, GEMM/cuBLAS, Softmax, Top-K & Fused Postprocessing ---
+    auto reduce_dict = [](const infergrid::ReduceTimings& t) {
+        py::dict d;
+        d["n"] = t.n;
+        d["block_size"] = t.block_size;
+        d["grid_size"] = t.grid_size;
+        d["h2d_ms"] = t.h2d_ms;
+        d["kernel_ms"] = t.kernel_ms;
+        d["d2h_ms"] = t.d2h_ms;
+        d["total_ms"] = t.total_ms;
+        d["value"] = t.value;
+        d["variant"] = t.variant;
+        return d;
+    };
+    auto parse_reduce_var = [](const std::string& name) {
+        if (name == "naive") return infergrid::ReduceVariant::Naive;
+        if (name == "shared_tree") return infergrid::ReduceVariant::SharedTree;
+        if (name == "warp_shuffle") return infergrid::ReduceVariant::WarpShuffle;
+        if (name == "hierarchical") return infergrid::ReduceVariant::Hierarchical;
+        throw py::value_error("Unknown reduce variant: " + name);
+    };
+    m.def(
+        "reduce_sum_cpu_f64",
+        [](const py::array& x_raw) {
+            if (x_raw.ndim() != 1 || !x_raw.dtype().is(py::dtype::of<float>()) || !(x_raw.flags() & py::array::c_style)) {
+                throw py::value_error("Expected contiguous 1D float32 array");
+            }
+            const auto n = static_cast<std::size_t>(x_raw.size());
+            const auto* ptr = static_cast<const float*>(x_raw.data());
+            py::gil_scoped_release release;
+            return infergrid::reduce_sum_cpu_f64(ptr, n);
+        },
+        py::arg("x")
+    );
+    m.def(
+        "reduce_max_cpu_f64",
+        [](const py::array& x_raw) {
+            if (x_raw.ndim() != 1 || !x_raw.dtype().is(py::dtype::of<float>()) || !(x_raw.flags() & py::array::c_style)) {
+                throw py::value_error("Expected contiguous 1D float32 array");
+            }
+            const auto n = static_cast<std::size_t>(x_raw.size());
+            const auto* ptr = static_cast<const float*>(x_raw.data());
+            py::gil_scoped_release release;
+            return infergrid::reduce_max_cpu_f64(ptr, n);
+        },
+        py::arg("x")
+    );
+    m.def(
+        "reduce_cuda",
+        [reduce_dict, parse_reduce_var](
+            const py::array& x_raw, bool is_max, const std::string& variant, int block_size, int device_index
+        ) {
+            if (x_raw.ndim() != 1 || !x_raw.dtype().is(py::dtype::of<float>()) || !(x_raw.flags() & py::array::c_style)) {
+                throw py::value_error("Expected contiguous 1D float32 array");
+            }
+            const auto v = parse_reduce_var(variant);
+            const auto n = static_cast<std::size_t>(x_raw.size());
+            const auto* ptr = n > 0 ? static_cast<const float*>(x_raw.data()) : nullptr;
+            infergrid::ReduceTimings t;
+            {
+                py::gil_scoped_release release;
+                t = is_max ? infergrid::reduce_max_cuda(ptr, n, v, block_size, device_index)
+                           : infergrid::reduce_sum_cuda(ptr, n, v, block_size, device_index);
+            }
+            return reduce_dict(t);
+        },
+        py::arg("x"),
+        py::arg("is_max") = false,
+        py::arg("variant") = "hierarchical",
+        py::arg("block_size") = 256,
+        py::arg("device_index") = 0
+    );
+    m.def(
+        "reduce_benchmark_resident",
+        [reduce_dict, parse_reduce_var](
+            const py::array& x_raw, bool is_max, const std::string& variant,
+            int block_size, int warmup, int repeats, int device_index
+        ) {
+            if (x_raw.ndim() != 1 || !x_raw.dtype().is(py::dtype::of<float>()) || !(x_raw.flags() & py::array::c_style)) {
+                throw py::value_error("Expected contiguous 1D float32 array");
+            }
+            const auto v = parse_reduce_var(variant);
+            const auto n = static_cast<std::size_t>(x_raw.size());
+            const auto* ptr = n > 0 ? static_cast<const float*>(x_raw.data()) : nullptr;
+            infergrid::ReduceTimings t;
+            {
+                py::gil_scoped_release release;
+                t = infergrid::reduce_benchmark_resident(ptr, n, is_max, v, block_size, warmup, repeats, device_index);
+            }
+            return reduce_dict(t);
+        },
+        py::arg("x"),
+        py::arg("is_max") = false,
+        py::arg("variant") = "hierarchical",
+        py::arg("block_size") = 256,
+        py::arg("warmup") = 10,
+        py::arg("repeats") = 30,
+        py::arg("device_index") = 0
+    );
+
+    auto gemm_dict = [](const infergrid::GemmTimings& t) {
+        py::dict d;
+        d["m"] = t.m;
+        d["n"] = t.n;
+        d["k"] = t.k;
+        d["tile_size"] = t.tile_size;
+        d["h2d_ms"] = t.h2d_ms;
+        d["kernel_ms"] = t.kernel_ms;
+        d["d2h_ms"] = t.d2h_ms;
+        d["total_ms"] = t.total_ms;
+        d["gflops"] = t.gflops;
+        d["variant"] = t.variant;
+        d["math_mode"] = t.math_mode;
+        return d;
+    };
+    auto parse_gemm_var = [](const std::string& name) {
+        if (name == "naive") return infergrid::GemmVariant::Naive;
+        if (name == "shared_tiled") return infergrid::GemmVariant::SharedTiled;
+        if (name == "register_blocked") return infergrid::GemmVariant::RegisterBlocked;
+        if (name == "cublas_pedantic_fp32") return infergrid::GemmVariant::CublasPedantic;
+        throw py::value_error("Unknown GEMM variant: " + name);
+    };
+    m.def(
+        "gemm_f32_cuda",
+        [gemm_dict, parse_gemm_var](
+            const py::array& a_raw, const py::array& b_raw,
+            const std::string& variant, int tile_size, int device_index
+        ) {
+            if (a_raw.ndim() != 2 || b_raw.ndim() != 2 ||
+                !a_raw.dtype().is(py::dtype::of<float>()) || !b_raw.dtype().is(py::dtype::of<float>()) ||
+                !(a_raw.flags() & py::array::c_style) || !(b_raw.flags() & py::array::c_style)) {
+                throw py::value_error("Expected contiguous 2D float32 matrices");
+            }
+            if (a_raw.shape(1) != b_raw.shape(0)) {
+                throw py::value_error("GEMM inner dimension mismatch");
+            }
+            const auto v = parse_gemm_var(variant);
+            const auto m_dim = static_cast<std::size_t>(a_raw.shape(0));
+            const auto k_dim = static_cast<std::size_t>(a_raw.shape(1));
+            const auto n_dim = static_cast<std::size_t>(b_raw.shape(1));
+            py::array_t<float, py::array::c_style> c_out(
+                {static_cast<py::ssize_t>(m_dim), static_cast<py::ssize_t>(n_dim)}
+            );
+            infergrid::GemmTimings t;
+            {
+                py::gil_scoped_release release;
+                t = infergrid::gemm_f32_cuda(
+                    static_cast<const float*>(a_raw.data()),
+                    static_cast<const float*>(b_raw.data()),
+                    static_cast<float*>(c_out.mutable_data()),
+                    m_dim, n_dim, k_dim, v, tile_size, device_index
+                );
+            }
+            return py::make_tuple(c_out, gemm_dict(t));
+        },
+        py::arg("a"),
+        py::arg("b"),
+        py::arg("variant") = "register_blocked",
+        py::arg("tile_size") = 16,
+        py::arg("device_index") = 0
+    );
+    m.def(
+        "gemm_f32_benchmark_resident",
+        [gemm_dict, parse_gemm_var](
+            const py::array& a_raw, const py::array& b_raw,
+            const std::string& variant, int tile_size, int warmup, int repeats,
+            bool return_output, int device_index
+        ) {
+            if (a_raw.ndim() != 2 || b_raw.ndim() != 2 ||
+                !a_raw.dtype().is(py::dtype::of<float>()) || !b_raw.dtype().is(py::dtype::of<float>()) ||
+                !(a_raw.flags() & py::array::c_style) || !(b_raw.flags() & py::array::c_style)) {
+                throw py::value_error("Expected contiguous 2D float32 matrices");
+            }
+            if (a_raw.shape(1) != b_raw.shape(0)) {
+                throw py::value_error("GEMM inner dimension mismatch");
+            }
+            const auto v = parse_gemm_var(variant);
+            const auto m_dim = static_cast<std::size_t>(a_raw.shape(0));
+            const auto k_dim = static_cast<std::size_t>(a_raw.shape(1));
+            const auto n_dim = static_cast<std::size_t>(b_raw.shape(1));
+            py::array_t<float, py::array::c_style> c_out(
+                {static_cast<py::ssize_t>(return_output ? m_dim : 0),
+                 static_cast<py::ssize_t>(n_dim)}
+            );
+            infergrid::GemmTimings t;
+            {
+                py::gil_scoped_release release;
+                t = infergrid::gemm_f32_benchmark_resident(
+                    static_cast<const float*>(a_raw.data()),
+                    static_cast<const float*>(b_raw.data()),
+                    return_output ? static_cast<float*>(c_out.mutable_data()) : nullptr,
+                    m_dim, n_dim, k_dim, v, tile_size, warmup, repeats, device_index
+                );
+            }
+            return py::make_tuple(c_out, gemm_dict(t));
+        },
+        py::arg("a"),
+        py::arg("b"),
+        py::arg("variant") = "register_blocked",
+        py::arg("tile_size") = 16,
+        py::arg("warmup") = 5,
+        py::arg("repeats") = 10,
+        py::arg("return_output") = false,
+        py::arg("device_index") = 0
+    );
+
+    auto post_dict = [](const infergrid::PostprocessTimings& t) {
+        py::dict d;
+        d["batch"] = t.batch;
+        d["classes"] = t.classes;
+        d["k"] = t.k;
+        d["block_size"] = t.block_size;
+        d["h2d_ms"] = t.h2d_ms;
+        d["kernel_ms"] = t.kernel_ms;
+        d["d2h_ms"] = t.d2h_ms;
+        d["total_ms"] = t.total_ms;
+        d["host_output_bytes"] = t.host_output_bytes;
+        d["intermediate_bytes"] = t.intermediate_bytes;
+        d["kernel_launches"] = t.kernel_launches;
+        d["output_generation"] = t.output_generation;
+        d["variant"] = t.variant;
+        return d;
+    };
+    auto parse_sm_var = [](const std::string& name) {
+        if (name == "multi_stage") return infergrid::SoftmaxVariant::MultiStage;
+        if (name == "shared_mem") return infergrid::SoftmaxVariant::SharedMem;
+        if (name == "warp_shuffle") return infergrid::SoftmaxVariant::WarpShuffle;
+        if (name == "fused_online") return infergrid::SoftmaxVariant::FusedOnline;
+        throw py::value_error("Unknown softmax variant: " + name);
+    };
+    m.def(
+        "softmax_cpu_f64",
+        [](const py::array& x_raw) {
+            if (x_raw.ndim() != 2 || !x_raw.dtype().is(py::dtype::of<float>()) || !(x_raw.flags() & py::array::c_style)) {
+                throw py::value_error("Expected contiguous 2D float32 array");
+            }
+            const auto b = static_cast<std::size_t>(x_raw.shape(0));
+            const auto c = static_cast<std::size_t>(x_raw.shape(1));
+            py::array_t<float, py::array::c_style> out({static_cast<py::ssize_t>(b), static_cast<py::ssize_t>(c)});
+            {
+                py::gil_scoped_release release;
+                infergrid::softmax_cpu_f64(static_cast<const float*>(x_raw.data()), static_cast<float*>(out.mutable_data()), b, c);
+            }
+            return out;
+        },
+        py::arg("x")
+    );
+    m.def(
+        "softmax_cuda",
+        [post_dict, parse_sm_var](const py::array& x_raw, const std::string& variant, int block_size, int device_index) {
+            if (x_raw.ndim() != 2 || !x_raw.dtype().is(py::dtype::of<float>()) || !(x_raw.flags() & py::array::c_style)) {
+                throw py::value_error("Expected contiguous 2D float32 array");
+            }
+            const auto v = parse_sm_var(variant);
+            const auto b = static_cast<std::size_t>(x_raw.shape(0));
+            const auto c = static_cast<std::size_t>(x_raw.shape(1));
+            py::array_t<float, py::array::c_style> out({static_cast<py::ssize_t>(b), static_cast<py::ssize_t>(c)});
+            infergrid::PostprocessTimings t;
+            {
+                py::gil_scoped_release release;
+                t = infergrid::softmax_cuda(static_cast<const float*>(x_raw.data()), static_cast<float*>(out.mutable_data()), b, c, v, block_size, device_index);
+            }
+            return py::make_tuple(out, post_dict(t));
+        },
+        py::arg("x"),
+        py::arg("variant") = "fused_online",
+        py::arg("block_size") = 256,
+        py::arg("device_index") = 0
+    );
+    m.def(
+        "softmax_benchmark_resident",
+        [post_dict, parse_sm_var](
+            const py::array& x_raw, const std::string& variant, int block_size, int warmup, int repeats, int device_index
+        ) {
+            if (x_raw.ndim() != 2 || !x_raw.dtype().is(py::dtype::of<float>()) || !(x_raw.flags() & py::array::c_style)) {
+                throw py::value_error("Expected contiguous 2D float32 array");
+            }
+            const auto v = parse_sm_var(variant);
+            const auto b = static_cast<std::size_t>(x_raw.shape(0));
+            const auto c = static_cast<std::size_t>(x_raw.shape(1));
+            infergrid::PostprocessTimings t;
+            {
+                py::gil_scoped_release release;
+                t = infergrid::softmax_benchmark_resident(static_cast<const float*>(x_raw.data()), nullptr, b, c, v, block_size, warmup, repeats, device_index);
+            }
+            return post_dict(t);
+        },
+        py::arg("x"),
+        py::arg("variant") = "fused_online",
+        py::arg("block_size") = 256,
+        py::arg("warmup") = 10,
+        py::arg("repeats") = 30,
+        py::arg("device_index") = 0
+    );
+    m.def(
+        "topk_cpu_ref",
+        [](const py::array& x_raw, int k) {
+            if (x_raw.ndim() != 2 || !x_raw.dtype().is(py::dtype::of<float>()) || !(x_raw.flags() & py::array::c_style)) {
+                throw py::value_error("Expected contiguous 2D float32 array");
+            }
+            const auto b = static_cast<std::size_t>(x_raw.shape(0));
+            const auto c = static_cast<std::size_t>(x_raw.shape(1));
+            py::array_t<float, py::array::c_style> vals({static_cast<py::ssize_t>(b), static_cast<py::ssize_t>(k)});
+            py::array_t<std::int64_t, py::array::c_style> idx({static_cast<py::ssize_t>(b), static_cast<py::ssize_t>(k)});
+            {
+                py::gil_scoped_release release;
+                infergrid::topk_cpu_ref(static_cast<const float*>(x_raw.data()), static_cast<float*>(vals.mutable_data()), static_cast<std::int64_t*>(idx.mutable_data()), b, c, k);
+            }
+            return py::make_tuple(vals, idx);
+        },
+        py::arg("x"),
+        py::arg("k")
+    );
+    m.def(
+        "topk_cuda",
+        [post_dict](const py::array& x_raw, int k, int block_size, int device_index) {
+            if (x_raw.ndim() != 2 || !x_raw.dtype().is(py::dtype::of<float>()) || !(x_raw.flags() & py::array::c_style)) {
+                throw py::value_error("Expected contiguous 2D float32 array");
+            }
+            const auto b = static_cast<std::size_t>(x_raw.shape(0));
+            const auto c = static_cast<std::size_t>(x_raw.shape(1));
+            py::array_t<float, py::array::c_style> vals({static_cast<py::ssize_t>(b), static_cast<py::ssize_t>(k)});
+            py::array_t<std::int64_t, py::array::c_style> idx({static_cast<py::ssize_t>(b), static_cast<py::ssize_t>(k)});
+            infergrid::PostprocessTimings t;
+            {
+                py::gil_scoped_release release;
+                t = infergrid::topk_cuda(static_cast<const float*>(x_raw.data()), static_cast<float*>(vals.mutable_data()), static_cast<std::int64_t*>(idx.mutable_data()), b, c, k, block_size, device_index);
+            }
+            return py::make_tuple(vals, idx, post_dict(t));
+        },
+        py::arg("x"),
+        py::arg("k"),
+        py::arg("block_size") = 256,
+        py::arg("device_index") = 0
+    );
+    m.def(
+        "softmax_topk_separate_cuda",
+        [post_dict](const py::array& x_raw, int k, int block_size, int device_index) {
+            if (x_raw.ndim() != 2 || !x_raw.dtype().is(py::dtype::of<float>()) || !(x_raw.flags() & py::array::c_style)) {
+                throw py::value_error("Expected contiguous 2D float32 array");
+            }
+            const auto b = static_cast<std::size_t>(x_raw.shape(0));
+            const auto c = static_cast<std::size_t>(x_raw.shape(1));
+            py::array_t<float, py::array::c_style> vals({static_cast<py::ssize_t>(b), static_cast<py::ssize_t>(k)});
+            py::array_t<std::int64_t, py::array::c_style> idx({static_cast<py::ssize_t>(b), static_cast<py::ssize_t>(k)});
+            infergrid::PostprocessTimings t;
+            {
+                py::gil_scoped_release release;
+                t = infergrid::softmax_topk_separate_cuda(static_cast<const float*>(x_raw.data()), static_cast<float*>(vals.mutable_data()), static_cast<std::int64_t*>(idx.mutable_data()), b, c, k, block_size, device_index);
+            }
+            return py::make_tuple(vals, idx, post_dict(t));
+        },
+        py::arg("x"),
+        py::arg("k"),
+        py::arg("block_size") = 256,
+        py::arg("device_index") = 0
+    );
+    m.def(
+        "softmax_topk_fused_cuda",
+        [post_dict](const py::array& x_raw, int k, int block_size, int device_index) {
+            if (x_raw.ndim() != 2 || !x_raw.dtype().is(py::dtype::of<float>()) || !(x_raw.flags() & py::array::c_style)) {
+                throw py::value_error("Expected contiguous 2D float32 array");
+            }
+            const auto b = static_cast<std::size_t>(x_raw.shape(0));
+            const auto c = static_cast<std::size_t>(x_raw.shape(1));
+            py::array_t<float, py::array::c_style> vals({static_cast<py::ssize_t>(b), static_cast<py::ssize_t>(k)});
+            py::array_t<std::int64_t, py::array::c_style> idx({static_cast<py::ssize_t>(b), static_cast<py::ssize_t>(k)});
+            infergrid::PostprocessTimings t;
+            {
+                py::gil_scoped_release release;
+                t = infergrid::softmax_topk_fused_cuda(static_cast<const float*>(x_raw.data()), static_cast<float*>(vals.mutable_data()), static_cast<std::int64_t*>(idx.mutable_data()), b, c, k, block_size, device_index);
+            }
+            return py::make_tuple(vals, idx, post_dict(t));
+        },
+        py::arg("x"),
+        py::arg("k"),
+        py::arg("block_size") = 256,
+        py::arg("device_index") = 0
+    );
+
+    py::class_<infergrid::PostprocessWorkspace>(m, "PostprocessWorkspace")
+        .def(
+            py::init<std::size_t, std::size_t, int, int>(),
+            py::arg("max_batch"),
+            py::arg("max_classes"),
+            py::arg("max_k") = infergrid::kMaxTopK,
+            py::arg("device_index") = 0
+        )
+        .def_property_readonly("max_batch", &infergrid::PostprocessWorkspace::max_batch)
+        .def_property_readonly("max_classes", &infergrid::PostprocessWorkspace::max_classes)
+        .def_property_readonly("max_k", &infergrid::PostprocessWorkspace::max_k)
+        .def_property_readonly("device_index", &infergrid::PostprocessWorkspace::device_index)
+        .def_property_readonly("output_generation", &infergrid::PostprocessWorkspace::output_generation)
+        .def(
+            "upload_logits",
+            [](infergrid::PostprocessWorkspace& ws, const py::array& x_raw) {
+                if (x_raw.ndim() != 2 || !x_raw.dtype().is(py::dtype::of<float>()) || !(x_raw.flags() & py::array::c_style)) {
+                    throw py::value_error("Expected contiguous 2D float32 array");
+                }
+                const auto b = static_cast<std::size_t>(x_raw.shape(0));
+                const auto c = static_cast<std::size_t>(x_raw.shape(1));
+                py::gil_scoped_release release;
+                ws.upload_logits(static_cast<const float*>(x_raw.data()), b, c);
+            },
+            py::arg("logits")
+        )
+        .def(
+            "copy_logits_from_device_ptr",
+            [](infergrid::PostprocessWorkspace& ws, std::uintptr_t ptr, std::size_t b, std::size_t c) {
+                py::gil_scoped_release release;
+                ws.copy_logits_from_device_ptr(ptr, b, c);
+            },
+            py::arg("src_device_ptr"),
+            py::arg("batch"),
+            py::arg("classes")
+        )
+        .def(
+            "run_fused_resident",
+            [post_dict](infergrid::PostprocessWorkspace& ws, std::size_t b, std::size_t c, int k, bool compute_probs, int block_size) {
+                infergrid::PostprocessTimings t;
+                {
+                    py::gil_scoped_release release;
+                    t = ws.run_fused_resident(b, c, k, compute_probs, block_size);
+                }
+                return post_dict(t);
+            },
+            py::arg("batch"),
+            py::arg("classes"),
+            py::arg("k"),
+            py::arg("compute_probs") = true,
+            py::arg("block_size") = 256
+        )
+        .def(
+            "run_separate_resident",
+            [post_dict](infergrid::PostprocessWorkspace& ws, std::size_t b, std::size_t c, int k, int block_size) {
+                infergrid::PostprocessTimings t;
+                {
+                    py::gil_scoped_release release;
+                    t = ws.run_separate_resident(b, c, k, block_size);
+                }
+                return post_dict(t);
+            },
+            py::arg("batch"),
+            py::arg("classes"),
+            py::arg("k"),
+            py::arg("block_size") = 256
+        )
+        .def(
+            "download_topk",
+            [](infergrid::PostprocessWorkspace& ws, std::size_t b, int k, std::uint64_t expected_generation) {
+                py::array_t<float, py::array::c_style> vals({static_cast<py::ssize_t>(b), static_cast<py::ssize_t>(k)});
+                py::array_t<std::int64_t, py::array::c_style> idx({static_cast<py::ssize_t>(b), static_cast<py::ssize_t>(k)});
+                {
+                    py::gil_scoped_release release;
+                    ws.download_topk(
+                        static_cast<float*>(vals.mutable_data()),
+                        static_cast<std::int64_t*>(idx.mutable_data()),
+                        b, k, expected_generation
+                    );
+                }
+                return py::make_tuple(vals, idx);
+            },
+            py::arg("batch"),
+            py::arg("k"),
             py::arg("expected_generation") = 0
         );
 }

@@ -24,6 +24,9 @@ add_library(infergrid_cuda_core STATIC
     src/vector_add_cpu.cpp
     cuda/vector_add.cu
     cuda/preprocess.cu
+    cuda/reduce.cu
+    cuda/gemm.cu
+    cuda/postprocess.cu
 )
 set_target_properties(infergrid_cuda_core PROPERTIES
     POSITION_INDEPENDENT_CODE ON
@@ -36,7 +39,7 @@ target_compile_options(infergrid_cuda_core PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -Wpedantic>
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -Xcompiler=-Wall,-Wextra>
 )
-target_link_libraries(infergrid_cuda_core PUBLIC CUDA::cudart)
+target_link_libraries(infergrid_cuda_core PUBLIC CUDA::cudart CUDA::cublas)
 
 if(INFERGRID_BUILD_CPP_TESTS)
     add_executable(test_vector_add_cpp tests/test_vector_add_cpp.cpp)
@@ -51,6 +54,13 @@ if(INFERGRID_BUILD_CPP_TESTS)
     target_link_libraries(test_preprocess_cpp PRIVATE infergrid_cuda_core)
     target_compile_options(test_preprocess_cpp PRIVATE -O2 -Wall -Wextra -Wpedantic)
     set_target_properties(test_preprocess_cpp PROPERTIES
+        BUILD_RPATH "${CUDAToolkit_LIBRARY_DIR}"
+    )
+
+    add_executable(test_phase113_cpp tests/test_phase113_cpp.cpp)
+    target_link_libraries(test_phase113_cpp PRIVATE infergrid_cuda_core)
+    target_compile_options(test_phase113_cpp PRIVATE -O2 -Wall -Wextra -Wpedantic)
+    set_target_properties(test_phase113_cpp PROPERTIES
         BUILD_RPATH "${CUDAToolkit_LIBRARY_DIR}"
     )
 endif()

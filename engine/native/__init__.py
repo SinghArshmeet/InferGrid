@@ -5,6 +5,24 @@ from engine.native.availability import (
     get_native_extension_status,
     load_native_module,
 )
+from engine.native.gemm import (
+    GemmTimings,
+    GemmVariantName,
+    gemm_f32_benchmark_resident,
+    gemm_f32_cuda,
+)
+from engine.native.postprocess import (
+    PostprocessTimings,
+    PostprocessWorkspace,
+    SoftmaxVariantName,
+    softmax_benchmark_resident,
+    softmax_cpu_f64,
+    softmax_cuda,
+    softmax_topk_fused_cuda,
+    softmax_topk_separate_cuda,
+    topk_cpu_ref,
+    topk_cuda,
+)
 from engine.native.preprocess import (
     IMAGENET_MEAN,
     IMAGENET_STD,
@@ -18,6 +36,14 @@ from engine.native.preprocess import (
     preprocess_separate_cuda,
     uint8_to_fp32_cuda,
 )
+from engine.native.reduce import (
+    ReduceTimings,
+    ReduceVariantName,
+    reduce_benchmark_resident,
+    reduce_cuda,
+    reduce_max_cpu_f64,
+    reduce_sum_cpu_f64,
+)
 from engine.native.vector_add import (
     VectorAddTimings,
     VectorAddWorkspace,
@@ -29,11 +55,20 @@ from engine.native.vector_add import (
 __all__ = [
     "IMAGENET_MEAN",
     "IMAGENET_STD",
+    "GemmTimings",
+    "GemmVariantName",
     "NativeExtensionStatus",
+    "PostprocessTimings",
+    "PostprocessWorkspace",
     "PreprocessTimings",
     "PreprocessWorkspace",
+    "ReduceTimings",
+    "ReduceVariantName",
+    "SoftmaxVariantName",
     "VectorAddTimings",
     "VectorAddWorkspace",
+    "gemm_f32_benchmark_resident",
+    "gemm_f32_cuda",
     "get_native_extension_status",
     "hwc_to_chw_cuda",
     "load_native_module",
@@ -42,6 +77,17 @@ __all__ = [
     "preprocess_fused_cuda",
     "preprocess_numpy_ref",
     "preprocess_separate_cuda",
+    "reduce_benchmark_resident",
+    "reduce_cuda",
+    "reduce_max_cpu_f64",
+    "reduce_sum_cpu_f64",
+    "softmax_benchmark_resident",
+    "softmax_cpu_f64",
+    "softmax_cuda",
+    "softmax_topk_fused_cuda",
+    "softmax_topk_separate_cuda",
+    "topk_cpu_ref",
+    "topk_cuda",
     "uint8_to_fp32_cuda",
     "vector_add_cpu",
     "vector_add_cuda",
