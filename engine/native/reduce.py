@@ -8,6 +8,7 @@ from typing import Any, Literal
 import numpy as np
 
 from engine.native.availability import load_native_module
+from engine.native.preprocess import _translate_native_error
 from engine.runtime.exceptions import EngineError, EngineErrorCode
 
 ReduceVariantName = Literal["naive", "shared_tree", "warp_shuffle", "hierarchical"]
@@ -97,7 +98,7 @@ def reduce_cuda(
     try:
         raw = mod.reduce_cuda(x, is_max, variant, block_size, device_index)
     except (ValueError, TypeError, RuntimeError) as exc:
-        raise EngineError(EngineErrorCode.INVALID_INPUT, str(exc)) from exc
+        raise _translate_native_error(exc) from exc
     return _to_timings(raw)
 
 
@@ -118,5 +119,5 @@ def reduce_benchmark_resident(
             x, is_max, variant, block_size, warmup, repeats, device_index
         )
     except (ValueError, TypeError, RuntimeError) as exc:
-        raise EngineError(EngineErrorCode.INVALID_INPUT, str(exc)) from exc
+        raise _translate_native_error(exc) from exc
     return _to_timings(raw)

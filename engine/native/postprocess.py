@@ -8,6 +8,7 @@ from typing import Any, Literal
 import numpy as np
 
 from engine.native.availability import load_native_module
+from engine.native.preprocess import _translate_native_error
 from engine.runtime.exceptions import EngineError, EngineErrorCode
 
 SoftmaxVariantName = Literal["multi_stage", "shared_mem", "warp_shuffle", "fused_online"]
@@ -93,7 +94,7 @@ def softmax_cuda(
     try:
         out, raw = mod.softmax_cuda(x, variant, block_size, device_index)
     except (ValueError, TypeError, RuntimeError) as exc:
-        raise EngineError(EngineErrorCode.INVALID_INPUT, str(exc)) from exc
+        raise _translate_native_error(exc) from exc
     return np.asarray(out, dtype=np.float32), _to_timings(raw)
 
 
@@ -111,7 +112,7 @@ def softmax_benchmark_resident(
     try:
         raw = mod.softmax_benchmark_resident(x, variant, block_size, warmup, repeats, device_index)
     except (ValueError, TypeError, RuntimeError) as exc:
-        raise EngineError(EngineErrorCode.INVALID_INPUT, str(exc)) from exc
+        raise _translate_native_error(exc) from exc
     return _to_timings(raw)
 
 
@@ -122,7 +123,7 @@ def topk_cpu_ref(
     try:
         vals, idx = _require_module().topk_cpu_ref(x, int(k))
     except (ValueError, TypeError, RuntimeError) as exc:
-        raise EngineError(EngineErrorCode.INVALID_INPUT, str(exc)) from exc
+        raise _translate_native_error(exc) from exc
     return np.asarray(vals, dtype=np.float32), np.asarray(idx, dtype=np.int64)
 
 
@@ -137,7 +138,7 @@ def topk_cuda(
     try:
         vals, idx, raw = _require_module().topk_cuda(x, int(k), block_size, device_index)
     except (ValueError, TypeError, RuntimeError) as exc:
-        raise EngineError(EngineErrorCode.INVALID_INPUT, str(exc)) from exc
+        raise _translate_native_error(exc) from exc
     return (
         np.asarray(vals, dtype=np.float32),
         np.asarray(idx, dtype=np.int64),
@@ -158,7 +159,7 @@ def softmax_topk_separate_cuda(
             x, int(k), block_size, device_index
         )
     except (ValueError, TypeError, RuntimeError) as exc:
-        raise EngineError(EngineErrorCode.INVALID_INPUT, str(exc)) from exc
+        raise _translate_native_error(exc) from exc
     return (
         np.asarray(vals, dtype=np.float32),
         np.asarray(idx, dtype=np.int64),
@@ -179,12 +180,75 @@ def softmax_topk_fused_cuda(
             x, int(k), block_size, device_index
         )
     except (ValueError, TypeError, RuntimeError) as exc:
-        raise EngineError(EngineErrorCode.INVALID_INPUT, str(exc)) from exc
+        raise _translate_native_error(exc) from exc
     return (
         np.asarray(vals, dtype=np.float32),
         np.asarray(idx, dtype=np.int64),
         _to_timings(raw),
     )
+
+
+def validate_topk_outputs(
+    vals: np.ndarray[Any, Any],
+    idx: np.ndarray[Any, Any],
+    *,
+    batch: int,
+    k: int,
+    classes: int,
+    are_probabilities: bool = True,
+    fail_closed_nonfinite: bool = True,
+    prob_tol: float = 1e-5,
+) -> None:
+    """Fail-closed contract validator for Top-K postprocessing outputs.
+
+    Enforces shape/dtype invariants, valid unique class indices in [0, classes),
+    finite values (when ``fail_closed_nonfinite=True``), and probability bounds
+    ``[0, 1]`` (with ``sum(row_probs) <= 1 + prob_tol``) when returning probabilities.
+    """
+    if vals.shape != (batch, k) or idx.shape != (batch, k):
+        raise EngineError(
+            EngineErrorCode.INVALID_SHAPE,
+            f"Expected Top-K output shapes ({batch}, {k}), got {vals.shape} and {idx.shape}.",
+        )
+    if vals.dtype != np.float32:
+        raise EngineError(
+            EngineErrorCode.UNSUPPORTED_DTYPE,
+            f"Expected float32 Top-K values, got {vals.dtype}.",
+        )
+    if idx.dtype != np.int64:
+        raise EngineError(
+            EngineErrorCode.UNSUPPORTED_DTYPE,
+            f"Expected int64 Top-K indices, got {idx.dtype}.",
+        )
+    if batch == 0 or k == 0:
+        return
+    if fail_closed_nonfinite and not np.all(np.isfinite(vals)):
+        raise EngineError(
+            EngineErrorCode.BACKEND_ERROR,
+            "Non-finite value (NaN/Inf) detected in Top-K postprocessing output.",
+        )
+    if np.any(idx < 0) or np.any(idx >= classes):
+        raise EngineError(
+            EngineErrorCode.BACKEND_ERROR,
+            f"Out-of-range class index detected in Top-K output (classes={classes}).",
+        )
+    for row in range(batch):
+        if len(set(idx[row].tolist())) != k:
+            raise EngineError(
+                EngineErrorCode.BACKEND_ERROR,
+                f"Duplicate class index detected in Top-K output row {row}.",
+            )
+    if are_probabilities and np.all(np.isfinite(vals)):
+        if np.any(vals < -prob_tol) or np.any(vals > 1.0 + prob_tol):
+            raise EngineError(
+                EngineErrorCode.BACKEND_ERROR,
+                "Top-K probability outside valid range [0, 1].",
+            )
+        if np.any(vals.sum(axis=-1) > 1.0 + prob_tol):
+            raise EngineError(
+                EngineErrorCode.BACKEND_ERROR,
+                "Top-K probability row sum exceeds 1.0.",
+            )
 
 
 class PostprocessWorkspace:
@@ -204,7 +268,7 @@ class PostprocessWorkspace:
                 int(max_batch), int(max_classes), int(max_k), int(device_index)
             )
         except (ValueError, TypeError, RuntimeError) as exc:
-            raise EngineError(EngineErrorCode.INVALID_INPUT, str(exc)) from exc
+            raise _translate_native_error(exc) from exc
 
     @property
     def output_generation(self) -> int:
@@ -219,7 +283,7 @@ class PostprocessWorkspace:
         try:
             self._inner.upload_logits(logits)
         except (ValueError, TypeError, RuntimeError) as exc:
-            raise EngineError(EngineErrorCode.INVALID_INPUT, str(exc)) from exc
+            raise _translate_native_error(exc) from exc
 
     def copy_logits_from_torch_tensor(self, logits_tensor: Any) -> None:
         """Owner-aware D2D copy from a contiguous FP32 CUDA tensor (syncs current stream)."""
@@ -241,7 +305,7 @@ class PostprocessWorkspace:
         try:
             self._inner.copy_logits_from_device_ptr(int(logits_tensor.data_ptr()), b, c)
         except (ValueError, TypeError, RuntimeError) as exc:
-            raise EngineError(EngineErrorCode.INVALID_INPUT, str(exc)) from exc
+            raise _translate_native_error(exc) from exc
 
     def run_fused_resident(
         self,
@@ -257,7 +321,7 @@ class PostprocessWorkspace:
                 int(batch), int(classes), int(k), bool(compute_probs), int(block_size)
             )
         except (ValueError, TypeError, RuntimeError) as exc:
-            raise EngineError(EngineErrorCode.INVALID_INPUT, str(exc)) from exc
+            raise _translate_native_error(exc) from exc
         return _to_timings(raw)
 
     def run_separate_resident(
@@ -273,7 +337,7 @@ class PostprocessWorkspace:
                 int(batch), int(classes), int(k), int(block_size)
             )
         except (ValueError, TypeError, RuntimeError) as exc:
-            raise EngineError(EngineErrorCode.INVALID_INPUT, str(exc)) from exc
+            raise _translate_native_error(exc) from exc
         return _to_timings(raw)
 
     def download_topk(
@@ -291,5 +355,5 @@ class PostprocessWorkspace:
         try:
             vals, idx = self._inner.download_topk(int(batch), int(k), int(expected_generation))
         except (ValueError, TypeError, RuntimeError) as exc:
-            raise EngineError(EngineErrorCode.INVALID_INPUT, str(exc)) from exc
+            raise _translate_native_error(exc) from exc
         return np.asarray(vals, dtype=np.float32), np.asarray(idx, dtype=np.int64)

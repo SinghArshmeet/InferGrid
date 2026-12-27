@@ -8,6 +8,7 @@ from typing import Any, Literal
 import numpy as np
 
 from engine.native.availability import load_native_module
+from engine.native.preprocess import _translate_native_error
 from engine.runtime.exceptions import EngineError, EngineErrorCode
 
 GemmVariantName = Literal["naive", "shared_tiled", "register_blocked", "cublas_pedantic_fp32"]
@@ -98,7 +99,7 @@ def gemm_f32_cuda(
     try:
         out, raw = mod.gemm_f32_cuda(a, b, variant, tile_size, device_index)
     except (ValueError, TypeError, RuntimeError) as exc:
-        raise EngineError(EngineErrorCode.INVALID_INPUT, str(exc)) from exc
+        raise _translate_native_error(exc) from exc
     return np.asarray(out, dtype=np.float32), _to_timings(raw)
 
 
@@ -120,5 +121,5 @@ def gemm_f32_benchmark_resident(
             a, b, variant, tile_size, warmup, repeats, return_output, device_index
         )
     except (ValueError, TypeError, RuntimeError) as exc:
-        raise EngineError(EngineErrorCode.INVALID_INPUT, str(exc)) from exc
+        raise _translate_native_error(exc) from exc
     return np.asarray(out, dtype=np.float32), _to_timings(raw)

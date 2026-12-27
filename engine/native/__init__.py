@@ -22,6 +22,7 @@ from engine.native.postprocess import (
     softmax_topk_separate_cuda,
     topk_cpu_ref,
     topk_cuda,
+    validate_topk_outputs,
 )
 from engine.native.preprocess import (
     IMAGENET_MEAN,
@@ -89,6 +90,7 @@ __all__ = [
     "topk_cpu_ref",
     "topk_cuda",
     "uint8_to_fp32_cuda",
+    "validate_topk_outputs",
     "vector_add_cpu",
     "vector_add_cuda",
     "vector_add_numpy",

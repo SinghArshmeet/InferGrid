@@ -153,6 +153,13 @@ bool test_postprocess() {
     auto t2 = ws.run_fused_resident(2, 16, 5, true, 32);
     std::vector<float> ov(10);
     std::vector<std::int64_t> oi(10);
+    bool rejected_zero = false;
+    try {
+        ws.download_topk(ov.data(), oi.data(), 2, 5, 0);
+    } catch (...) {
+        rejected_zero = true;
+    }
+    if (!rejected_zero) return fail("zero postprocess generation was not rejected in C++");
     bool rejected = false;
     try {
         ws.download_topk(ov.data(), oi.data(), 2, 5, t1.output_generation);

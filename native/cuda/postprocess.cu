@@ -1165,7 +1165,7 @@ void PostprocessWorkspace::download_topk(
     if (!impl_) throw std::runtime_error("PostprocessWorkspace moved from");
     std::lock_guard<std::mutex> lock(impl_->mutex);
     const std::size_t bk = checked_mul(batch, static_cast<std::size_t>(k), "B*K");
-    if (expected_generation != 0 && expected_generation != impl_->output_generation) {
+    if (expected_generation < 1 || expected_generation != impl_->output_generation) {
         throw std::runtime_error("Stale or mismatched postprocess output generation");
     }
     if (bk > impl_->last_valid_bk) {
