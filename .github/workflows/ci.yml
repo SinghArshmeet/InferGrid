@@ -139,3 +139,37 @@ jobs:
 
       - name: Run PostgreSQL integration tests
         run: uv run pytest -m postgres -v
+
+  security-audit:
+    name: Secret Scanning (Gitleaks) & Dependency Audit (pip-audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository (full history for secret scan)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Run pinned Gitleaks (v8.21.2)
+        run: |
+          GITLEAKS_VER="8.21.2"
+          curl -sSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VER}/gitleaks_${GITLEAKS_VER}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          /tmp/gitleaks detect --source . --redact --verbose --no-banner
+
+      - name: Export locked requirements and run pinned pip-audit (2.7.3)
+        run: |
+          uv export --frozen --no-emit-project --no-hashes -o /tmp/requirements-audit.txt
+          uvx --from pip-audit==2.7.3 pip-audit -r /tmp/requirements-audit.txt --strict --progress-spinner off
