@@ -112,8 +112,30 @@ def _bench_pytorch_cuda(
         ev_stop.synchronize()
         kernel_ms_list.append(float(ev_start.elapsed_time(ev_stop)))
 
-    # End-to-end H2D -> add -> D2H (matching reusable-buffer host-to-host semantics)
-    e2e_ms_list: list[float] = []
+    # Apples-to-apples reusable PyTorch E2E: pre-allocated GPU + CPU buffers
+    # (no fresh 100 MB CPU tensor allocation / OS page-faulting inside the timed loop).
+    out_np = np.empty_like(a_np)
+    a_cpu_t = torch.from_numpy(a_np)
+    b_cpu_t = torch.from_numpy(b_np)
+    c_cpu_t = torch.from_numpy(out_np)
+    for _ in range(warmup):
+        a_dev.copy_(a_cpu_t)
+        b_dev.copy_(b_cpu_t)
+        torch.add(a_dev, b_dev, out=out_dev)
+        c_cpu_t.copy_(out_dev)
+    torch.cuda.synchronize(dev)
+    e2e_ws_ms_list: list[float] = []
+    for _ in range(repeats):
+        t0 = time.perf_counter()
+        a_dev.copy_(a_cpu_t)
+        b_dev.copy_(b_cpu_t)
+        torch.add(a_dev, b_dev, out=out_dev)
+        c_cpu_t.copy_(out_dev)
+        torch.cuda.synchronize(dev)
+        e2e_ws_ms_list.append((time.perf_counter() - t0) * 1000.0)
+
+    # Allocating E2E (explicitly includes fresh CPU+GPU tensor allocation each call)
+    e2e_alloc_ms_list: list[float] = []
     for _ in range(warmup):
         ag = torch.from_numpy(a_np).to(dev)
         bg = torch.from_numpy(b_np).to(dev)
@@ -125,12 +147,13 @@ def _bench_pytorch_cuda(
         bg = torch.from_numpy(b_np).to(dev)
         _ = (ag + bg).cpu().numpy()
         torch.cuda.synchronize(dev)
-        e2e_ms_list.append((time.perf_counter() - t0) * 1000.0)
+        e2e_alloc_ms_list.append((time.perf_counter() - t0) * 1000.0)
 
     k_stats = _stats(kernel_ms_list)
     return {
         "kernel_only": k_stats,
-        "e2e_h2d_k_d2h": _stats(e2e_ms_list),
+        "e2e_workspace_prealloc": _stats(e2e_ws_ms_list),
+        "e2e_alloc_fresh_out": _stats(e2e_alloc_ms_list),
         "effective_bw_gbps": _bw_gbps(len(a_np), k_stats["median_ms"]),
         "effective_bw_gibps": _bw_gibps(len(a_np), k_stats["median_ms"]),
     }
@@ -400,6 +423,12 @@ def generate_charts(data: dict[str, Any], chart_dir: Path) -> list[str]:
         ":d",
         label="PyTorch CUDA Kernel Only",
     )
+    ax.loglog(
+        ns,
+        [r["pytorch_cuda"]["e2e_workspace_prealloc"]["median_ms"] for r in rows],
+        ":s",
+        label="PyTorch CUDA Workspace (prealloc CPU+GPU)",
+    )
     ax.set_xlabel("Vector length N (FP32 elements)")
     ax.set_ylabel("Median latency (ms)")
     ax.set_title("Vector Length vs Execution Latency (RTX 4060 Laptop, sm_89)")
@@ -458,7 +487,7 @@ def generate_charts(data: dict[str, Any], chart_dir: Path) -> list[str]:
     ax.set_xticklabels(labels)
     ax.set_xlabel("Vector length N")
     ax.set_ylabel("Effective Bandwidth")
-    ax.set_title("Effective Kernel Memory Bandwidth (3 x N x 4 bytes)")
+    ax.set_title("Effective Kernel BW (L2-Cache Regime <=1M vs DRAM >=10M)")
     ax.legend(fontsize=8)
     _save_fig(fig, chart_dir, "04_effective_memory_bandwidth")
     saved.append("04_effective_memory_bandwidth")
@@ -501,21 +530,23 @@ def generate_charts(data: dict[str, Any], chart_dir: Path) -> list[str]:
     _save_fig(fig, chart_dir, "06_alloc_vs_reusable_buffers")
     saved.append("06_alloc_vs_reusable_buffers")
 
-    # 7. Kernel-only vs end-to-end latency (showing transfer/overhead fraction)
-    fig, ax = plt.subplots(figsize=(8.5, 4.8))
+    # 7. Kernel-only vs end-to-end latency (including PyTorch apples-to-apples workspace)
+    fig, ax = plt.subplots(figsize=(8.8, 4.8))
     ko_ms = [r["cuda_kernel_only"]["kernel"]["median_ms"] for r in rows]
-    ws_py_ms = [r["cuda_workspace"]["total_python"]["median_ms"] for r in rows]
-    os_py_ms = [r["cuda_oneshot"]["total_python"]["median_ms"] for r in rows]
-    w = 0.26
-    ax.bar(xs - w, ko_ms, w, label="Kernel-Only (CUDA Event)")
-    ax.bar(xs, ws_py_ms, w, label="Workspace E2E (Python Call)")
-    ax.bar(xs + w, os_py_ms, w, label="One-Shot E2E (Python Call)")
+    ws_cpp_ms = [r["cuda_workspace"]["total_cpp"]["median_ms"] for r in rows]
+    pt_ws_ms = [r["pytorch_cuda"]["e2e_workspace_prealloc"]["median_ms"] for r in rows]
+    pt_alloc_ms = [r["pytorch_cuda"]["e2e_alloc_fresh_out"]["median_ms"] for r in rows]
+    w = 0.2
+    ax.bar(xs - 1.5 * w, ko_ms, w, label="Custom Kernel-Only (CUDA Event)")
+    ax.bar(xs - 0.5 * w, ws_cpp_ms, w, label="Custom Workspace E2E (H2D+k+D2H)")
+    ax.bar(xs + 0.5 * w, pt_ws_ms, w, label="PyTorch Workspace E2E (prealloc)")
+    ax.bar(xs + 1.5 * w, pt_alloc_ms, w, label="PyTorch E2E (fresh CPU+GPU alloc)")
     ax.set_yscale("log")
     ax.set_xticks(xs)
     ax.set_xticklabels(labels)
     ax.set_xlabel("Vector length N")
     ax.set_ylabel("Median latency (ms, log scale)")
-    ax.set_title("Kernel-Only vs End-to-End Python Latency (Why Transfers Dominate)")
+    ax.set_title("Kernel-Only vs E2E Latency (Apples-to-Apples Workspace vs Fresh Alloc)")
     ax.legend(fontsize=8)
     _save_fig(fig, chart_dir, "07_kernel_vs_e2e_latency")
     saved.append("07_kernel_vs_e2e_latency")

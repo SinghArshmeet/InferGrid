@@ -43,9 +43,26 @@ __global__ void vector_add_kernel(
     }
 }
 
-std::size_t compute_grid_size(std::size_t n, int block_size) {
+std::size_t compute_grid_size(std::size_t n, int block_size, int max_grid_x) {
+    if (n == 0) {
+        return 0;
+    }
     const auto bs = static_cast<std::size_t>(block_size);
-    return (n + bs - 1U) / bs;
+    // Overflow-safe ceil(n / bs): avoids n + bs - 1 wrapping past SIZE_MAX.
+    const std::size_t grid = ((n - 1U) / bs) + 1U;
+    if (grid > static_cast<std::size_t>(max_grid_x)) {
+        throw std::overflow_error(
+            "Computed CUDA grid size " + std::to_string(grid) + " exceeds maxGridSize[0]=" +
+            std::to_string(max_grid_x)
+        );
+    }
+    return grid;
+}
+
+int get_max_grid_x(int device_index) {
+    cudaDeviceProp prop{};
+    INFERGRID_CUDA_CHECK(cudaGetDeviceProperties(&prop, device_index));
+    return prop.maxGridSize[0];
 }
 
 void ensure_device_selected(int device_index) {
@@ -121,8 +138,8 @@ VectorAddTimings vector_add_cuda(
     }
 
     const auto t_total0 = SteadyClock::now();
-    const std::size_t bytes = n * sizeof(float);
-    const std::size_t grid_size = compute_grid_size(n, block_size);
+    const std::size_t bytes = checked_buffer_bytes<float>(n);
+    const std::size_t grid_size = compute_grid_size(n, block_size, get_max_grid_x(device_index));
     timings.grid_size = grid_size;
 
     // 1. Allocate device buffers and stream/events using RAII ownership.
@@ -242,8 +259,9 @@ VectorAddTimings VectorAddWorkspace::run_from_host(
     }
 
     const auto t_total0 = SteadyClock::now();
-    const std::size_t bytes = n * sizeof(float);
-    const std::size_t grid_size = compute_grid_size(n, block_size);
+    const std::size_t bytes = checked_buffer_bytes<float>(n);
+    const std::size_t grid_size =
+        compute_grid_size(n, block_size, get_max_grid_x(impl_->device_index));
     timings.grid_size = grid_size;
 
     impl_->ev_h2d_start.record(impl_->stream.get());
@@ -298,7 +316,7 @@ void VectorAddWorkspace::upload_inputs(const float* a, const float* b, std::size
         throw std::invalid_argument("upload_inputs received null pointer");
     }
     ensure_device_selected(impl_->device_index);
-    const std::size_t bytes = n * sizeof(float);
+    const std::size_t bytes = checked_buffer_bytes<float>(n);
     INFERGRID_CUDA_CHECK(
         cudaMemcpyAsync(impl_->d_a.get(), a, bytes, cudaMemcpyHostToDevice, impl_->stream.get())
     );
@@ -325,7 +343,8 @@ VectorAddTimings VectorAddWorkspace::run_kernel_only(std::size_t n, int block_si
     }
 
     const auto t_total0 = SteadyClock::now();
-    const std::size_t grid_size = compute_grid_size(n, block_size);
+    const std::size_t grid_size =
+        compute_grid_size(n, block_size, get_max_grid_x(impl_->device_index));
     timings.grid_size = grid_size;
 
     impl_->ev_k_start.record(impl_->stream.get());
@@ -358,7 +377,7 @@ void VectorAddWorkspace::download_output(float* c, std::size_t n) {
         throw std::invalid_argument("download_output received null pointer");
     }
     ensure_device_selected(impl_->device_index);
-    const std::size_t bytes = n * sizeof(float);
+    const std::size_t bytes = checked_buffer_bytes<float>(n);
     INFERGRID_CUDA_CHECK(
         cudaMemcpyAsync(c, impl_->d_c.get(), bytes, cudaMemcpyDeviceToHost, impl_->stream.get())
     );

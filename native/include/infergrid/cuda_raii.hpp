@@ -5,9 +5,22 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <limits>
+#include <stdexcept>
 #include <utility>
 
 namespace infergrid {
+
+/**
+ * Overflow-safe byte-size computation for typed buffer allocations.
+ */
+template <typename T>
+inline std::size_t checked_buffer_bytes(std::size_t count) {
+    if (count > (std::numeric_limits<std::size_t>::max() / sizeof(T))) {
+        throw std::overflow_error("CUDA buffer byte size overflows size_t");
+    }
+    return count * sizeof(T);
+}
 
 /**
  * Move-only RAII wrapper owning a typed contiguous CUDA device allocation.
@@ -20,8 +33,9 @@ public:
 
     explicit DeviceBuffer(std::size_t count) : count_(count) {
         if (count_ > 0) {
+            const std::size_t num_bytes = checked_buffer_bytes<T>(count_);
             void* raw = nullptr;
-            INFERGRID_CUDA_CHECK(cudaMalloc(&raw, count_ * sizeof(T)));
+            INFERGRID_CUDA_CHECK(cudaMalloc(&raw, num_bytes));
             ptr_ = static_cast<T*>(raw);
         }
     }
@@ -80,8 +94,9 @@ public:
 
     explicit PinnedHostBuffer(std::size_t count) : count_(count) {
         if (count_ > 0) {
+            const std::size_t num_bytes = checked_buffer_bytes<T>(count_);
             void* raw = nullptr;
-            INFERGRID_CUDA_CHECK(cudaMallocHost(&raw, count_ * sizeof(T)));
+            INFERGRID_CUDA_CHECK(cudaMallocHost(&raw, num_bytes));
             ptr_ = static_cast<T*>(raw);
         }
     }

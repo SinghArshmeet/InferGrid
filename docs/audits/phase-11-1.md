@@ -14,11 +14,27 @@
 | **CUPTI** | `13.2` (`cupti.h`, `libcupti.so.13`) | `$HOME/opt/cuda-13.2/extras/CUPTI/` | Present |
 | **Global Env / Drivers** | Unchanged | No `/usr/local/cuda*`, no Linux drivers | `CUDA_HOME` and `PATH` scoped strictly to `scripts/build_native.py` subprocess |
 
-## 2. Verified WSL2 Tool Limitations (Not Bypassed)
+## 2. Compute Sanitizer & Profiler Verification (Phase 11.1.1 Update)
 
-- **`compute-sanitizer` (`memcheck`, `racecheck`, `initcheck`, `synccheck`):** All four tools report `Failed to initialize WDDM debugger interface. Please run EnableDebuggerInterface.bat as an administrator` (`Device not supported`). Note that the underlying `./native/build/test_vector_add_cpp` binary completed all `14 lengths x 5 block sizes` assertions cleanly inside each invocation. Enabling WDDM debugging requires Windows-host administrator action.
-- **`ncu` (Nsight Compute):** Reports `ERR_NVGPUCTRPERM` because Windows host GPU Performance Counters are disabled for non-admin sessions.
-- **`nsys` (Nsight Systems):** Fully functional without elevated host permissions (`130` kernel launches, `260` H2D copies, `130` D2H copies captured cleanly).
+Following Windows-host enablement of the WDDM debugger interface, **all four Compute Sanitizer tools now initialize cleanly and pass with zero errors and zero leaks** on `RTX 4060 Laptop GPU (sm_89)`:
+
+| Tool | Exact Command / Mode | Result | Exit Code |
+|---|---|---|---|
+| **`memcheck`** | `--tool memcheck --leak-check full --error-exitcode 1` | **`LEAK SUMMARY: 0 bytes leaked in 0 allocations`**, **`ERROR SUMMARY: 0 errors`** | `0` |
+| **`racecheck`** | `--tool racecheck --error-exitcode 1` | **`RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)`** | `0` |
+| **`initcheck`** | `--tool initcheck --error-exitcode 1` | **`ERROR SUMMARY: 0 errors`** | `0` |
+| **`synccheck`** | `--tool synccheck --error-exitcode 1` | **`ERROR SUMMARY: 0 errors`** | `0` |
+| **`nsys`** | `nsys profile --stats=true` | **Working** (`130` kernel instances, `1.31 µs` med; `260` H2D, `130` D2H) | `0` |
+| **`ncu`** | `--metrics gpu__time_duration.sum` | **Blocked:** `ERR_NVGPUCTRPERM` (Windows host GPU Performance Counters not enabled for non-admin sessions; *not* modified automatically) | `0` *(warning: ncu exits 0 despite counter error)* |
+
+*(All sanitizer runs exercised `14` lengths × `5` block sizes plus overflow and invalid block-size exception-unwinding checks.)*
+
+## 2b. Native Memory Safety & Overflow Corrections (Phase 11.1.1)
+- Added `checked_buffer_bytes<T>(count)` in `native/include/infergrid/cuda_raii.hpp` and used it in `DeviceBuffer<T>`, `PinnedHostBuffer<T>`, and `native/cuda/vector_add.cu` to prevent `count * sizeof(T)` `size_t` overflow.
+- Replaced `(n + bs - 1) / bs` in `compute_grid_size()` with overflow-safe `((n - 1) / bs) + 1` and validated `grid <= prop.maxGridSize[0]` before `static_cast<unsigned int>`.
+- Removed unused `-DCMAKE_C_COMPILER` flag from `scripts/build_native.py` (clean CMake configure with zero warnings).
+- Added C++ overflow & invalid-block-size exception-unwinding checks to `native/tests/test_vector_add_cpp.cpp` (verified `0` leaks under `memcheck --leak-check full`).
+- Verified RAII move-only cleanup, empty inputs (`n == 0`), non-contiguous rejection, mismatched lengths, invalid dtypes/dims, and `CudaError` propagation.
 
 ## 3. Compatibility & Safety Checks
 

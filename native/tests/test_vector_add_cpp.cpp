@@ -1,8 +1,11 @@
+#include "infergrid/cuda_raii.hpp"
 #include "infergrid/vector_add.hpp"
 
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -62,8 +65,32 @@ int main() {
                 }
             }
         }
+        // Verify overflow check and invalid block-size rejection unwind cleanly with 0 leaks.
+        bool caught_overflow = false;
+        try {
+            (void)infergrid::checked_buffer_bytes<float>(
+                (std::numeric_limits<std::size_t>::max() / sizeof(float)) + 1U
+            );
+        } catch (const std::overflow_error&) {
+            caught_overflow = true;
+        }
+        if (!caught_overflow) {
+            std::cerr << "FAIL: checked_buffer_bytes failed to reject overflow\n";
+            return EXIT_FAILURE;
+        }
+        bool caught_bs = false;
+        try {
+            infergrid::validate_block_size(0, 0);
+        } catch (const std::invalid_argument&) {
+            caught_bs = true;
+        }
+        if (!caught_bs) {
+            std::cerr << "FAIL: validate_block_size(0) did not throw\n";
+            return EXIT_FAILURE;
+        }
         std::cout << "PASS: " << lengths.size() << " lengths x " << block_sizes.size()
-                  << " block sizes verified (one-shot + reusable workspace)\n";
+                  << " block sizes + overflow/error-path checks verified "
+                  << "(one-shot + reusable workspace)\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& exc) {
         std::cerr << "ERROR: " << exc.what() << "\n";

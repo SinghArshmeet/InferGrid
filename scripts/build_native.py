@@ -135,7 +135,6 @@ def main(argv: list[str] | None = None) -> int:
         "-G",
         "Ninja",
         f"-DCMAKE_BUILD_TYPE={args.build_type}",
-        f"-DCMAKE_C_COMPILER={cc_path}",
         f"-DCMAKE_CXX_COMPILER={cxx_path}",
         f"-DCMAKE_CUDA_COMPILER={cuda_home / 'bin' / 'nvcc'}",
         f"-DCMAKE_CUDA_HOST_COMPILER={cxx_path}",

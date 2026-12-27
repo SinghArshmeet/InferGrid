@@ -123,11 +123,13 @@ $$\text{Effective Bandwidth (GB/s)} = \frac{3 \times N \times 4\ \text{bytes}}{t
 
 *(Note: decimal **GB/s** divides by `10^9`; binary **GiB/s** divides by `2^30 = 1,073,741,824` — roughly `6.9%` smaller numerically!)*
 
-**Why simple GPU kernels lose to CPU at small `N`:**
-1. **`cudaMalloc`/`cudaFree` overhead** (~0.2–1 ms per one-shot call).
+**Why simple GPU kernels lose to CPU at small `N` (and why benchmarking fairness matters):**
+1. **`cudaMalloc`/`cudaFree` overhead** (~0.2–4 ms per one-shot call).
 2. **PCIe H2D + D2H transfers** (`12 * N` bytes crossing host↔GPU twice dominates kernel time).
 3. **Kernel launch + WSL2/WDDM virtualization latency** (~5–25 µs fixed floor).
 4. **CPU cache locality:** For `N <= 100K` (`<= 1.2 MB` working set), all three arrays fit right inside Ryzen 7's L2/L3 cache!
+5. **Cache-influenced vs DRAM bandwidth:** On RTX 4060 (`24 MB` L2 cache), `N = 1M` (`12 MB` total) measures **L2 cache bandwidth** (~`380–560 GB/s`), *not* physical GDDR6 DRAM bandwidth (~`220–233 GB/s` observed at `N = 10M–25M`, `120–300 MB`).
+6. **Fresh CPU allocation / page-faulting trap:** Calling `tensor.cpu().numpy()` on a `100 MB` (`N = 25M`) result inside a timed loop adds ~`90–122 ms` of OS page-faulting and CPU allocation. Always compare **pre-allocated buffer vs pre-allocated buffer** when benchmarking H2D+kernel+D2H!
 
 Only when **`N` is large enough** (or inputs **stay resident on the GPU** across fused operations / models) does GPU throughput pay off.
 
