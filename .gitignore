@@ -33,8 +33,11 @@ htmlcov/
 CMakeFiles/
 CMakeCache.txt
 cmake-build-*/
+native/build/
 *.o
 *.a
+*.ncu-rep
+*.nsys-rep
 
 # Models, engines, and runtime artifacts (future phases)
 *.pt
@@ -55,6 +58,7 @@ benchmarks/results/phase-08/
 benchmarks/results/phase-09/
 benchmarks/results/phase-09-5/
 benchmarks/results/phase-10/
+benchmarks/results/phase-11/
 evaluation/results/
 evaluation/datasets_cache/
 
