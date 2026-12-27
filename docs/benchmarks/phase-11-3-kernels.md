@@ -128,3 +128,53 @@ Script: [eval_phase113_imagenetv2.py](../../../scripts/eval_phase113_imagenetv2.
 - Exact accuracy & agreement: **`100.00%` Top-1 AND Top-5 agreement** on all `1,000` samples across both models, with strictly lower max probability error than PyTorch (`2.98e-7` vs `5.36e-7` R18; `1.79e-7` vs `2.38e-7` R50).
 
 Charts: `14_imagenetv2_postproc_latency`, `15_imagenetv2_agreement_accuracy`
+
+---
+
+## 6. Phase 11.3.1 Deep-Dive Verification Addenda
+
+### 6.1 `tiled_16` vs `naive` GEMM (`ptxas` Evidence, `sm_89`)
+Compiled with `nvcc -O3 -arch=sm_89 -Xptxas=-v`: **0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads** across *all* Phase 11.3 kernels (`gemm.cu`, `reduce.cu`, `postprocess.cu`).
+
+| Kernel | Regs / Thread | Barriers | Shared Mem | `2048³` GFLOP/s |
+|---|---:|---:|---:|---:|
+| `gemm_naive_kernel` | 31 | 0 | 0 B | 984.3 |
+| `gemm_tiled_kernel<16>` | 38 | 1 (2 `__syncthreads()`/tile) | 2,176 B | 860.7 |
+| `gemm_tiled_kernel<32>` | 38 | 1 | 8,448 B | 828.7 |
+| `gemm_reg_blocked_kernel<64,64,16,4,4>` | 65 | 1 | 8,320 B | **4,753.8** |
+
+`tiled_16` trails `naive` at `2048³` **not** from register spills or lower occupancy, but from: (a) 2 `__syncthreads()` barriers per `K=16` tile (`256` block-wide barriers/output), (b) extra shared-mem load/store round-trips with only `1` output/thread reuse while Ada L1/L2 already caches coalesced naive reads, and (c) per-tile boundary predicates executed inside the K-loop.
+
+### 6.2 Rigorous Explanation of `2048³` / `4096³` Exact `0.0e+00` Agreement vs `cublas_pedantic_fp32`
+Evaluated against an **independent FP64 matrix multiply** on a `16×16` output slice without assuming identical implementations:
+
+| Shape | `\|cuBLAS - FP64\|` | `\|reg_blocked - FP64\|` | `\|cuBLAS - naive\|` (max ULP) | `\|cuBLAS - NumPy\|` |
+|---:|---:|---:|---:|---:|
+| `512³` | `7.63e-06` | `1.34e-05` | `3.43e-05` (`198,859` ULP) | `2.29e-05` |
+| `1024³` | `5.72e-06` | `2.48e-05` | `7.44e-05` (`2,713,411` ULP) | `2.86e-05` |
+| `2048³` | `6.29e-05` | `6.29e-05` | **`0.00e+00` (`0` ULP)** | `1.49e-04` |
+| `4096³` | `1.37e-04` | `1.37e-04` | **`0.00e+00` (`0` ULP)** | `3.28e-04` |
+
+Both `cublas_pedantic_fp32` and our custom kernels differ from true FP64 arithmetic (`6.29e-5` / `1.37e-4`), proving non-trivial independent FP32 rounding, while agreeing with **each other** to `0` ULP at `2048³` and `4096³` because both perform sequential `p = 0..K-1` IEEE-754 `fmaf` accumulation. At `512³`/`1024³`, cuBLAS selects a split-K reduction (`cublasLt::splitKreduce_kernel`, confirmed in `nsys`), changing summation order and introducing `3.4e-5`–`7.4e-5` differences.
+
+### 6.3 Fused CUDA vs Optimized GPU-Resident PyTorch References
+Warm-clock, alternating 5-trial × 30-rep median kernel latencies (ms):
+
+| Config (B, C, K) | `pt_sm_then_topk` | `pt_topk_then_lse` | `pt_logsm_topk_exp` | `cuda_separate` | **`cuda_fused`** | `cuda_topk_only` |
+|---|---:|---:|---:|---:|---:|---:|
+| (32, 1000, 1) | 0.0943 | 0.4273 | 0.0914 | 0.0323 | **0.0203** | 0.0188 |
+| (32, 1000, 5) | 0.0852 | 0.4624 | 0.1900 | 0.0359 | **0.0240** | 0.0204 |
+| (32, 1000, 10) | 0.0772 | 0.4779 | 0.1479 | 0.0379 | **0.0286** | 0.0314 |
+| (32, 4096, 5) | 0.0855 | 0.3684 | 0.1327 | 0.0420 | **0.0307** | 0.0256 |
+| (32, 10000, 5) | 0.6880 | 0.6125 | 0.4862 | 0.0809 | **0.0625** | 0.0573 |
+| (64, 1000, 5) | 0.0997 | 0.3988 | 0.1271 | 0.0358 | **0.0236** | 0.0205 |
+
+`cuda_fused` outperforms all three GPU-resident PyTorch formulations by **`3.55×`–`19.3×`** at `(32, 1000, 5)` and **`7.78×`–`11.0×`** at `(32, 10000, 5)`.
+
+### 6.4 Raw Benchmark Completeness Audit
+Verified directly from `benchmarks/results/phase-11-3/kernels_bench.json` and `imagenetv2_postprocess.json`:
+- Reductions: `7` sizes × `8` impls × `5` trials (30 reps each; bounded `5` reps for `naive` at `16.8M`/`25M`), plus `20` block-sweep configs × `5` trials.
+- GEMM: `10` shapes (`5` trials for `≤1024`, `4` for `2048`/`32×1000×2048`/`1×1000×2048`, `3` for `4096`, `1` bounded rep for `naive@4096`).
+- Softmax: `27` `(B, C)` configs × `5` trials; Top-K/Fused: `17` `(B, C, K)` configs × `5` trials.
+- ImageNetV2: `1,000` unique samples × `2` models × `5` methods × `5` alternating trials (`tf32_enabled = False`).
+

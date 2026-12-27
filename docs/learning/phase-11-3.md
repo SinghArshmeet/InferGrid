@@ -109,9 +109,10 @@ In our fused kernel (`softmax_topk_fused_cuda`):
 4. Materialize `exp(x - m) / d` **only for the `K` winners**!
 5. Transfer only `B · K · 12` bytes (`float32` prob + `int64` index) instead of `B · C · 4` bytes (**`66.7×` smaller D2H** for ImageNet `C=1000, K=5`!).
 
-**Subtle Edge Case (`NaN` rows):**
-- **Fused** selects Top-K on raw logits → non-NaN indices win, their probs are `NaN`.
-- **Separate** runs softmax first → `NaN` poisons *all* `C` probs → Top-K returns `[0, 1, ..., K-1]`.
+**Subtle Edge Case (`NaN`, `±Inf`, and FP32 Underflow Ranking):**
+- **Fused** selects Top-K on raw logits → preserves exact logit order even when `exp(x - m)` flushes to `0.0` in FP32 (e.g., `[1000, 999, -1000, 998, 0]` returns `[0, 1, 3, 4, 2]`, and `[0, -104, -105, -106, -104.5, -200]` returns `[0, 1, 4, 2, 3]`). On a `NaN` row, non-NaN indices win with `NaN` probs.
+- **Separate** runs softmax first → `NaN` poisons *all* `C` probs (`[0..K-1]`), and FP32 underflow ties distinct negative logits at `0.0` (returning `[0, 1, 3, 2, 4]` and `[0, 1, 2, 3, 4]`).
+- **Production rule:** Wrap future serving callers with `validate_topk_outputs(..., fail_closed_nonfinite=True)` so any `NaN`/`±Inf`/out-of-bounds output fails closed instead of silently returning corrupt predictions.
 
 **Amdahl's Law Takeaway:** Fused CUDA postprocessing crushed PyTorch (`3.59×` R18 / `6.15×` R50 kernel speedup) and crushed full-softmax+CPU-Top-5 (`8.43×` / `9.44×` total), while preserving **`100.00%` exact Top-1/Top-5 agreement** on 1,000 ImageNetV2 samples.
 

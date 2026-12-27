@@ -44,3 +44,37 @@ Executed against `./native/build/test_phase113_cpp` (`CUDA Toolkit 13.2`, `--err
 | Personal-path & secret scan (all Phase 11.3 files) | **PASS** | `0` matches |
 
 *(Note: initial run against dev DB hit a pre-existing leftover `pg-test-resnet` row; re-ran cleanly against disposable `infergrid_p113_test` DB, auto-dropped on exit, leaving dev data untouched.)*
+
+## 5. Phase 11.3.1 Pre-Integration Verification Addenda
+
+### 5.1 Fused vs Separate Softmax+Top-K 14-Case Numerical Contract Matrix
+All 14 cases matched probability values identically (`atol=1e-6, rtol=1e-5, equal_nan=True`). Ranking differences are documented honestly:
+
+| Case | Index Match (`fus == sep`) | Reason for Difference |
+|---|---|---|
+| `all_nan`, `dup_pos_inf`, `all_neg_inf`, `all_equal`, `huge_finite_1e30`, `dup_max_tie`, `near_equal_logits`, `large_neg_underflow` | **Yes** | Exact agreement; custom CUDA guarantees lower-index-wins ties (unlike PyTorch's non-deterministic `[4, 3, 1, 2, 0]` on `dup_max_tie`) |
+| `single_nan`, `nan_and_pos_inf` | No | Fused ranks raw logits (non-NaN beats NaN, probs `NaN`); Separate poisons all probs to `NaN` → `[0..4]` |
+| `single_pos_inf`, `mixed_pos_neg_inf` | No | Fused preserves finite logit order behind `+Inf`; Separate collapses all non-Inf probs to `0.0` → lower-index tie break |
+| `extreme_finite` (`[1000,999,-1000,998,0]`), `subnormal_underflow_ties` (`[0,-104,-105,-106,-104.5,-200]`) | No | **FP32 underflow changes Separate ranking:** `exp(-1000)`/`exp(-104)` flush to `0.0`, causing ties; Fused preserves true logit ordering |
+
+**Fail-closed output policy:** Added `validate_topk_outputs()` in [postprocess.py](../../../engine/native/postprocess.py) rejecting `NaN`, `±Inf`, out-of-range indices, duplicate indices, probability bounds outside `[0, 1]`, and row sums `> 1 + tol` with `EngineError(EngineErrorCode.BACKEND_ERROR)` (diagnostic opt-out available via `fail_closed_nonfinite=False`). Production routing remains untouched.
+
+### 5.2 C++ Ownership & Error-Translation Hardening
+- **`PostprocessWorkspace::download_topk`** in [postprocess.cu](../../../native/cuda/postprocess.cu) now rejects `expected_generation < 1` directly in **C++** (not just Python), closing the direct-C++ bypass; verified by `test_phase113_cpp` and all 4 Compute Sanitizers (`0` leaks, `0` hazards, `0` errors).
+- **Consistent structured error mapping:** Reused `_translate_native_error` from `engine/native/preprocess.py` across [reduce.py](../../../engine/native/reduce.py), [gemm.py](../../../engine/native/gemm.py), and [postprocess.py](../../../engine/native/postprocess.py) (`UNSUPPORTED_DEVICE` / `BACKEND_ERROR` / `INVALID_INPUT`).
+
+### 5.3 Development Database Hygiene & Safety Guard
+- **Root cause of leftover `pg-test-resnet` row:** `created_at = 2026-12-24 22:26:53.368864+00` (`27` total rows in dev DB `infergrid`), written during an earlier Phase 9 run before disposable-DB enforcement existed. Existing dev data was **not** deleted.
+- **Safety guard added:** `tests/conftest.py::pytest_sessionstart` now fails closed with `pytest.UsageError` whenever `INFERGRID_RUN_POSTGRES_TESTS=1` targets a protected/non-disposable DB (anything not ending in `_test` or `_ci`, unless `INFERGRID_ALLOW_NON_DISPOSABLE_TEST_DB=1` is explicitly set). Verified live against `.../infergrid` (refused immediately).
+
+### 5.4 Phase 11.3.1 Verification & Local Security Checks
+- Compute Sanitizer (after C++ `expected_generation == 0` rejection): `memcheck --leak-check full` (`0` leaks, `0` errors), `racecheck` (`0` hazards), `initcheck` (`0` errors), `synccheck` (`0` errors).
+- Ruff format & lint: `368 files already formatted`, `All checks passed!`.
+- Strict Mypy: `Success: no issues found in 162 source files`.
+- Focused native tests (`3×` consecutive): `62 passed` × 3 (`4.95s`, `5.94s`, `5.64s`).
+- DB safety guard live self-test: **refused** `.../infergrid` immediately.
+- Isolated CPU-only suite (disposable `infergrid_p1131_test` PG16 + Redis `/13`): `309 passed, 63 skipped`, **`86.38%`** coverage (`+1.19%` from `85.19%`, mandatory `>= 85.00%` gate enforced; `reduce.py` `100.00%`, `gemm.py` `100.00%`, `postprocess.py` `95.12%`, `preprocess.py` `89.35%`).
+- Full CUDA GPU + TensorRT + native suite (disposable PG16 + Redis `/14`): **`372 passed, 0 skipped`**, **`87.98%`** coverage (`postprocess.py` `98.05%`, `preprocess.py` `92.26%`, `reduce.py`/`gemm.py` `100.00%`).
+- Note on `>= 86.50%` stretch aim: landed honestly at `86.38%` (`-0.12%` shy) with zero filler tests or unrelated module churn; all Phase 11.3 files are at `95.12%–100.00%` CPU coverage.
+- Personal-path & secret scan: `0` matches across all Phase 11.3 / 11.3.1 files. (`gitleaks` and `pip-audit` are not installed locally in WSL; CI runs pinned `gitleaks v8.21.2` + `pip-audit==2.7.3 --strict`.)
+- `ptxas -v` confirmed **0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads** for every Phase 11.3 CUDA kernel.
