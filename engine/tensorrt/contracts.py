@@ -10,18 +10,101 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-from dataclasses import asdict, dataclass, field
+import os
+import stat
+from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
 from engine.runtime.exceptions import EngineError, EngineErrorCode
 
-MANIFEST_SCHEMA_VERSION = "trt_manifest_v1"
+MANIFEST_SCHEMA_VERSION = "trt_manifest_v2"
 TRUSTED_BUILDER_ID = "infergrid.engine.tensorrt.builder"
+MANIFEST_SIGNING_KEY_ENV = "INFERGRID_TRT_MANIFEST_SIGNING_KEY"
+MIN_MANIFEST_SIGNING_KEY_LEN = 32
+MAX_ENGINE_ARTIFACT_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB safety cap
 DEFAULT_WORKSPACE_LIMIT_BYTES = 1 * 1024 * 1024 * 1024  # 1 GiB conservative default
 MAX_SAFE_WORKSPACE_LIMIT_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB safety cap on 8 GB GPU
 DEFAULT_BUILDER_OPT_LEVEL = 3
+
+
+def resolve_manifest_signing_key(explicit_key: str | None = None) -> str:
+    """Resolve the server-controlled HMAC-SHA256 signing key (fail closed if unset/weak)."""
+    raw = explicit_key if explicit_key is not None else os.environ.get(MANIFEST_SIGNING_KEY_ENV)
+    key = raw.strip() if isinstance(raw, str) else ""
+    if not key:
+        raise EngineError(
+            EngineErrorCode.BACKEND_ERROR,
+            f"TensorRT manifest signing key is not configured ({MANIFEST_SIGNING_KEY_ENV}). "
+            "Refusing to sign or trust unauthenticated engine manifests.",
+        )
+    if len(key) < MIN_MANIFEST_SIGNING_KEY_LEN:
+        raise EngineError(
+            EngineErrorCode.BACKEND_ERROR,
+            f"TensorRT manifest signing key must be at least {MIN_MANIFEST_SIGNING_KEY_LEN} "
+            "characters.",
+        )
+    return key
+
+
+def read_regular_file_bytes_no_follow(
+    path: Path,
+    *,
+    max_bytes: int = MAX_ENGINE_ARTIFACT_BYTES,
+    label: str = "TensorRT artifact",
+) -> bytes:
+    """Read a regular file once with ``O_NOFOLLOW`` so verification and use share exact bytes."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        raise EngineError(
+            EngineErrorCode.BACKEND_ERROR,
+            f"Unable to safely open {label} '{path.name}' (symlinks disallowed): {exc}",
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise EngineError(
+                EngineErrorCode.BACKEND_ERROR,
+                f"{label} '{path.name}' must be a regular file.",
+            )
+        if st.st_size <= 0 or st.st_size > max_bytes:
+            raise EngineError(
+                EngineErrorCode.BACKEND_ERROR,
+                f"{label} '{path.name}' size {st.st_size} is outside (0, {max_bytes}].",
+            )
+        chunks: list[bytes] = []
+        total = 0
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1  # owned by fh now
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise EngineError(
+                        EngineErrorCode.BACKEND_ERROR,
+                        f"{label} '{path.name}' exceeded maximum allowed size {max_bytes}.",
+                    )
+                chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def read_engine_bytes_verified(
+    engine_path: Path,
+    *,
+    max_bytes: int = MAX_ENGINE_ARTIFACT_BYTES,
+) -> bytes:
+    """Read a serialized TensorRT engine file once without following symlinks."""
+    return read_regular_file_bytes_no_follow(
+        engine_path, max_bytes=max_bytes, label="TensorRT engine"
+    )
 
 
 class TensorRTPrecisionMode(StrEnum):
@@ -268,6 +351,7 @@ class TensorRTEngineManifest:
     created_at_utc: str
     has_custom_plugins: bool = False
     build_warnings: tuple[str, ...] = field(default_factory=tuple)
+    manifest_hmac_sha256: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         raw = asdict(self)
@@ -276,6 +360,43 @@ class TensorRTEngineManifest:
         raw["profile"] = self.profile.to_dict()
         raw["build_warnings"] = list(self.build_warnings)
         return raw
+
+    def canonical_signing_bytes(self) -> bytes:
+        """Canonical JSON payload excluding ``manifest_hmac_sha256`` for HMAC authentication."""
+        payload = self.to_dict()
+        payload.pop("manifest_hmac_sha256", None)
+        return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    def compute_hmac_sha256(self, signing_key: str) -> str:
+        """Compute HMAC-SHA256 hex digest over canonical manifest fields."""
+        key = resolve_manifest_signing_key(signing_key)
+        return hmac.new(
+            key.encode("utf-8"),
+            self.canonical_signing_bytes(),
+            hashlib.sha256,
+        ).hexdigest()
+
+    def signed(self, signing_key: str) -> TensorRTEngineManifest:
+        """Return a new manifest authenticated with ``signing_key``."""
+        digest = self.compute_hmac_sha256(signing_key)
+        return replace(self, manifest_hmac_sha256=digest)
+
+    def verify_signature(self, signing_key: str | None = None) -> None:
+        """Verify server-authenticated HMAC-SHA256 signature (fail closed)."""
+        key = resolve_manifest_signing_key(signing_key)
+        if not self.manifest_hmac_sha256 or not _is_sha256(self.manifest_hmac_sha256):
+            raise EngineError(
+                EngineErrorCode.BACKEND_ERROR,
+                "TensorRT engine manifest is unsigned or has a malformed HMAC signature. "
+                "Refusing to trust self-declared manifest metadata.",
+            )
+        expected = self.compute_hmac_sha256(key)
+        if not hmac.compare_digest(self.manifest_hmac_sha256, expected):
+            raise EngineError(
+                EngineErrorCode.BACKEND_ERROR,
+                "TensorRT engine manifest HMAC signature verification failed. "
+                "Manifest may be forged or modified.",
+            )
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), indent=2, sort_keys=True) + "\n"
@@ -368,19 +489,27 @@ class TensorRTEngineManifest:
             created_at_utc=str(data["created_at_utc"]),
             has_custom_plugins=bool(data.get("has_custom_plugins", False)),
             build_warnings=tuple(str(w) for w in data.get("build_warnings", ())),
+            manifest_hmac_sha256=(
+                str(data["manifest_hmac_sha256"]).lower()
+                if data.get("manifest_hmac_sha256") is not None
+                else None
+            ),
         )
 
     @classmethod
     def from_json_file(cls, path: Path) -> TensorRTEngineManifest:
-        if not path.is_file():
+        if not path.exists() and not path.is_symlink():
             raise EngineError(
                 EngineErrorCode.BACKEND_ERROR,
                 f"Trusted TensorRT provenance manifest missing: '{path.name}'. "
                 "Refusing to deserialize untrusted engine binary.",
             )
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            raw_bytes = read_regular_file_bytes_no_follow(
+                path, max_bytes=1024 * 1024, label="TensorRT engine manifest"
+            )
+            raw = json.loads(raw_bytes.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise EngineError(
                 EngineErrorCode.BACKEND_ERROR,
                 f"Invalid TensorRT engine manifest JSON: {exc}",
@@ -392,10 +521,12 @@ class TensorRTEngineManifest:
             )
         return cls.from_dict(raw)
 
-    def verify_before_deserialize(
+    def verify_bytes_before_deserialize(
         self,
-        engine_path: Path,
+        engine_bytes: bytes,
         *,
+        signing_key: str | None = None,
+        require_signature: bool = True,
         expected_engine_sha256: str | None = None,
         expected_source_onnx_sha256: str | None = None,
         current_tensorrt_version: str | None = None,
@@ -407,16 +538,17 @@ class TensorRTEngineManifest:
         expected_output_name: str | None = None,
         expected_output_dtype: str | None = None,
     ) -> None:
-        """Strictly validate trust, integrity, and runtime compatibility before loading."""
-        if not engine_path.is_file():
-            raise EngineError(
-                EngineErrorCode.BACKEND_ERROR,
-                f"TensorRT engine file not found: '{engine_path.name}'.",
-            )
+        """Strictly validate trust, HMAC signature, exact bytes, and compatibility.
+
+        Verifies the exact in-memory ``engine_bytes`` buffer that will be passed to
+        ``deserialize_cuda_engine()``, eliminating any TOCTOU window between file
+        verification and engine loading.
+        """
         if self.schema_version != MANIFEST_SCHEMA_VERSION:
             raise EngineError(
                 EngineErrorCode.BACKEND_ERROR,
-                f"Unsupported TensorRT manifest schema '{self.schema_version}'.",
+                f"Unsupported TensorRT manifest schema '{self.schema_version}' "
+                f"(expected '{MANIFEST_SCHEMA_VERSION}').",
             )
         if self.trusted_builder != TRUSTED_BUILDER_ID:
             raise EngineError(
@@ -424,6 +556,8 @@ class TensorRTEngineManifest:
                 f"Untrusted TensorRT engine builder '{self.trusted_builder}'. "
                 "Only InferGrid offline-compiled engines may be deserialized.",
             )
+        if require_signature:
+            self.verify_signature(signing_key)
         if self.has_custom_plugins:
             raise EngineError(
                 EngineErrorCode.BACKEND_ERROR,
@@ -439,7 +573,7 @@ class TensorRTEngineManifest:
                 "TensorRT engine manifest contains malformed SHA-256 digest metadata.",
             )
 
-        actual_size = engine_path.stat().st_size
+        actual_size = len(engine_bytes)
         if actual_size <= 0 or actual_size != self.engine_size_bytes:
             raise EngineError(
                 EngineErrorCode.BACKEND_ERROR,
@@ -447,7 +581,7 @@ class TensorRTEngineManifest:
                 f"manifest={self.engine_size_bytes}).",
             )
 
-        actual_sha = compute_file_sha256(engine_path)
+        actual_sha = hashlib.sha256(engine_bytes).hexdigest()
         if not hmac.compare_digest(actual_sha, self.engine_sha256):
             raise EngineError(
                 EngineErrorCode.BACKEND_ERROR,
@@ -519,3 +653,44 @@ class TensorRTEngineManifest:
                 f"Engine output dtype '{self.output_dtype}' does not match "
                 f"expected '{expected_output_dtype}'.",
             )
+
+    def verify_before_deserialize(
+        self,
+        engine_path: Path,
+        *,
+        signing_key: str | None = None,
+        require_signature: bool = True,
+        expected_engine_sha256: str | None = None,
+        expected_source_onnx_sha256: str | None = None,
+        current_tensorrt_version: str | None = None,
+        current_compute_capability: str | None = None,
+        expected_precision: str | None = None,
+        expected_allow_tf32: bool | None = None,
+        expected_input_name: str | None = None,
+        expected_input_dtype: str | None = None,
+        expected_output_name: str | None = None,
+        expected_output_dtype: str | None = None,
+    ) -> bytes:
+        """Read ``engine_path`` once (no symlinks), verify exact bytes + HMAC, and return them."""
+        if not engine_path.exists() and not engine_path.is_symlink():
+            raise EngineError(
+                EngineErrorCode.BACKEND_ERROR,
+                f"TensorRT engine file not found: '{engine_path.name}'.",
+            )
+        engine_bytes = read_engine_bytes_verified(engine_path)
+        self.verify_bytes_before_deserialize(
+            engine_bytes,
+            signing_key=signing_key,
+            require_signature=require_signature,
+            expected_engine_sha256=expected_engine_sha256,
+            expected_source_onnx_sha256=expected_source_onnx_sha256,
+            current_tensorrt_version=current_tensorrt_version,
+            current_compute_capability=current_compute_capability,
+            expected_precision=expected_precision,
+            expected_allow_tf32=expected_allow_tf32,
+            expected_input_name=expected_input_name,
+            expected_input_dtype=expected_input_dtype,
+            expected_output_name=expected_output_name,
+            expected_output_dtype=expected_output_dtype,
+        )
+        return engine_bytes

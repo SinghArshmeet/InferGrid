@@ -148,14 +148,26 @@ class RegistryRepositoryProtocol(Protocol):
 
 
 def _write_trt_manifest_sidecar(engine_blob_path: Path, manifest_bytes: bytes) -> None:
-    """Atomically write the verified TensorRT manifest sidecar next to the stored blob."""
+    """Atomically write the verified TensorRT manifest sidecar (refusing replacement)."""
     import contextlib
+    import hmac
     import os
     import tempfile
 
-    from engine.tensorrt.contracts import manifest_path_for
+    from engine.tensorrt.contracts import manifest_path_for, read_regular_file_bytes_no_follow
 
     dest_manifest = manifest_path_for(engine_blob_path)
+    if dest_manifest.exists() or dest_manifest.is_symlink():
+        existing = read_regular_file_bytes_no_follow(
+            dest_manifest, max_bytes=1024 * 1024, label="existing TensorRT manifest sidecar"
+        )
+        if not hmac.compare_digest(existing, manifest_bytes):
+            raise RegistryError(
+                RegistryErrorCode.ARTIFACT_CORRUPT,
+                "Refusing to overwrite existing immutable TensorRT manifest sidecar "
+                "with different metadata.",
+            )
+        return
     fd, tmp_name = tempfile.mkstemp(
         prefix=".trt-manifest-", suffix=".tmp", dir=str(dest_manifest.parent)
     )
@@ -370,18 +382,39 @@ class ModelRegistryService:
             )
 
         manifest_bytes: bytes | None = None
+        verified_trt_engine_bytes: bytes | None = None
         if artifact_format is ArtifactFormat.TENSORRT_ENGINE:
             from engine.tensorrt.contracts import TensorRTEngineManifest, manifest_path_for
 
             src_manifest_path = manifest_path_for(source_path)
             trt_manifest = TensorRTEngineManifest.from_json_file(src_manifest_path)
-            trt_manifest.verify_before_deserialize(
+            verified_trt_engine_bytes = trt_manifest.verify_before_deserialize(
                 source_path,
+                require_signature=True,
                 expected_engine_sha256=expected_sha256,
             )
             manifest_bytes = trt_manifest.to_json().encode("utf-8")
 
-        stored = self._store.put(source_path, expected_sha256=expected_sha256)
+        if verified_trt_engine_bytes is not None:
+            # Stage the EXACT verified bytes into storage — never re-read caller source_path!
+            import contextlib
+            import hashlib
+            import os
+            import tempfile
+
+            expected_verified_sha = hashlib.sha256(verified_trt_engine_bytes).hexdigest()
+            fd, staged_name = tempfile.mkstemp(prefix=".trt-verified-", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(verified_trt_engine_bytes)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                stored = self._store.put(Path(staged_name), expected_sha256=expected_verified_sha)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.unlink(staged_name)
+        else:
+            stored = self._store.put(source_path, expected_sha256=expected_sha256)
         if manifest_bytes is not None:
             _write_trt_manifest_sidecar(self._store.get(stored.storage_key), manifest_bytes)
         artifact = await self._repo.create_artifact(

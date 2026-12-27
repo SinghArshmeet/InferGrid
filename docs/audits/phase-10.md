@@ -19,17 +19,19 @@
 - `trt.BuilderFlag.TF32` exists and **defaults to ON (`cfg.flags == 64`)**.
 - InferGrid explicitly calls `clear_flag(trt.BuilderFlag.TF32)` whenever `allow_tf32=False`, ensuring `fp32_strict` produces true IEEE FP32 outputs (`18/18` `combined_v1` PASS across `tiny_conv`, `resnet18`, `resnet50`!).
 
-## 3. Binary Engine Trust Boundary & Security Controls
-Serialized TensorRT `.engine` plans are opaque native binaries and are **never** treated as safe arbitrary uploads:
+## 3. Binary Engine Trust Boundary & Security Controls (Hardened in Phase 10.2)
+Serialized TensorRT `.engine` plans are opaque native binaries and are **never** treated as safe arbitrary uploads. Phase 10.2 separates **artifact integrity** (SHA-256) from **trusted provenance** (server HMAC-SHA256) and **exact-byte deserialization** (single `O_NOFOLLOW` read):
 
 | Risk | Mitigation Implemented | Verification |
 |---|---|---|
+| Self-declared manifest / forged constant `trusted_builder` | Server-controlled `INFERGRID_TRT_MANIFEST_SIGNING_KEY` (`>= 32` chars, zero hardcoded secrets); `trt_manifest_v2` signs canonical JSON of all manifest fields via HMAC-SHA256; unsigned or wrong-key manifests **fail closed** even when `trusted_builder` and `engine_sha256` match | Unit tests (`test_manifest_security_and_trust_rejection`, `test_register_trt_artifact_rejects_missing_or_tampered_manifest`) |
+| TOCTOU file replacement between verify and load | `read_engine_bytes_verified()` opens with `os.O_RDONLY \| os.O_NOFOLLOW`, reads the file **once** into memory, verifies `len`/`sha256`/HMAC on that buffer, and passes those **exact bytes** to `deserialize_cuda_engine()` | `test_exact_byte_deserialization_prevents_toctou_swap` + symlink tests |
+| Unauthorized sidecar replacement / ingestion TOCTOU | `register_artifact()` stages the **exact verified bytes** into `LocalArtifactStore` (never re-reads caller `source_path`), and `_write_trt_manifest_sidecar()` refuses to overwrite an existing sidecar with different metadata | `test_register_trt_artifact_persists_manifest_sidecar_and_cleans_up` |
 | Tampered / corrupted `.engine` file | Constant-time SHA-256 + exact byte-size check before `deserialize_cuda_engine()` | Unit + live GPU tampered-engine rejection test |
-| External / untrusted builder output | Manifest must carry `trusted_builder == TRUSTED_BUILDER_ID` (`infergrid.offline_builder.v1`) | Unit test rejects `evil.external` |
 | Arbitrary native plugin execution | Source ONNX checked with `allow_custom_domains=False`; builder rejects `PLUGIN`/`PLUGIN_V2`/`PLUGIN_V3` layers; manifest requires `has_custom_plugins == False` | Unit tests for builder & manifest rejection |
 | Version / GPU / precision mismatch | Pre-deserialization check validates `tensorrt_version`, `gpu_compute_capability`, `precision`, `allow_tf32`, input/output names & dtypes | Unit tests verify every mismatch fails closed |
 | Silent precision or backend fallback | `TensorRTBackend` refuses CPU execution, refuses missing `tensorrt-cu13`, maps CUDA OOM to retryable `OUT_OF_MEMORY`, marks context unhealthy on non-OOM failure | Unit + live GPU coexistence/fault tests |
-| Cross-config validation poisoning | `format_execution_config_signature()` encodes `backend`, `tf32`, `opt`, `prof`, `fp16io`, and `eng=<sha16>`; `BatchCompatibilityKey` isolates profile, opt level, and `fp16_io` | Unit tests confirm distinct keys & signatures |
+| Cross-config validation poisoning | Two-layer identity: full 64-char SHA-256 in `validation_records.artifact_digest` + `|tf32=|opt=|prof=|fp16io=|eng=<sha16>` inside `String(128)` `input_signature`; `BatchCompatibilityKey` isolates profile, opt level, and `fp16_io` | Unit tests confirm distinct keys & tail-bit mismatch rejection |
 | Worker crash / VRAM exhaustion during build | Engine builds run strictly inside an isolated short-lived subprocess (`python -m engine.tensorrt.builder`) with explicit `WORKSPACE` pool cap and POSIX `flock` | Live 15-engine matrix peaked at `1.34–1.58 GiB` VRAM |
 | Cache corruption / disk exhaustion | Separate `engines/` and `timing_cache/` dirs; atomic write + `fsync` + `os.replace`; stale `.tmp` cleanup; bounded LRU disk cap (`4 GiB` default) | Unit tests for atomic publish, cleanup, LRU eviction |
 

@@ -215,10 +215,12 @@ class TensorRTBackend(InferenceBackend):
         current_cc = f"{props.major}.{props.minor}"
         current_trt_ver = str(trt.__version__)
 
-        # Strictly verify trust, SHA-256, runtime version, CC, precision, TF32, and bindings
-        # BEFORE calling deserialize_cuda_engine().
-        manifest.verify_before_deserialize(
+        # Read the engine file ONCE (O_NOFOLLOW, bounded size) and verify trust,
+        # server HMAC signature, SHA-256, runtime version, CC, precision, TF32, and
+        # bindings against those EXACT in-memory bytes before deserialize_cuda_engine().
+        engine_bytes = manifest.verify_before_deserialize(
             engine_path,
+            require_signature=True,
             expected_engine_sha256=cfg.artifact_sha256,
             expected_source_onnx_sha256=cfg.trt_source_onnx_sha256,
             current_tensorrt_version=current_trt_ver,
@@ -246,7 +248,6 @@ class TensorRTBackend(InferenceBackend):
         try:
             self._trt_logger = _RuntimeLogger(trt)
             self._runtime = trt.Runtime(self._trt_logger)
-            engine_bytes = engine_path.read_bytes()
             self._engine = self._runtime.deserialize_cuda_engine(engine_bytes)
             if self._engine is None:
                 raise EngineError(

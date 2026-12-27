@@ -128,6 +128,11 @@ class Settings(BaseSettings):
         default=None,
         description="Signing secret for HS256 JWT access tokens (>= 32 chars).",
     )
+    trt_manifest_signing_key: str | None = Field(
+        default=None,
+        repr=False,
+        description="Server HMAC-SHA256 key authenticating TensorRT manifests (>= 32 chars).",
+    )
     jwt_issuer: str = Field(default="infergrid")
     jwt_audience: str = Field(default="infergrid-api")
     access_token_ttl_s: int = Field(default=900, ge=60, le=86400)
@@ -267,6 +272,10 @@ class Settings(BaseSettings):
             raise ValueError("debug mode must be disabled when environment is 'production'")
         if self.jwt_secret is not None and len(self.jwt_secret) < 32:
             raise ValueError("jwt_secret must be at least 32 characters long when configured")
+        if self.trt_manifest_signing_key is not None and len(self.trt_manifest_signing_key) < 32:
+            raise ValueError(
+                "trt_manifest_signing_key must be at least 32 characters long when configured"
+            )
         if "*" in self.cors_allowed_origins:
             raise ValueError("wildcard '*' is disallowed in cors_allowed_origins")
         if self.deployment_manager_enabled and self.startup_models:

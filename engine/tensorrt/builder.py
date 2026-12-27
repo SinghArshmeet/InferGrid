@@ -42,6 +42,7 @@ from engine.tensorrt.contracts import (
     TensorRTPrecisionMode,
     compute_engine_cache_key,
     compute_file_sha256,
+    resolve_manifest_signing_key,
 )
 from engine.tensorrt.precision_convert import convert_onnx_fp32_to_fp16
 
@@ -154,6 +155,9 @@ def _build_engine_in_current_process(
     """
     import tensorrt as trt
 
+    # Fail closed before compiling if server signing key is not configured.
+    signing_key = resolve_manifest_signing_key()
+
     # 1. Verify source ONNX integrity and security (no custom domains, safe external data).
     inspection = inspect_and_validate_onnx_artifact(
         source_onnx,
@@ -181,6 +185,8 @@ def _build_engine_in_current_process(
         if not force_rebuild:
             cached = cache.get_verified(
                 cache_key,
+                signing_key=signing_key,
+                require_signature=True,
                 current_tensorrt_version=env["tensorrt_version"],
                 current_compute_capability=env["gpu_compute_capability"],
                 expected_source_onnx_sha256=inspection.sha256,
@@ -379,7 +385,7 @@ def _build_engine_in_current_process(
             created_at_utc=datetime.now(tz=UTC).isoformat(),
             has_custom_plugins=False,
             build_warnings=all_warnings,
-        )
+        ).signed(signing_key)
         eng_dest, man_dest = cache.put_atomic(
             cache_key, engine_bytes=engine_bytes, manifest=manifest
         )

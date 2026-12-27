@@ -54,7 +54,7 @@ flowchart LR
     ONNX["Verified FP32 ONNX<br/>(SHA-256 + no custom ops)"] --> CONV["Optional FP16 Converter<br/>(mixed or pure)"]
     CONV --> BUILD["Isolated Build Subprocess<br/>(python -m engine.tensorrt.builder)"]
     BUILD -->|"WORKSPACE cap + flock<br/>+ separate timing cache"| CACHE["artifacts/tensorrt/engines/<br/>&lt;key&gt;.engine + .manifest.json"]
-    CACHE --> VERIFY["Pre-Deserialize Gate<br/>(builder ID, SHA-256, plugins=0,<br/>TRT ver, sm_89, precision, TF32)"]
+    CACHE --> VERIFY["Pre-Deserialize Gate (single O_NOFOLLOW read)<br/>(builder ID, server HMAC-SHA256, exact bytes,<br/>plugins=0, TRT ver, sm_89, precision, TF32)"]
     VERIFY --> EXEC["Isolated Worker Process<br/>TensorRTBackend.execute_async_v3()"]
 ```
 

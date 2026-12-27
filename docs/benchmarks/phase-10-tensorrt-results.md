@@ -150,7 +150,15 @@ FP32 tolerance: `atol=1e-5, rtol=1.3e-6`. FP16 tolerance: `atol=1e-2, rtol=1e-2`
 
 ![Accuracy vs Throughput](charts/phase-10/11_accuracy_vs_throughput.png)
 
-## 9. Aspiration Assessment (Honest Verdict)
+## 9. 20-Cycle TensorRT GPU Memory Lifecycle Proof (`resnet18_fp32_strict`)
+Measured directly via `torch.cuda.mem_get_info(0)` across 20 full `load -> warmup -> infer -> unload` cycles on RTX 4060 Laptop GPU (`8,187.5 MiB` total):
+- Baseline used (before cycle 1): `1,091.5 MiB`
+- Cycle 1 / Cycle 2 / Cycle 20 after unload: **`1,125.5 MiB` / `1,125.5 MiB` / `1,125.5 MiB`**
+- Max / Min after unload across all 20 cycles: `1,125.5 MiB` / `1,125.5 MiB`
+- **Net drift (cycle 1 → 20 and cycle 2 → 20): `0.00 MiB`**
+- Peak used during inference (cycles 1–20): `1,371.5 MiB`
+
+## 10. Aspiration Assessment (Honest Verdict)
 | Aspiration | Target | Measured Result | Verdict |
 |---|---|---|---|
 | ResNet-18 `BS=1` latency | `< 2.0 ms` | **`1.807 ms` (`fixed1` FP32 strict)**, `1.352 ms` (`FP16 mixed`), `2.030 ms` (dynamic `1-16-32` FP32 strict) | **MET** |

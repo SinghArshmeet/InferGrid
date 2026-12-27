@@ -11,6 +11,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import secrets
 import subprocess
 import sys
 import types
@@ -40,6 +41,7 @@ from engine.tensorrt import builder as trt_builder  # noqa: E402
 from engine.tensorrt.cache import TensorRTEngineCache  # noqa: E402
 from engine.tensorrt.contracts import (  # noqa: E402
     MANIFEST_SCHEMA_VERSION,
+    MANIFEST_SIGNING_KEY_ENV,
     TRUSTED_BUILDER_ID,
     TensorRTBuildConfig,
     TensorRTEngineManifest,
@@ -320,9 +322,10 @@ def _make_manifest(
     precision: str = "fp32",
     allow_tf32: bool = False,
     fp16_io: bool = False,
+    signing_key: str | None = None,
 ) -> TensorRTEngineManifest:
     io_dt = "float16" if fp16_io else "float32"
-    return TensorRTEngineManifest(
+    man = TensorRTEngineManifest(
         schema_version=MANIFEST_SCHEMA_VERSION,
         trusted_builder=TRUSTED_BUILDER_ID,
         cache_key=cache_key,
@@ -362,11 +365,14 @@ def _make_manifest(
         has_custom_plugins=False,
         build_warnings=(),
     )
+    return man.signed(signing_key) if signing_key is not None else man
 
 
 def test_builder_tf32_control_cache_hit_and_error_guards(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    key = secrets.token_hex(32)
+    monkeypatch.setenv(MANIFEST_SIGNING_KEY_ENV, key)
     fake_onnx = tmp_path / "m.onnx"
     fake_onnx.write_bytes(b"onnx-stub")
     onnx_sha = hashlib.sha256(b"onnx-stub").hexdigest()
@@ -513,6 +519,8 @@ def test_builder_tf32_control_cache_hit_and_error_guards(
 def test_backend_full_lifecycle_and_error_classification_with_fakes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    key = secrets.token_hex(32)
+    monkeypatch.setenv(MANIFEST_SIGNING_KEY_ENV, key)
     prof = TensorRTOptimizationProfile("input", (3, 16, 16), 1, 8, 16)
     bcfg = TensorRTBuildConfig(profile=prof, precision="fp32", allow_tf32=False)
     ck = compute_engine_cache_key(
@@ -525,7 +533,7 @@ def test_backend_full_lifecycle_and_error_classification_with_fakes(
     eng = tmp_path / f"{ck}.engine"
     raw = b"fake-engine-bytes"
     eng.write_bytes(raw)
-    man = _make_manifest(raw, cache_key=ck, onnx_sha="a" * 64, prof=prof)
+    man = _make_manifest(raw, cache_key=ck, onnx_sha="a" * 64, prof=prof, signing_key=key)
     manifest_path_for(eng).write_text(man.to_json(), encoding="utf-8")
 
     monkeypatch.setitem(sys.modules, "tensorrt", _make_fake_trt())
@@ -653,6 +661,8 @@ def test_builder_dtype_and_helper_edges() -> None:
 def test_builder_cli_main_entrypoint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    key = secrets.token_hex(32)
+    monkeypatch.setenv(MANIFEST_SIGNING_KEY_ENV, key)
     fake_onnx = tmp_path / "m.onnx"
     fake_onnx.write_bytes(b"onnx-stub")
     onnx_sha = hashlib.sha256(b"onnx-stub").hexdigest()
@@ -702,6 +712,8 @@ def test_tensorrt_evaluation_adapter_roundtrip_with_fakes(
 ) -> None:
     from evaluation.adapters.tensorrt import TensorRTEvaluationAdapter
 
+    key = secrets.token_hex(32)
+    monkeypatch.setenv(MANIFEST_SIGNING_KEY_ENV, key)
     prof = TensorRTOptimizationProfile("input", (3, 16, 16), 1, 8, 16)
     bcfg = TensorRTBuildConfig(profile=prof, precision="fp32", allow_tf32=False)
     ck = compute_engine_cache_key(
@@ -714,10 +726,8 @@ def test_tensorrt_evaluation_adapter_roundtrip_with_fakes(
     eng = tmp_path / f"{ck}.engine"
     raw = b"fake-eval-engine"
     eng.write_bytes(raw)
-    man = _make_manifest(raw, cache_key=ck, onnx_sha="a" * 64, prof=prof)
+    man = _make_manifest(raw, cache_key=ck, onnx_sha="a" * 64, prof=prof, signing_key=key)
     manifest_path_for(eng).write_text(man.to_json(), encoding="utf-8")
-    monkeypatch.setitem(sys.modules, "tensorrt", _make_fake_trt())
-    monkeypatch.setitem(sys.modules, "torch", _make_fake_torch())
 
     adapter = TensorRTEvaluationAdapter(
         model_name="tiny_conv",
@@ -732,6 +742,10 @@ def test_tensorrt_evaluation_adapter_roundtrip_with_fakes(
     assert adapter.precision == "fp32"
     assert adapter.timing_method == "trt_cuda_events_execute_async_v3"
     assert adapter.preprocessing is not None
+    import torchvision.models  # noqa: F401 — ensure torchvision initialized before fake torch
+
+    monkeypatch.setitem(sys.modules, "tensorrt", _make_fake_trt())
+    monkeypatch.setitem(sys.modules, "torch", _make_fake_torch())
     adapter.load()
     assert adapter.backend_version == "11.5.0.63"
     assert adapter.model_load_time_s >= 0.0
@@ -741,3 +755,72 @@ def test_tensorrt_evaluation_adapter_roundtrip_with_fakes(
     assert res.logits.dtype == np.float32
     assert adapter.get_peak_memory_mib() == (None, None)
     adapter.unload()
+
+
+def test_exact_byte_deserialization_prevents_toctou_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prove deserialize_cuda_engine receives the exact verified buffer with zero second read."""
+    key = secrets.token_hex(32)
+    monkeypatch.setenv(MANIFEST_SIGNING_KEY_ENV, key)
+    prof = TensorRTOptimizationProfile("input", (3, 16, 16), 1, 8, 16)
+    bcfg = TensorRTBuildConfig(profile=prof, precision="fp32", allow_tf32=False)
+    ck = compute_engine_cache_key(
+        source_onnx_sha256="a" * 64,
+        build_config=bcfg,
+        tensorrt_version="11.5.0.63",
+        cuda_runtime_version="13.2",
+        gpu_compute_capability="8.9",
+    )
+    eng = tmp_path / f"{ck}.engine"
+    verified_raw = b"verified-authentic-engine-bytes"
+    eng.write_bytes(verified_raw)
+    man = _make_manifest(verified_raw, cache_key=ck, onnx_sha="a" * 64, prof=prof, signing_key=key)
+    manifest_path_for(eng).write_text(man.to_json(), encoding="utf-8")
+
+    deserialized: list[bytes] = []
+    fake_trt = _make_fake_trt()
+    orig_runtime_cls = fake_trt.Runtime
+
+    class _CapturingRuntime(orig_runtime_cls):  # type: ignore[misc,valid-type]
+        def deserialize_cuda_engine(self, data: bytes) -> Any:
+            deserialized.append(bytes(data))
+            return super().deserialize_cuda_engine(data)
+
+    fake_trt.Runtime = _CapturingRuntime
+    monkeypatch.setitem(sys.modules, "tensorrt", fake_trt)
+    monkeypatch.setitem(sys.modules, "torch", _make_fake_torch())
+
+    # Simulate an attacker swapping the file on disk AFTER verify_before_deserialize returns.
+    orig_verify = TensorRTEngineManifest.verify_before_deserialize
+
+    def _swap_after_verify(self: TensorRTEngineManifest, path: Path, **kwargs: Any) -> bytes:
+        data = orig_verify(self, path, **kwargs)
+        path.write_bytes(b"EVIL-SWAPPED-PAYLOAD-AFTER-CHK!")
+        return data
+
+    be = TensorRTBackend()
+    spec = ModelSpec(
+        identity=ModelIdentity("tiny_conv", "1.0.0"),
+        architecture="tiny_conv",
+        input_spec=TensorSpec("input", (-1, 3, 16, 16), TensorDType.FLOAT32),
+        output_spec=TensorSpec("logits", (-1, 10), TensorDType.FLOAT32),
+        min_batch_size=1,
+        max_batch_size=16,
+        backend_config=BackendConfig(
+            backend=BackendType.TENSORRT,
+            device=DeviceKind.CUDA,
+            precision=PrecisionPolicy(
+                requested=PrecisionKind.FP32, execution_mode=ExecutionMode.EXPERIMENTAL
+            ),
+            artifact_path=str(eng),
+            artifact_sha256=man.engine_sha256,
+            trt_profile_id="1-8-16",
+        ),
+    )
+    with patch.object(TensorRTEngineManifest, "verify_before_deserialize", _swap_after_verify):
+        be.load(spec)
+    try:
+        assert deserialized == [verified_raw]
+    finally:
+        be.unload()

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
+import secrets
 from pathlib import Path
 from unittest.mock import patch
 
@@ -27,7 +29,12 @@ from engine.contracts.configuration import (  # noqa: E402
 )
 from engine.contracts.requests import TensorPayload  # noqa: E402
 from engine.runtime.exceptions import EngineError, EngineErrorCode  # noqa: E402
-from engine.tensorrt.contracts import TensorRTEngineManifest, manifest_path_for  # noqa: E402
+from engine.tensorrt.contracts import (  # noqa: E402
+    MANIFEST_SCHEMA_VERSION,
+    MANIFEST_SIGNING_KEY_ENV,
+    TensorRTEngineManifest,
+    manifest_path_for,
+)
 
 _BUILDS_JSON = Path("benchmarks/results/phase-10/engine_builds.json")
 
@@ -54,6 +61,30 @@ def _load_build_entry(label: str) -> dict[str, object]:
     return dict(data[label])
 
 
+@pytest.fixture(autouse=True)
+def _ephemeral_trt_signing_key(monkeypatch: pytest.MonkeyPatch) -> str:
+    """Use a fresh per-test random server signing key (never hardcoded)."""
+    key = secrets.token_hex(32)
+    monkeypatch.setenv(MANIFEST_SIGNING_KEY_ENV, key)
+    return key
+
+
+def _materialize_signed_engine(
+    label: str, dst_dir: Path, signing_key: str
+) -> tuple[Path, dict[str, object]]:
+    """Copy a local engine into ``dst_dir`` with a freshly HMAC-signed v2 manifest."""
+    entry = _load_build_entry(label)
+    src_eng = Path(str(entry["engine_path"]))
+    src_man = TensorRTEngineManifest.from_json_file(manifest_path_for(src_eng))
+    dst_eng = dst_dir / src_eng.name
+    dst_eng.write_bytes(src_eng.read_bytes())
+    signed_man = dataclasses.replace(src_man, schema_version=MANIFEST_SCHEMA_VERSION).signed(
+        signing_key
+    )
+    manifest_path_for(dst_eng).write_text(signed_man.to_json(), encoding="utf-8")
+    return dst_eng, entry
+
+
 def _tiny_trt_spec(
     label: str = "tiny_conv_fp32_strict",
     *,
@@ -61,6 +92,7 @@ def _tiny_trt_spec(
     precision: PrecisionKind = PrecisionKind.FP32,
     fp16_io: bool = False,
     allow_tf32: bool = False,
+    engine_path: Path | None = None,
 ) -> ModelSpec:
     entry = _load_build_entry(label)
     io_dt = TensorDType.FLOAT16 if fp16_io else TensorDType.FLOAT32
@@ -80,7 +112,7 @@ def _tiny_trt_spec(
                 allow_tf32=allow_tf32,
             ),
             warmup_iterations=2,
-            artifact_path=str(entry["engine_path"]),
+            artifact_path=str(engine_path or entry["engine_path"]),
             artifact_sha256=str(entry["engine_sha256"]),
             trt_profile_id=str(entry["profile"]),
             trt_fp16_io=fp16_io,
@@ -88,8 +120,17 @@ def _tiny_trt_spec(
     )
 
 
-def test_trt_fp32_strict_and_fp16_parity_and_profile_bounds() -> None:
+def test_trt_fp32_strict_and_fp16_parity_and_profile_bounds(
+    tmp_path: Path, _ephemeral_trt_signing_key: str
+) -> None:
     import torch
+
+    fp32_eng, _ = _materialize_signed_engine(
+        "tiny_conv_fp32_strict", tmp_path, _ephemeral_trt_signing_key
+    )
+    fp16_eng, _ = _materialize_signed_engine(
+        "tiny_conv_fp16_pure", tmp_path, _ephemeral_trt_signing_key
+    )
 
     # Reference PyTorch CPU FP32
     pt_cpu = PyTorchBackend()
@@ -108,7 +149,7 @@ def test_trt_fp32_strict_and_fp16_parity_and_profile_bounds() -> None:
 
     trt_be = TensorRTBackend()
     try:
-        meta = trt_be.load(_tiny_trt_spec("tiny_conv_fp32_strict"))
+        meta = trt_be.load(_tiny_trt_spec("tiny_conv_fp32_strict", engine_path=fp32_eng))
         assert meta.backend is BackendType.TENSORRT
         assert meta.device is DeviceKind.CUDA
         assert trt_be.health_check()
@@ -141,7 +182,12 @@ def test_trt_fp32_strict_and_fp16_parity_and_profile_bounds() -> None:
     fp16_be = TensorRTBackend()
     try:
         fp16_be.load(
-            _tiny_trt_spec("tiny_conv_fp16_pure", precision=PrecisionKind.FP16, fp16_io=True)
+            _tiny_trt_spec(
+                "tiny_conv_fp16_pure",
+                precision=PrecisionKind.FP16,
+                fp16_io=True,
+                engine_path=fp16_eng,
+            )
         )
         arr16 = rng.standard_normal((4, 3, 16, 16), dtype=np.float32).astype(np.float16)
         out16, _ = fp16_be.infer(
@@ -153,10 +199,14 @@ def test_trt_fp32_strict_and_fp16_parity_and_profile_bounds() -> None:
         fp16_be.unload()
 
 
-def test_trt_20_load_warmup_infer_unload_cycles_no_leak() -> None:
+def test_trt_20_load_warmup_infer_unload_cycles_no_leak(
+    tmp_path: Path, _ephemeral_trt_signing_key: str
+) -> None:
     import torch
 
-    entry = _load_build_entry("resnet18_fp32_strict")
+    r18_eng, entry = _materialize_signed_engine(
+        "resnet18_fp32_strict", tmp_path, _ephemeral_trt_signing_key
+    )
     spec = ModelSpec(
         identity=ModelIdentity("resnet18", "1.0.0", instance_id="mem-cycle"),
         architecture="resnet18",
@@ -171,7 +221,7 @@ def test_trt_20_load_warmup_infer_unload_cycles_no_leak() -> None:
                 requested=PrecisionKind.FP32, execution_mode=ExecutionMode.EXPERIMENTAL
             ),
             warmup_iterations=1,
-            artifact_path=str(entry["engine_path"]),
+            artifact_path=str(r18_eng),
             artifact_sha256=str(entry["engine_sha256"]),
             trt_profile_id=str(entry["profile"]),
         ),
@@ -199,7 +249,12 @@ def test_trt_20_load_warmup_infer_unload_cycles_no_leak() -> None:
     assert delta_mib < 64.0, f"Potential TensorRT VRAM leak across 20 cycles: {delta_mib:.2f} MiB"
 
 
-def test_trt_coexistence_with_pytorch_and_ort_and_oom_fault_injection() -> None:
+def test_trt_coexistence_with_pytorch_and_ort_and_oom_fault_injection(
+    tmp_path: Path, _ephemeral_trt_signing_key: str
+) -> None:
+    fp32_eng, _ = _materialize_signed_engine(
+        "tiny_conv_fp32_strict", tmp_path, _ephemeral_trt_signing_key
+    )
     pt_be = PyTorchBackend()
     ort_be = ONNXRuntimeBackend()
     trt_be = TensorRTBackend()
@@ -229,7 +284,9 @@ def test_trt_coexistence_with_pytorch_and_ort_and_oom_fault_injection() -> None:
                 ),
             )
         )
-        trt_be.load(_tiny_trt_spec("tiny_conv_fp32_strict", instance_id="co-trt"))
+        trt_be.load(
+            _tiny_trt_spec("tiny_conv_fp32_strict", instance_id="co-trt", engine_path=fp32_eng)
+        )
 
         arr = np.random.default_rng(7).standard_normal((2, 3, 16, 16), dtype=np.float32)
         payload = TensorPayload("input", arr.shape, TensorDType.FLOAT32, arr.tobytes())
@@ -256,12 +313,18 @@ def test_trt_coexistence_with_pytorch_and_ort_and_oom_fault_injection() -> None:
         pt_be.unload()
 
 
-def test_trt_tampered_engine_rejected_on_live_load(tmp_path: Path) -> None:
-    entry = _load_build_entry("tiny_conv_fp32_strict")
+def test_trt_tampered_engine_rejected_on_live_load(
+    tmp_path: Path, _ephemeral_trt_signing_key: str
+) -> None:
+    src_dir = tmp_path / "src"
+    src_dir.mkdir(exist_ok=True)
+    signed_eng, entry = _materialize_signed_engine(
+        "tiny_conv_fp32_strict", src_dir, _ephemeral_trt_signing_key
+    )
     src_eng = Path(str(entry["engine_path"]))
-    src_man = manifest_path_for(src_eng)
+    src_man = manifest_path_for(signed_eng)
     bad_eng = tmp_path / "tampered.engine"
-    raw = bytearray(src_eng.read_bytes())
+    raw = bytearray(signed_eng.read_bytes())
     raw[len(raw) // 2] ^= 0xFF
     bad_eng.write_bytes(bytes(raw))
     manifest_path_for(bad_eng).write_text(src_man.read_text(encoding="utf-8"), encoding="utf-8")
@@ -289,7 +352,9 @@ def test_trt_tampered_engine_rejected_on_live_load(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_trt_worker_isolation_and_dynamic_batching() -> None:
+async def test_trt_worker_isolation_and_dynamic_batching(
+    tmp_path: Path, _ephemeral_trt_signing_key: str
+) -> None:
     """Verify TensorRT runs inside the spawn-isolated worker with dynamic batching."""
     import asyncio
 
@@ -297,8 +362,12 @@ async def test_trt_worker_isolation_and_dynamic_batching() -> None:
     from engine.contracts.requests import InferenceRequest
     from engine.runtime.manager import RuntimeManager
 
-    entry = _load_build_entry("tiny_conv_fp32_strict")
-    spec = _tiny_trt_spec("tiny_conv_fp32_strict", instance_id="trt-batch-worker")
+    fp32_eng, entry = _materialize_signed_engine(
+        "tiny_conv_fp32_strict", tmp_path, _ephemeral_trt_signing_key
+    )
+    spec = _tiny_trt_spec(
+        "tiny_conv_fp32_strict", instance_id="trt-batch-worker", engine_path=fp32_eng
+    )
     assert entry["engine_sha256"] == spec.backend_config.artifact_sha256
 
     rt = RuntimeManager(
@@ -344,14 +413,21 @@ async def test_trt_worker_isolation_and_dynamic_batching() -> None:
         rt.shutdown()
 
 
-def test_trt_worker_crash_restart_and_recovery() -> None:
+def test_trt_worker_crash_restart_and_recovery(
+    tmp_path: Path, _ephemeral_trt_signing_key: str
+) -> None:
     """Verify RuntimeManager recovers cleanly after an abrupt TensorRT worker termination."""
     import signal
 
     from engine.contracts.requests import InferenceRequest
     from engine.runtime.manager import RuntimeManager
 
-    spec = _tiny_trt_spec("tiny_conv_fp32_strict", instance_id="trt-crash-rec")
+    fp32_eng, _ = _materialize_signed_engine(
+        "tiny_conv_fp32_strict", tmp_path, _ephemeral_trt_signing_key
+    )
+    spec = _tiny_trt_spec(
+        "tiny_conv_fp32_strict", instance_id="trt-crash-rec", engine_path=fp32_eng
+    )
     rt = RuntimeManager()
     rt.start()
     try:

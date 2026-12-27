@@ -37,7 +37,7 @@ InferGrid strictly separates two caches under `artifacts/tensorrt/`:
 ## 5. Trust Boundary & Zero-Fallback Runtime Safety
 Serialized TensorRT engines are opaque binary plans. InferGrid enforces:
 1. **Offline subprocess compilation** (`python -m engine.tensorrt.builder`): never builds inside the live serving worker, preventing build-time VRAM spikes from crashing resident models.
-2. **Pre-deserialization manifest verification** (`verify_before_deserialize`): checks trusted builder ID, constant-time SHA-256 digest, exact size, `has_custom_plugins == False`, TensorRT version, GPU compute capability, precision, TF32 flag, and tensor binding names/dtypes *before* calling `deserialize_cuda_engine(...)`.
+2. **Server-authenticated manifests & exact-byte verification (Phase 10.2):** A public constant `trusted_builder` string plus SHA-256 only prove *integrity*, not *origin* — an attacker could supply both an arbitrary `.engine` and a matching self-declared manifest. InferGrid separates **integrity** (SHA-256), **origin** (HMAC-SHA256 signed with server-controlled `INFERGRID_TRT_MANIFEST_SIGNING_KEY`, schema `trt_manifest_v2`, failing closed when missing/unsigned), and **exact-byte loading** (`read_engine_bytes_verified` opens with `O_NOFOLLOW`, reads once into memory, verifies that exact buffer, and passes those exact bytes directly to `deserialize_cuda_engine()` with zero TOCTOU swap window).
 3. **Explicit erroring, never silent fallback**: `TensorRTBackend` refuses CPU execution, rejects missing TensorRT cleanly (`UNSUPPORTED_BACKEND`), maps CUDA OOM to retryable `OUT_OF_MEMORY`, and reports engine/context/I/O-buffer bytes separately from PyTorch's caching allocator.
 
 ## 6. Why We Use Native TensorRT Instead of ORT `TensorrtExecutionProvider`

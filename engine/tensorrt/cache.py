@@ -91,11 +91,13 @@ class TensorRTEngineCache:
         self,
         cache_key: str,
         *,
+        signing_key: str | None = None,
+        require_signature: bool = True,
         current_tensorrt_version: str | None = None,
         current_compute_capability: str | None = None,
         expected_source_onnx_sha256: str | None = None,
     ) -> tuple[Path, TensorRTEngineManifest] | None:
-        """Return ``(engine_path, manifest)`` only when fully valid and verified."""
+        """Return ``(engine_path, manifest)`` only when fully valid and authenticated."""
         eng = self.engine_path(cache_key)
         man_path = self.manifest_path(cache_key)
         if not eng.is_file() or not man_path.is_file():
@@ -104,6 +106,8 @@ class TensorRTEngineCache:
             manifest = TensorRTEngineManifest.from_json_file(man_path)
             manifest.verify_before_deserialize(
                 eng,
+                signing_key=signing_key,
+                require_signature=require_signature,
                 expected_source_onnx_sha256=expected_source_onnx_sha256,
                 current_tensorrt_version=current_tensorrt_version,
                 current_compute_capability=current_compute_capability,
