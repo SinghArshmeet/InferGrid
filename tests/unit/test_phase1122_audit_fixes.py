@@ -1,0 +1,392 @@
+"""Regression tests for Phase 11.2.2 cross-phase security, scheduler & CUDA ownership fixes."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import struct
+import threading
+from uuid import uuid4
+
+import numpy as np
+import pytest
+from backend.api.app import create_app
+from backend.api.routes_v1.inference import _SAFE_ENGINE_ERROR_MESSAGES
+from backend.core.config import AppEnvironment, LogFormat, LogLevel, Settings
+from backend.core.logging import REDACTED, configure_logging, get_logger
+from backend.services.metadata_cache import (
+    ImmutableArtifactDescriptor,
+    ImmutableMetadataCache,
+)
+from engine.batching.contracts import BatchingConfig
+from engine.batching.scheduler import DynamicBatchScheduler
+from engine.contracts.configuration import (
+    BackendConfig,
+    BackendType,
+    DeviceKind,
+    ModelIdentity,
+    ModelSpec,
+    PrecisionKind,
+    PrecisionPolicy,
+    TensorDType,
+    TensorSpec,
+)
+from engine.contracts.requests import InferenceRequest, TensorPayload
+from engine.contracts.responses import InferenceResponse
+from engine.native.availability import load_native_module
+from engine.runtime.exceptions import EngineError, EngineErrorCode
+from fastapi.testclient import TestClient
+
+
+def _make_desc() -> ImmutableArtifactDescriptor:
+    return ImmutableArtifactDescriptor(
+        model_id=uuid4(),
+        version_id=uuid4(),
+        version="1.0.0",
+        framework="pytorch",
+        input_schema={},
+        output_schema={},
+        artifact_id=uuid4(),
+        artifact_format="pt",
+        sha256_digest="a" * 64,
+        size_bytes=128,
+    )
+
+
+def _make_spec(instance_id: str = "p1122") -> ModelSpec:
+    return ModelSpec(
+        identity=ModelIdentity(model_id="tiny_conv", version="1.0.0", instance_id=instance_id),
+        architecture="tiny_conv",
+        input_spec=TensorSpec(name="input", shape=(-1, 3, 2, 2), dtype=TensorDType.FLOAT32),
+        output_spec=TensorSpec(name="output", shape=(-1, 4), dtype=TensorDType.FLOAT32),
+        min_batch_size=1,
+        max_batch_size=4,
+        backend_config=BackendConfig(
+            backend=BackendType.PYTORCH,
+            device=DeviceKind.CPU,
+            precision=PrecisionPolicy(requested=PrecisionKind.FP32),
+            use_pretrained=False,
+        ),
+    )
+
+
+def _make_req(req_id: str, spec: ModelSpec) -> InferenceRequest:
+    return InferenceRequest(
+        request_id=req_id,
+        model=spec.identity,
+        tensor=TensorPayload(
+            name="input",
+            shape=(1, 3, 2, 2),
+            dtype=TensorDType.FLOAT32,
+            data=struct.pack("<12f", *([1.0] * 12)),
+        ),
+    )
+
+
+@pytest.mark.unit
+def test_logging_redacts_secrets_inside_formatted_exceptions_and_console() -> None:
+    """Redaction MUST run after format_exc_info for both JSON and console logs."""
+    secret = "SYNTH_SUPER_SECRET_999"
+    jwt_fake = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlMTIzNDU"
+    api_key_fake = "ig_live_abcdef0123456789xyz"
+    refresh_fake = "igr_abcdefghijklmnopqrstuvwxyz0123456"
+    msg = (
+        f"boom postgresql://user:{secret}@db:5432/app "
+        f"redis://:{secret}@cache:6379/0 "
+        f"Bearer {secret} {jwt_fake} {api_key_fake} {refresh_fake} password={secret}"
+    )
+
+    for log_fmt in (LogFormat.JSON, LogFormat.CONSOLE):
+        buf = io.StringIO()
+        configure_logging(level=LogLevel.ERROR, log_format=log_fmt, stream=buf)
+        log = get_logger("tests.p1122.logging")
+        try:
+            raise RuntimeError(msg)
+        except RuntimeError:
+            log.exception("exc_redaction_check", token=secret)
+
+        raw = buf.getvalue()
+        assert secret not in raw, f"Secret leaked in {log_fmt} output: {raw}"
+        assert jwt_fake not in raw, f"JWT leaked in {log_fmt} output"
+        assert api_key_fake not in raw, f"API key leaked in {log_fmt} output"
+        assert refresh_fake not in raw, f"Refresh token leaked in {log_fmt} output"
+        assert REDACTED in raw
+        if log_fmt is LogFormat.JSON:
+            rec = json.loads(raw.strip())
+            assert rec["token"] == REDACTED
+            assert "RuntimeError:" in rec["exception"]
+
+
+@pytest.mark.unit
+def test_production_disables_openapi_and_docs_and_error_map_sanitizes_internal_codes() -> None:
+    prod_settings = Settings(environment=AppEnvironment.PRODUCTION, debug=False)
+    prod_app = create_app(prod_settings)
+    assert prod_app.docs_url is None
+    assert prod_app.redoc_url is None
+    assert prod_app.openapi_url is None
+
+    dev_settings = Settings(environment=AppEnvironment.DEVELOPMENT)
+    dev_app = create_app(dev_settings)
+    assert dev_app.docs_url == "/docs"
+
+    with TestClient(prod_app) as client:
+        assert client.get("/docs").status_code == 404
+        assert client.get(f"{prod_settings.api_prefix}/openapi.json").status_code == 404
+
+    for code in (
+        EngineErrorCode.BACKEND_ERROR,
+        EngineErrorCode.OUT_OF_MEMORY,
+        EngineErrorCode.WORKER_UNAVAILABLE,
+        EngineErrorCode.SCHEDULER_UNAVAILABLE,
+        EngineErrorCode.REQUEST_TIMEOUT,
+        EngineErrorCode.MODEL_NOT_READY,
+    ):
+        assert code in _SAFE_ENGINE_ERROR_MESSAGES
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_metadata_cache_generation_isolated_inflight_after_invalidation() -> None:
+    """New callers arriving after invalidation MUST NOT coalesce onto stale in-flight load."""
+    cache = ImmutableMetadataCache(max_entries=8, ttl_s=60.0)
+    desc1 = _make_desc()
+    desc2 = ImmutableArtifactDescriptor(
+        **{**desc1.__dict__, "size_bytes": 256},
+    )
+    key = cache.make_key(desc1.version_id, desc1.artifact_id, desc1.sha256_digest)
+
+    first_started = asyncio.Event()
+    first_release = asyncio.Event()
+    calls = 0
+
+    async def _loader() -> ImmutableArtifactDescriptor:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            first_started.set()
+            await first_release.wait()
+            return desc1
+        return desc2
+
+    t1 = asyncio.create_task(cache.get_or_load(key, _loader))
+    await first_started.wait()
+    t_waiter = asyncio.create_task(cache.get_or_load(key, _loader))
+    await asyncio.sleep(0.01)
+
+    cache.invalidate_key(key)
+    # Caller arriving AFTER invalidation must start a fresh load (calls == 2).
+    t_after = asyncio.create_task(cache.get_or_load(key, _loader))
+    r_after = await t_after
+    assert calls == 2
+    assert r_after == (desc2, False)
+
+    first_release.set()
+    r1, r_waiter = await asyncio.gather(t1, t_waiter)
+    assert r1 == (desc1, False)
+    # Existing waiter must NOT claim cache_hit=True after mid-flight invalidation.
+    assert r_waiter == (desc1, False)
+    # Fresh entry from generation 2 remains stored in cache.
+    assert cache.get(key) == desc2
+    assert cache.metrics()["stale_writes_rejected"] == 1
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_scheduler_cleanup_on_prestart_cancel_construction_error_and_create_task_fail() -> (
+    None
+):
+    """Every accepted batch must release memory, leases, counters, and futures exactly once."""
+
+    async def _noop_exec(
+        _req: InferenceRequest,
+        _spec: ModelSpec,
+        _timeout_s: float | None,
+        *,
+        on_execution_complete=None,  # type: ignore[no-untyped-def]
+    ) -> InferenceResponse:
+        if on_execution_complete is not None:
+            on_execution_complete()
+        raise RuntimeError("executor should not be called")
+
+    cfg = BatchingConfig(
+        enabled=True,
+        max_batch_size=4,
+        preferred_batch_sizes=(4,),
+        max_queue_delay_ms=0.0,
+        max_in_flight_batches=2,
+    )
+
+    # 1. Task cancelled BEFORE _execute_batch() starts executing its first line
+    rel_a: list[str] = []
+    cb_a: list[str] = []
+    sa = DynamicBatchScheduler(
+        cfg,
+        executor=_noop_exec,
+        has_execution_hook=True,
+        memory_reserve_fn=lambda _k, _s, _ts, _tb, _bid: (True, "ok"),
+        memory_release_fn=rel_a.append,
+    )
+    sa._loop = asyncio.get_running_loop()
+    sa._started = True
+    t_a = asyncio.create_task(
+        sa.submit(
+            make_req := _make_req("r1", spec := _make_spec("a")),
+            spec,
+            on_execution_complete=lambda: cb_a.append("r1"),
+        )
+    )
+    _ = make_req
+    await asyncio.sleep(0.005)
+    sa.step_once()
+    for t in list(sa._batch_tasks):
+        t.cancel()
+    with pytest.raises(EngineError) as exc_a:
+        await asyncio.wait_for(t_a, timeout=1.0)
+    assert exc_a.value.code is EngineErrorCode.SCHEDULER_UNAVAILABLE
+    assert sa._in_flight_batches == 0
+    assert sa._outstanding_requests == 0
+    assert len(rel_a) == 1
+    assert len(cb_a) == 1
+
+    # 2. Exception raised during merged payload construction inside _execute_batch()
+    rel_b: list[str] = []
+    cb_b: list[str] = []
+    sb = DynamicBatchScheduler(
+        cfg,
+        executor=_noop_exec,
+        has_execution_hook=True,
+        memory_reserve_fn=lambda _k, _s, _ts, _tb, _bid: (True, "ok"),
+        memory_release_fn=rel_b.append,
+    )
+    sb._loop = asyncio.get_running_loop()
+    sb._started = True
+    spec_b = _make_spec("b")
+    t_b = asyncio.create_task(
+        sb.submit(_make_req("r2", spec_b), spec_b, on_execution_complete=lambda: cb_b.append("r2"))
+    )
+    await asyncio.sleep(0.005)
+    orig_sel = sb._select_next_batch
+
+    def _corrupt_select(now_ns: int):  # type: ignore[no-untyped-def]
+        b = orig_sel(now_ns)
+        if b is not None:
+            object.__setattr__(b.items[0].request.tensor, "data", "NOT_BYTES")
+        return b
+
+    sb._select_next_batch = _corrupt_select  # type: ignore[method-assign]
+    sb.step_once()
+    with pytest.raises(EngineError) as exc_b:
+        await asyncio.wait_for(t_b, timeout=1.0)
+    assert exc_b.value.code is EngineErrorCode.BACKEND_ERROR
+    assert sb._in_flight_batches == 0
+    assert sb._outstanding_requests == 0
+    assert len(rel_b) == 1
+    assert len(cb_b) == 1
+
+    # 3. loop.create_task() raises after _select_next_batch() already reserved resources
+    rel_c: list[str] = []
+    cb_c: list[str] = []
+    sc = DynamicBatchScheduler(
+        cfg,
+        executor=_noop_exec,
+        has_execution_hook=True,
+        memory_reserve_fn=lambda _k, _s, _ts, _tb, _bid: (True, "ok"),
+        memory_release_fn=rel_c.append,
+    )
+    sc._loop = asyncio.get_running_loop()
+    sc._started = True
+    spec_c = _make_spec("c")
+    t_c = asyncio.create_task(
+        sc.submit(_make_req("r3", spec_c), spec_c, on_execution_complete=lambda: cb_c.append("r3"))
+    )
+    await asyncio.sleep(0.005)
+
+    from unittest.mock import patch
+
+    def _boom_create_task(coro, **_kw):  # type: ignore[no-untyped-def]
+        coro.close()
+        raise RuntimeError("simulated task creation failure")
+
+    with (
+        patch.object(sc._loop, "create_task", side_effect=_boom_create_task),
+        pytest.raises(RuntimeError, match="simulated task creation failure"),
+    ):
+        sc.step_once()
+    with pytest.raises(EngineError) as exc_c:
+        await asyncio.wait_for(t_c, timeout=1.0)
+    assert exc_c.value.code is EngineErrorCode.SCHEDULER_UNAVAILABLE
+    assert sc._in_flight_batches == 0
+    assert sc._outstanding_requests == 0
+    assert len(rel_c) == 1
+    assert len(cb_c) == 1
+
+
+@pytest.mark.unit
+def test_cuda_workspace_generation_prevents_cross_thread_mixup_and_non_default_stream() -> None:
+    """Generation-bound reads MUST reject overwritten outputs instead of returning B to A."""
+    if load_native_module() is None:
+        pytest.skip("Optional _infergrid_cuda extension not built")
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+
+    from engine.native.preprocess import PreprocessWorkspace
+
+    ws = PreprocessWorkspace(2 * 3 * 4 * 4, allocate_pinned_host=True)
+    img_a = np.full((1, 4, 4, 3), 10, dtype=np.uint8)
+    img_b = np.full((1, 4, 4, 3), 240, dtype=np.uint8)
+    b_a = threading.Event()
+    b_b = threading.Event()
+    errors: dict[str, EngineError] = {}
+
+    def _thread_a() -> None:
+        _, ta = ws.run_fused(img_a, copy_to_host=False)
+        gen_a = ta.output_generation
+        assert gen_a >= 1
+        b_a.set()
+        assert b_b.wait(timeout=2.0)
+        with pytest.raises(EngineError, match="generation"):
+            ws.download_output(1, 4, 4, expected_generation=gen_a)
+        errors["a"] = EngineError(EngineErrorCode.INVALID_INPUT, "verified")
+
+    def _thread_b() -> None:
+        assert b_a.wait(timeout=2.0)
+        _, tb = ws.run_fused(img_b, copy_to_host=False)
+        assert tb.output_generation > 0
+        b_b.set()
+
+    ta = threading.Thread(target=_thread_a)
+    tb = threading.Thread(target=_thread_b)
+    ta.start()
+    tb.start()
+    ta.join(timeout=5.0)
+    tb.join(timeout=5.0)
+    assert "a" in errors
+
+    # Verify non-default PyTorch CUDA stream ordering + generation check
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        dst = torch.full((1, 3, 4, 4), -999.0, dtype=torch.float32, device="cuda:0")
+        _, t_ok = ws.run_fused(img_a, copy_to_host=False)
+        ws.copy_output_to_torch_tensor(
+            dst,
+            batch=1,
+            height=4,
+            width=4,
+            expected_generation=t_ok.output_generation,
+        )
+    stream.synchronize()
+    expected_r = ((10.0 / 255.0) - 0.485) / 0.229
+    assert abs(float(dst[0, 0, 0, 0].item()) - expected_r) < 1e-5
+
+    # Stale generation on D2D copy MUST also fail closed
+    ws.run_fused(img_b, copy_to_host=False)
+    with pytest.raises(EngineError, match="generation"):
+        ws.copy_output_to_torch_tensor(
+            dst,
+            batch=1,
+            height=4,
+            width=4,
+            expected_generation=t_ok.output_generation,
+        )

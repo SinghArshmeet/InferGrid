@@ -30,6 +30,7 @@ struct PreprocessTimings {
     double d2h_ms = 0.0;      // CUDA event D2H duration (0 when GPU-resident)
     double free_ms = 0.0;
     double total_ms = 0.0;
+    std::uint64_t output_generation = 0;  // monotonic workspace output token (0 = standalone)
 };
 
 /**
@@ -143,6 +144,7 @@ public:
     std::size_t capacity_elements() const noexcept;
     int device_index() const noexcept;
     bool has_pinned_host() const noexcept;
+    std::uint64_t output_generation() const;
 
     /**
      * Separate 3-kernel path on reusable device buffers (pageable or pinned H2D/D2H).
@@ -206,14 +208,26 @@ public:
 
     /**
      * Download FP32 NCHW output from d_out_f32 into caller-provided host memory.
+     * When expected_generation != 0, fails closed unless it matches the current
+     * workspace output generation (preventing cross-thread silent overwrite reads).
      */
-    void download_output(float* out_nchw, std::size_t count);
+    void download_output(
+        float* out_nchw,
+        std::size_t count,
+        std::uint64_t expected_generation = 0
+    );
 
     /**
      * Copy FP32 NCHW output device-to-device straight into another GPU buffer
      * (e.g. PyTorch CUDA tensor.data_ptr()) with zero host round-trip.
+     * When expected_generation != 0, fails closed unless it matches the current
+     * workspace output generation.
      */
-    void copy_output_to_device_ptr(std::uintptr_t dst_device_ptr, std::size_t count);
+    void copy_output_to_device_ptr(
+        std::uintptr_t dst_device_ptr,
+        std::size_t count,
+        std::uint64_t expected_generation = 0
+    );
 
 private:
     struct Impl;

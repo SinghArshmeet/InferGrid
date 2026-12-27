@@ -65,6 +65,7 @@ py::dict prep_timings_to_dict(const infergrid::PreprocessTimings& t) {
     d["d2h_ms"] = t.d2h_ms;
     d["free_ms"] = t.free_ms;
     d["total_ms"] = t.total_ms;
+    d["output_generation"] = t.output_generation;
     return d;
 }
 
@@ -463,6 +464,7 @@ PYBIND11_MODULE(_infergrid_cuda, m) {
         .def_property_readonly("capacity_elements", &infergrid::PreprocessWorkspace::capacity_elements)
         .def_property_readonly("device_index", &infergrid::PreprocessWorkspace::device_index)
         .def_property_readonly("has_pinned_host", &infergrid::PreprocessWorkspace::has_pinned_host)
+        .def_property_readonly("output_generation", &infergrid::PreprocessWorkspace::output_generation)
         .def(
             "run_separate",
             [](infergrid::PreprocessWorkspace& ws,
@@ -604,7 +606,8 @@ PYBIND11_MODULE(_infergrid_cuda, m) {
             [](infergrid::PreprocessWorkspace& ws,
                std::size_t batch,
                std::size_t height,
-               std::size_t width) {
+               std::size_t width,
+               std::uint64_t expected_generation) {
                 const std::size_t hw_check = height > 0 && width > (std::numeric_limits<std::size_t>::max() / height)
                     ? throw std::overflow_error("H*W overflow in download_output"), 0
                     : height * width;
@@ -621,23 +624,30 @@ PYBIND11_MODULE(_infergrid_cuda, m) {
                 );
                 {
                     py::gil_scoped_release release;
-                    ws.download_output(static_cast<float*>(out.mutable_data()), count);
+                    ws.download_output(
+                        static_cast<float*>(out.mutable_data()),
+                        count,
+                        expected_generation
+                    );
                 }
                 return out;
             },
             py::arg("batch"),
             py::arg("height"),
-            py::arg("width")
+            py::arg("width"),
+            py::arg("expected_generation") = 0
         )
         .def(
             "copy_output_to_device_ptr",
             [](infergrid::PreprocessWorkspace& ws,
                std::uintptr_t dst_device_ptr,
-               std::size_t count) {
+               std::size_t count,
+               std::uint64_t expected_generation) {
                 py::gil_scoped_release release;
-                ws.copy_output_to_device_ptr(dst_device_ptr, count);
+                ws.copy_output_to_device_ptr(dst_device_ptr, count, expected_generation);
             },
             py::arg("dst_device_ptr"),
-            py::arg("count")
+            py::arg("count"),
+            py::arg("expected_generation") = 0
         );
 }

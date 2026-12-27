@@ -572,6 +572,7 @@ struct PreprocessWorkspace::Impl {
     bool has_pinned = false;
     mutable std::mutex mutex;
     std::size_t last_valid_elements = 0;
+    std::uint64_t output_generation = 0;
     DeviceBuffer<std::uint8_t> d_in_u8;
     DeviceBuffer<float> d_tmp_a;
     DeviceBuffer<float> d_tmp_b;
@@ -604,7 +605,15 @@ struct PreprocessWorkspace::Impl {
         }
     }
 
-    void ensure_valid_output(std::size_t count) const {
+    void ensure_valid_output(std::size_t count, std::uint64_t expected_generation) const {
+        if (expected_generation != 0 && expected_generation != output_generation) {
+            throw std::runtime_error(
+                "Stale or mismatched preprocessing output generation: expected " +
+                std::to_string(expected_generation) + ", current " +
+                std::to_string(output_generation) +
+                ". Another call modified or invalidated this workspace."
+            );
+        }
         if (count > last_valid_elements) {
             throw std::runtime_error(
                 "No valid preprocessing output available for " + std::to_string(count) +
@@ -627,7 +636,8 @@ struct PreprocessWorkspace::Impl {
         bool sync_transfers,
         bool copy_to_host
     ) {
-        // Invalidate previous output before attempting execution so failures cannot leak stale data.
+        // Invalidate previous output and advance generation before attempting execution.
+        ++output_generation;
         last_valid_elements = 0;
         validate_preprocess_args(batch, height, width, params, block_size, device_index);
         const std::size_t count = checked_image_elements(batch, height, width);
@@ -730,6 +740,7 @@ struct PreprocessWorkspace::Impl {
         t.kernel_ms = CudaEvent::elapsed_ms(ev1, ev2);
         t.total_ms = elapsed_ms_cpu(t0, SteadyClock::now());
         last_valid_elements = count;
+        t.output_generation = output_generation;
         return t;
     }
 };
@@ -757,6 +768,14 @@ int PreprocessWorkspace::device_index() const noexcept {
 
 bool PreprocessWorkspace::has_pinned_host() const noexcept {
     return impl_ ? impl_->has_pinned : false;
+}
+
+std::uint64_t PreprocessWorkspace::output_generation() const {
+    if (!impl_) {
+        throw std::runtime_error("PreprocessWorkspace has been moved from");
+    }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->output_generation;
 }
 
 PreprocessTimings PreprocessWorkspace::run_separate(
@@ -808,6 +827,7 @@ void PreprocessWorkspace::upload_uint8(const std::uint8_t* in_nhwc, std::size_t 
         throw std::runtime_error("PreprocessWorkspace has been moved from");
     }
     std::lock_guard<std::mutex> lock(impl_->mutex);
+    ++impl_->output_generation;
     impl_->last_valid_elements = 0;
     impl_->ensure_not_exceeded(count);
     if (count == 0) {
@@ -837,6 +857,7 @@ PreprocessTimings PreprocessWorkspace::run_separate_resident(
         throw std::runtime_error("PreprocessWorkspace has been moved from");
     }
     std::lock_guard<std::mutex> lock(impl_->mutex);
+    ++impl_->output_generation;
     impl_->last_valid_elements = 0;
     validate_preprocess_args(batch, height, width, params, block_size, impl_->device_index);
     const std::size_t count = checked_image_elements(batch, height, width);
@@ -872,6 +893,7 @@ PreprocessTimings PreprocessWorkspace::run_separate_resident(
     t.kernel_ms = CudaEvent::elapsed_ms(impl_->ev1, impl_->ev2);
     t.total_ms = elapsed_ms_cpu(t0, SteadyClock::now());
     impl_->last_valid_elements = count;
+    t.output_generation = impl_->output_generation;
     return t;
 }
 
@@ -886,6 +908,7 @@ PreprocessTimings PreprocessWorkspace::run_fused_resident(
         throw std::runtime_error("PreprocessWorkspace has been moved from");
     }
     std::lock_guard<std::mutex> lock(impl_->mutex);
+    ++impl_->output_generation;
     impl_->last_valid_elements = 0;
     validate_preprocess_args(batch, height, width, params, block_size, impl_->device_index);
     const std::size_t count = checked_image_elements(batch, height, width);
@@ -912,10 +935,15 @@ PreprocessTimings PreprocessWorkspace::run_fused_resident(
     t.kernel_ms = CudaEvent::elapsed_ms(impl_->ev1, impl_->ev2);
     t.total_ms = elapsed_ms_cpu(t0, SteadyClock::now());
     impl_->last_valid_elements = count;
+    t.output_generation = impl_->output_generation;
     return t;
 }
 
-void PreprocessWorkspace::download_output(float* out_nchw, std::size_t count) {
+void PreprocessWorkspace::download_output(
+    float* out_nchw,
+    std::size_t count,
+    std::uint64_t expected_generation
+) {
     if (!impl_) {
         throw std::runtime_error("PreprocessWorkspace has been moved from");
     }
@@ -924,7 +952,7 @@ void PreprocessWorkspace::download_output(float* out_nchw, std::size_t count) {
     if (count == 0) {
         return;
     }
-    impl_->ensure_valid_output(count);
+    impl_->ensure_valid_output(count, expected_generation);
     if (out_nchw == nullptr) {
         throw std::invalid_argument("download_output received null pointer");
     }
@@ -940,7 +968,8 @@ void PreprocessWorkspace::download_output(float* out_nchw, std::size_t count) {
 
 void PreprocessWorkspace::copy_output_to_device_ptr(
     std::uintptr_t dst_device_ptr,
-    std::size_t count
+    std::size_t count,
+    std::uint64_t expected_generation
 ) {
     if (!impl_) {
         throw std::runtime_error("PreprocessWorkspace has been moved from");
@@ -950,7 +979,7 @@ void PreprocessWorkspace::copy_output_to_device_ptr(
     if (count == 0) {
         return;
     }
-    impl_->ensure_valid_output(count);
+    impl_->ensure_valid_output(count, expected_generation);
     if (dst_device_ptr == 0) {
         throw std::invalid_argument("copy_output_to_device_ptr received null device pointer");
     }

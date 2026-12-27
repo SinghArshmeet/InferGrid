@@ -121,10 +121,10 @@ def test_preprocess_wrapper_contract_without_gpu(monkeypatch: pytest.MonkeyPatch
         def run_fused_resident(self, b: int, h: int, w: int, *_args: Any) -> dict[str, Any]:
             return _raw(b, h, w)
 
-        def download_output(self, b: int, h: int, w: int) -> Any:
+        def download_output(self, b: int, h: int, w: int, _expected_gen: int = 0) -> Any:
             return np.zeros((b, 3, h, w), dtype=np.float32)
 
-        def copy_output_to_device_ptr(self, ptr: int, _count: int) -> None:
+        def copy_output_to_device_ptr(self, ptr: int, _count: int, _expected_gen: int = 0) -> None:
             if ptr == 0:
                 raise ValueError("null device ptr")
 

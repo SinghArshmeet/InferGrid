@@ -39,6 +39,7 @@ class PreprocessTimings:
     free_ms: float
     total_ms: float
     python_total_ms: float
+    output_generation: int = 0
 
     @property
     def fused_useful_bytes(self) -> int:
@@ -144,6 +145,7 @@ def _to_timings(raw: dict[str, Any], py_total_ms: float) -> PreprocessTimings:
         free_ms=float(raw["free_ms"]),
         total_ms=float(raw["total_ms"]),
         python_total_ms=float(py_total_ms),
+        output_generation=int(raw.get("output_generation", 0)),
     )
 
 
@@ -329,6 +331,10 @@ class PreprocessWorkspace:
     def has_pinned_host(self) -> bool:
         return bool(self._inner.has_pinned_host)
 
+    @property
+    def output_generation(self) -> int:
+        return int(self._inner.output_generation)
+
     def run_separate(
         self,
         images: np.ndarray[Any, Any],
@@ -434,14 +440,27 @@ class PreprocessWorkspace:
             raise _translate_native_error(exc) from exc
         return _to_timings(raw, (time.perf_counter() - t0) * 1000.0)
 
-    def download_output(self, batch: int, height: int, width: int) -> np.ndarray[Any, Any]:
+    def download_output(
+        self,
+        batch: int,
+        height: int,
+        width: int,
+        *,
+        expected_generation: int = 0,
+    ) -> np.ndarray[Any, Any]:
         try:
-            out = self._inner.download_output(batch, height, width)
+            out = self._inner.download_output(batch, height, width, expected_generation)
         except (ValueError, TypeError, RuntimeError) as exc:
             raise _translate_native_error(exc) from exc
         return np.asarray(out, dtype=np.float32)
 
-    def copy_output_to_device_ptr(self, dst_device_ptr: int, count: int) -> None:
+    def copy_output_to_device_ptr(
+        self,
+        dst_device_ptr: int,
+        count: int,
+        *,
+        expected_generation: int = 0,
+    ) -> None:
         """Low-level expert API copying into a validated CUDA device-memory pointer.
 
         Caller MUST guarantee ``dst_device_ptr`` remains alive and holds at least
@@ -449,7 +468,7 @@ class PreprocessWorkspace:
         ``copy_output_to_torch_tensor()`` for owner-aware bounds-checked copies.
         """
         try:
-            self._inner.copy_output_to_device_ptr(dst_device_ptr, count)
+            self._inner.copy_output_to_device_ptr(dst_device_ptr, count, expected_generation)
         except (ValueError, TypeError, RuntimeError) as exc:
             raise _translate_native_error(exc) from exc
 
@@ -460,12 +479,14 @@ class PreprocessWorkspace:
         batch: int,
         height: int,
         width: int,
+        expected_generation: int = 0,
     ) -> None:
         """Owner-aware, bounds-checked D2D copy straight into a PyTorch CUDA tensor.
 
         Validates CUDA storage, matching device index, float32 dtype, C-contiguity,
-        and exact ``(batch, 3, height, width)`` shape while retaining ``dst_tensor``
-        alive across the copy.
+        exact ``(batch, 3, height, width)`` shape, optional generation ownership,
+        and synchronizes PyTorch's current CUDA stream before copying on the
+        workspace stream while retaining ``dst_tensor`` alive across the copy.
         """
         expected_shape = (int(batch), 3, int(height), int(width))
         if not getattr(dst_tensor, "is_cuda", False):
@@ -488,11 +509,20 @@ class PreprocessWorkspace:
                 EngineErrorCode.INVALID_INPUT,
                 "Destination tensor must be C-contiguous.",
             )
-        dst_dev_idx = dst_tensor.get_device()
-        if int(dst_dev_idx) != self.device_index:
+        dst_dev_idx = int(dst_tensor.get_device())
+        if dst_dev_idx != self.device_index:
             raise EngineError(
                 EngineErrorCode.UNSUPPORTED_DEVICE,
                 f"Destination tensor device {dst_dev_idx} != workspace device {self.device_index}.",
             )
+        # Ensure prior pending writes/reads to dst_tensor on PyTorch's current
+        # stream (including non-default streams) complete before our D2D copy.
+        import torch
+
+        torch.cuda.current_stream(dst_dev_idx).synchronize()
         count = int(batch) * 3 * int(height) * int(width)
-        self.copy_output_to_device_ptr(int(dst_tensor.data_ptr()), count)
+        self.copy_output_to_device_ptr(
+            int(dst_tensor.data_ptr()),
+            count,
+            expected_generation=expected_generation,
+        )
