@@ -98,10 +98,14 @@ def test_backend_factory_and_abc_compliance() -> None:
     ort_backend.unload()
     assert ort_backend.health_check() is False
 
-    # Unimplemented extension points raise explicit UNSUPPORTED_BACKEND (no fake stubs).
-    with pytest.raises(EngineError) as exc_trt:
-        create_backend(BackendType.TENSORRT)
-    assert exc_trt.value.code is EngineErrorCode.UNSUPPORTED_BACKEND
+    # Native TensorRT backend is registered and ABC-compliant as of Phase 10.
+    assert BackendType.TENSORRT in supported_backends()
+    trt_backend = create_backend(BackendType.TENSORRT)
+    assert isinstance(trt_backend, InferenceBackend)
+    assert trt_backend.name == "tensorrt"
+    assert trt_backend.is_loaded is False
+    trt_backend.unload()
+    assert trt_backend.health_check() is False
 
 
 @pytest.mark.unit

@@ -635,6 +635,10 @@ async def _resolve_orm_context_fallback(
                         onnx_graph_opt_level=dep_cfg.onnx_graph_opt_level,
                         onnx_enable_io_binding=dep_cfg.onnx_enable_io_binding,
                         onnx_cudnn_conv_algo_search=dep_cfg.onnx_cudnn_conv_algo_search,
+                        trt_engine_sha256=selected_artifact.sha256_digest,
+                        trt_profile_id=dep_cfg.trt_profile_id,
+                        trt_builder_opt_level=dep_cfg.trt_builder_opt_level,
+                        trt_fp16_io=dep_cfg.trt_fp16_io,
                     )
                     expected_exec_sig = sig
                     expected_backend = selected_dep.backend
@@ -837,7 +841,11 @@ async def _dispatch_inference(
             if exc.code is EngineErrorCode.BACKEND_ERROR
             else exc.message
         )
-        raise HTTPException(status_code=http_status, detail=safe_msg) from exc
+        raise HTTPException(
+            status_code=http_status,
+            detail=safe_msg,
+            headers={"X-InferGrid-Error-Code": exc.code.value.lower()},
+        ) from exc
     finally:
         if lease is not None:
             await lease.release_caller(succeeded=succeeded)

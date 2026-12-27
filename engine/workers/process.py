@@ -470,6 +470,13 @@ class _WorkerState:
                 backend_version = str(ort.__version__)
             except Exception:  # noqa: S110
                 pass
+        elif requested_backend == "tensorrt":
+            try:
+                import tensorrt as trt
+
+                backend_version = str(trt.__version__)
+            except Exception:  # noqa: S110
+                pass
 
         try:
             import sys
@@ -479,7 +486,7 @@ class _WorkerState:
                 import torch as _torch
 
                 torch = _torch
-            if requested_backend != "onnxruntime":
+            if requested_backend not in {"onnxruntime", "tensorrt"}:
                 backend_version = str(torch.__version__)
             if (probe_cuda or torch.cuda.is_initialized()) and torch.cuda.is_available():
                 cuda_available = True
@@ -488,8 +495,8 @@ class _WorkerState:
                 free_b, total_b = torch.cuda.mem_get_info(device_index)
                 gpu_total = round(total_b / mib, 2)
                 gpu_free = round(free_b / mib, 2)
-                # Never attribute PyTorch CUDA allocator stats to ONNX Runtime.
-                if requested_backend != "onnxruntime":
+                # Never attribute PyTorch CUDA allocator stats to ORT or TensorRT.
+                if requested_backend not in {"onnxruntime", "tensorrt"}:
                     gpu_alloc = round(torch.cuda.memory_allocated(device_index) / mib, 2)
                     gpu_res = round(torch.cuda.memory_reserved(device_index) / mib, 2)
         except Exception:  # noqa: S110
@@ -551,11 +558,26 @@ class _WorkerState:
                 slot.lifecycle.transition(ModelLifecycleState.UNLOADED)
 
 
-def worker_main(conn: Connection) -> None:
+def worker_main(
+    conn: Connection,
+    *,
+    trt_manifest_signing_key: str | None = None,
+) -> None:
     """Entry point executed inside the spawned child worker process."""
     # Ignore SIGINT in worker so parent coordinates graceful shutdown cleanly.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     logging.basicConfig(level=logging.INFO)
+    if trt_manifest_signing_key is not None:
+        import os
+
+        from engine.tensorrt.contracts import (
+            MANIFEST_SIGNING_KEY_ENV,
+            resolve_manifest_signing_key,
+        )
+
+        os.environ[MANIFEST_SIGNING_KEY_ENV] = resolve_manifest_signing_key(
+            trt_manifest_signing_key
+        )
     state = _WorkerState()
 
     try:

@@ -272,15 +272,28 @@ def format_execution_config_signature(
     onnx_graph_opt_level: str = "all",
     onnx_enable_io_binding: bool = False,
     onnx_cudnn_conv_algo_search: str = "EXHAUSTIVE",
+    trt_engine_sha256: str | None = None,
+    trt_profile_id: str | None = None,
+    trt_builder_opt_level: int = 3,
+    trt_fp16_io: bool = False,
 ) -> str:
     """Build deterministic validation-evidence signature binding output-affecting settings.
 
     Preserves ``input_signature`` unchanged for PyTorch so existing PyTorch
     validation evidence remains 100% valid. For ONNX Runtime, appends canonical
     execution-configuration keys so DEFAULT passing evidence can never authorize
-    EXHAUSTIVE/HEURISTIC runs (and legacy ORT evidence lacking config identity
-    fails closed).
+    EXHAUSTIVE/HEURISTIC runs. For TensorRT, binds the exact engine digest,
+    optimization profile, TF32, builder opt level, and FP16 I/O mode so evidence
+    from one compiled engine can never authorize a different engine/profile.
     """
+    if backend == "tensorrt":
+        eng_tag = trt_engine_sha256.strip().lower()[:16] if trt_engine_sha256 else "none"
+        prof_tag = trt_profile_id.strip() if trt_profile_id else "none"
+        return (
+            f"{input_signature}|tf32={int(bool(allow_tf32))}"
+            f"|opt={int(trt_builder_opt_level)}|prof={prof_tag}"
+            f"|fp16io={int(bool(trt_fp16_io))}|eng={eng_tag}"
+        )
     if backend != "onnxruntime":
         return input_signature
     base = f"{input_signature}|tf32={int(bool(allow_tf32))}|opt={onnx_graph_opt_level}"

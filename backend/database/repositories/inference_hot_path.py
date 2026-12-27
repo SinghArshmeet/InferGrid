@@ -1025,6 +1025,10 @@ def build_validation_snapshot_from_entries(
         onnx_graph_opt_level=dep_cfg.onnx_graph_opt_level,
         onnx_enable_io_binding=dep_cfg.onnx_enable_io_binding,
         onnx_cudnn_conv_algo_search=dep_cfg.onnx_cudnn_conv_algo_search,
+        trt_engine_sha256=descriptor.sha256_digest,
+        trt_profile_id=dep_cfg.trt_profile_id,
+        trt_builder_opt_level=dep_cfg.trt_builder_opt_level,
+        trt_fp16_io=dep_cfg.trt_fp16_io,
     )
 
     passed: set[int] = set()
@@ -1091,6 +1095,10 @@ async def fetch_exact_validation_snapshot_core(
         onnx_graph_opt_level=dep_cfg.onnx_graph_opt_level,
         onnx_enable_io_binding=dep_cfg.onnx_enable_io_binding,
         onnx_cudnn_conv_algo_search=dep_cfg.onnx_cudnn_conv_algo_search,
+        trt_engine_sha256=descriptor.sha256_digest,
+        trt_profile_id=dep_cfg.trt_profile_id,
+        trt_builder_opt_level=dep_cfg.trt_builder_opt_level,
+        trt_fp16_io=dep_cfg.trt_fp16_io,
     )
 
     passed: set[int] = set()

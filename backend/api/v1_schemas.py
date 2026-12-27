@@ -255,6 +255,15 @@ class DeploymentCreateRequest(BaseModel):
     require_memory_telemetry: bool = True
     unload_previous_on_activate: bool = True
     max_retries: int = Field(default=3, ge=0, le=20)
+    allow_tf32: bool = False
+    onnx_graph_opt_level: Literal["disabled", "basic", "extended", "all"] = "all"
+    onnx_enable_io_binding: bool = False
+    onnx_cudnn_conv_algo_search: Literal["EXHAUSTIVE", "HEURISTIC", "DEFAULT"] = "EXHAUSTIVE"
+    trt_source_onnx_sha256: str | None = Field(default=None, min_length=64, max_length=64)
+    trt_profile_id: str | None = Field(default=None, max_length=32)
+    trt_builder_opt_level: int = Field(default=3, ge=0, le=5)
+    trt_workspace_limit_bytes: int | None = Field(default=None, gt=0)
+    trt_fp16_io: bool = False
 
 
 class DeploymentActivateRequest(BaseModel):

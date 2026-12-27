@@ -31,12 +31,14 @@ from backend.registry.service import ModelRegistryService
 from backend.storage.base import ArtifactStore
 
 _EXECUTABLE_FORMATS: frozenset[ArtifactFormat] = frozenset(
-    {ArtifactFormat.PYTORCH_STATE_DICT, ArtifactFormat.ONNX}
+    {ArtifactFormat.PYTORCH_STATE_DICT, ArtifactFormat.ONNX, ArtifactFormat.TENSORRT_ENGINE}
 )
 
 
 def backend_for_artifact_format(artifact_format: ArtifactFormat) -> BackendType:
     """Map a registered artifact format to its execution backend type."""
+    if artifact_format is ArtifactFormat.TENSORRT_ENGINE:
+        return BackendType.TENSORRT
     if artifact_format is ArtifactFormat.ONNX:
         return BackendType.ONNXRUNTIME
     if artifact_format is ArtifactFormat.PYTORCH_STATE_DICT:
@@ -220,6 +222,11 @@ async def resolve_verified_model_spec(
     onnx_graph_opt_level: str = "all",
     onnx_enable_io_binding: bool = False,
     onnx_cudnn_conv_algo_search: str = "EXHAUSTIVE",
+    trt_source_onnx_sha256: str | None = None,
+    trt_profile_id: str | None = None,
+    trt_builder_opt_level: int = 3,
+    trt_workspace_limit_bytes: int | None = None,
+    trt_fp16_io: bool = False,
 ) -> tuple[ModelSpec, ArtifactRecord]:
     """Deterministically resolve, verify, and translate a registered artifact into ``ModelSpec``.
 
@@ -273,6 +280,10 @@ async def resolve_verified_model_spec(
             onnx_graph_opt_level=onnx_graph_opt_level,
             onnx_enable_io_binding=onnx_enable_io_binding,
             onnx_cudnn_conv_algo_search=onnx_cudnn_conv_algo_search,
+            trt_engine_sha256=artifact.sha256_digest,
+            trt_profile_id=trt_profile_id,
+            trt_builder_opt_level=trt_builder_opt_level,
+            trt_fp16_io=trt_fp16_io,
         )
         evidence = match_validation_evidence(
             ev_list,
@@ -320,6 +331,11 @@ async def resolve_verified_model_spec(
         onnx_graph_opt_level=onnx_graph_opt_level,
         onnx_enable_io_binding=onnx_enable_io_binding,
         onnx_cudnn_conv_algo_search=onnx_cudnn_conv_algo_search,
+        trt_source_onnx_sha256=trt_source_onnx_sha256,
+        trt_profile_id=trt_profile_id,
+        trt_builder_opt_level=trt_builder_opt_level,
+        trt_workspace_limit_bytes=trt_workspace_limit_bytes,
+        trt_fp16_io=trt_fp16_io,
     )
     if snapshot is not None:
         spec = replace(spec, validation_snapshot=snapshot)

@@ -133,6 +133,9 @@ class BatchCompatibilityKey:
     output_name: str
     output_dtype: TensorDType
     output_non_batch_shape: tuple[int, ...]
+    trt_profile_id: str | None = None
+    trt_builder_opt_level: int = 3
+    trt_fp16_io: bool = False
 
     @classmethod
     def from_spec_and_request(
@@ -170,6 +173,9 @@ class BatchCompatibilityKey:
             output_name=spec.output_spec.name,
             output_dtype=spec.output_spec.dtype,
             output_non_batch_shape=spec.output_spec.shape[1:],
+            trt_profile_id=cfg.trt_profile_id,
+            trt_builder_opt_level=cfg.trt_builder_opt_level,
+            trt_fp16_io=cfg.trt_fp16_io,
         )
 
 

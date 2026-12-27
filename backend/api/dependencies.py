@@ -90,8 +90,13 @@ def get_artifact_store(request: Request) -> LocalArtifactStore:
 def get_registry_service(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     store: Annotated[LocalArtifactStore, Depends(get_artifact_store)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
 ) -> ModelRegistryService:
-    return ModelRegistryService(SqlAlchemyRegistryRepository(session), store)
+    return ModelRegistryService(
+        SqlAlchemyRegistryRepository(session),
+        store,
+        trt_manifest_signing_key=settings.trt_manifest_signing_key,
+    )
 
 
 def get_inference_gateway(request: Request) -> InferenceGatewayService:

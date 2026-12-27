@@ -231,6 +231,11 @@ def model_spec_to_dict(spec: ModelSpec) -> dict[str, Any]:
             "onnx_graph_opt_level": cfg.onnx_graph_opt_level,
             "onnx_enable_io_binding": cfg.onnx_enable_io_binding,
             "onnx_cudnn_conv_algo_search": cfg.onnx_cudnn_conv_algo_search,
+            "trt_source_onnx_sha256": cfg.trt_source_onnx_sha256,
+            "trt_profile_id": cfg.trt_profile_id,
+            "trt_builder_opt_level": cfg.trt_builder_opt_level,
+            "trt_workspace_limit_bytes": cfg.trt_workspace_limit_bytes,
+            "trt_fp16_io": cfg.trt_fp16_io,
         },
     }
     if spec.validation_snapshot is not None:
@@ -275,6 +280,21 @@ def model_spec_from_dict(data: dict[str, Any]) -> ModelSpec:
             onnx_graph_opt_level=str(cfg.get("onnx_graph_opt_level", "all")),
             onnx_enable_io_binding=bool(cfg.get("onnx_enable_io_binding", False)),
             onnx_cudnn_conv_algo_search=str(cfg.get("onnx_cudnn_conv_algo_search", "EXHAUSTIVE")),
+            trt_source_onnx_sha256=(
+                str(cfg["trt_source_onnx_sha256"])
+                if cfg.get("trt_source_onnx_sha256") is not None
+                else None
+            ),
+            trt_profile_id=(
+                str(cfg["trt_profile_id"]) if cfg.get("trt_profile_id") is not None else None
+            ),
+            trt_builder_opt_level=int(cfg.get("trt_builder_opt_level", 3)),
+            trt_workspace_limit_bytes=(
+                int(cfg["trt_workspace_limit_bytes"])
+                if cfg.get("trt_workspace_limit_bytes") is not None
+                else None
+            ),
+            trt_fp16_io=bool(cfg.get("trt_fp16_io", False)),
         ),
         validation_snapshot=validation_snapshot_from_dict(data.get("validation_snapshot")),
     )

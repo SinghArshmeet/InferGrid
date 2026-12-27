@@ -284,6 +284,9 @@ class ONNXRuntimeBackend(InferenceBackend):
         so = ort.SessionOptions()
         so.graph_optimization_level = getattr(ort.GraphOptimizationLevel, opt_name)
         so.enable_profiling = self._enable_profiling
+        # Suppress per-batch WARNING floods (e.g. cuDNN fallback UpdateState spam under DEFAULT)
+        # while preserving all ERROR/FATAL diagnostics.
+        so.log_severity_level = 3
         if cfg.cpu_threads is not None:
             so.intra_op_num_threads = cfg.cpu_threads
             so.inter_op_num_threads = 1

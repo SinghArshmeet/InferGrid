@@ -147,6 +147,72 @@ class RegistryRepositoryProtocol(Protocol):
     ) -> RegistryEventRecord: ...
 
 
+def _fsync_dir(directory: Path) -> None:
+    """Fsync a directory fd so newly linked immutable sidecars are crash-durable."""
+    import os
+
+    dir_fd = os.open(str(directory), os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _verify_existing_trt_manifest(dest_manifest: Path, manifest_bytes: bytes) -> None:
+    """Verify an existing sidecar is a regular file with byte-identical metadata."""
+    import hmac
+
+    from engine.tensorrt.contracts import read_regular_file_bytes_no_follow
+
+    existing = read_regular_file_bytes_no_follow(
+        dest_manifest, max_bytes=1024 * 1024, label="existing TensorRT manifest sidecar"
+    )
+    if not hmac.compare_digest(existing, manifest_bytes):
+        raise RegistryError(
+            RegistryErrorCode.ARTIFACT_CORRUPT,
+            "Refusing to overwrite existing immutable TensorRT manifest sidecar "
+            "with different metadata.",
+        )
+
+
+def _write_trt_manifest_sidecar(engine_blob_path: Path, manifest_bytes: bytes) -> None:
+    """Atomically publish the verified TensorRT manifest sidecar without overwrite.
+
+    Uses ``os.link()`` onto ``dest_manifest`` so concurrent writers (threads or
+    independent processes) cannot replace an existing manifest even when both
+    observe it missing before writing. ``os.link()`` also refuses to follow or
+    replace a symlink at ``dest_manifest``.
+    """
+    import contextlib
+    import os
+    import tempfile
+
+    from engine.tensorrt.contracts import manifest_path_for
+
+    dest_manifest = manifest_path_for(engine_blob_path)
+    if dest_manifest.exists() or dest_manifest.is_symlink():
+        _verify_existing_trt_manifest(dest_manifest, manifest_bytes)
+        return
+
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".trt-manifest-", suffix=".tmp", dir=str(dest_manifest.parent)
+    )
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(manifest_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.link(tmp_name, dest_manifest)
+        except FileExistsError:
+            _verify_existing_trt_manifest(dest_manifest, manifest_bytes)
+            return
+        _fsync_dir(dest_manifest.parent)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+
+
 class ModelRegistryService:
     """High-level registry operations coordinating DB persistence and artifact storage."""
 
@@ -154,9 +220,12 @@ class ModelRegistryService:
         self,
         repo: RegistryRepositoryProtocol,
         artifact_store: ArtifactStore,
+        *,
+        trt_manifest_signing_key: str | None = None,
     ) -> None:
         self._repo = repo
         self._store = artifact_store
+        self._trt_manifest_signing_key = trt_manifest_signing_key
 
     async def register_model(
         self,
@@ -345,7 +414,43 @@ class ModelRegistryService:
                 f"Cannot attach artifacts to immutable version in state '{version.status.value}'.",
             )
 
-        stored = self._store.put(source_path, expected_sha256=expected_sha256)
+        manifest_bytes: bytes | None = None
+        verified_trt_engine_bytes: bytes | None = None
+        if artifact_format is ArtifactFormat.TENSORRT_ENGINE:
+            from engine.tensorrt.contracts import TensorRTEngineManifest, manifest_path_for
+
+            src_manifest_path = manifest_path_for(source_path)
+            trt_manifest = TensorRTEngineManifest.from_json_file(src_manifest_path)
+            verified_trt_engine_bytes = trt_manifest.verify_before_deserialize(
+                source_path,
+                signing_key=self._trt_manifest_signing_key,
+                require_signature=True,
+                expected_engine_sha256=expected_sha256,
+            )
+            manifest_bytes = trt_manifest.to_json().encode("utf-8")
+
+        if verified_trt_engine_bytes is not None:
+            # Stage the EXACT verified bytes into storage — never re-read caller source_path!
+            import contextlib
+            import hashlib
+            import os
+            import tempfile
+
+            expected_verified_sha = hashlib.sha256(verified_trt_engine_bytes).hexdigest()
+            fd, staged_name = tempfile.mkstemp(prefix=".trt-verified-", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(verified_trt_engine_bytes)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                stored = self._store.put(Path(staged_name), expected_sha256=expected_verified_sha)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.unlink(staged_name)
+        else:
+            stored = self._store.put(source_path, expected_sha256=expected_sha256)
+        if manifest_bytes is not None:
+            _write_trt_manifest_sidecar(self._store.get(stored.storage_key), manifest_bytes)
         artifact = await self._repo.create_artifact(
             model_version_id=version_id,
             artifact_format=artifact_format,

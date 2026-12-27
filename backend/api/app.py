@@ -151,7 +151,11 @@ def _build_lifespan(
                     profile_store_max_entries=settings.memory_profile_store_max_entries,
                     max_oom_retries=settings.memory_max_oom_retries,
                 )
-                rt = RuntimeManager(batching_config=batch_cfg, memory_config=mem_cfg)
+                rt = RuntimeManager(
+                    batching_config=batch_cfg,
+                    memory_config=mem_cfg,
+                    trt_manifest_signing_key=settings.trt_manifest_signing_key,
+                )
                 rt.start()
                 owned_runtime = rt
                 app.state.inference_gateway = InferenceGatewayService(rt)

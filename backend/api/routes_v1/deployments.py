@@ -154,6 +154,15 @@ async def create_deployment(
         require_memory_telemetry=payload.require_memory_telemetry,
         unload_previous_on_activate=payload.unload_previous_on_activate,
         max_retries=payload.max_retries,
+        allow_tf32=payload.allow_tf32,
+        onnx_graph_opt_level=payload.onnx_graph_opt_level,
+        onnx_enable_io_binding=payload.onnx_enable_io_binding,
+        onnx_cudnn_conv_algo_search=payload.onnx_cudnn_conv_algo_search,
+        trt_source_onnx_sha256=payload.trt_source_onnx_sha256,
+        trt_profile_id=payload.trt_profile_id,
+        trt_builder_opt_level=payload.trt_builder_opt_level,
+        trt_workspace_limit_bytes=payload.trt_workspace_limit_bytes,
+        trt_fp16_io=payload.trt_fp16_io,
     )
     try:
         dep, op, created = await svc.create_and_schedule_deployment(

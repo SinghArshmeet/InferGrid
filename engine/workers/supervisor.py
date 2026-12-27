@@ -24,9 +24,15 @@ class WorkerSupervisor:
         *,
         max_queue_size: int = 32,
         startup_timeout_s: float = 15.0,
+        trt_manifest_signing_key: str | None = None,
     ) -> None:
         self._max_queue_size = max_queue_size
         self._startup_timeout_s = startup_timeout_s
+        if trt_manifest_signing_key is not None:
+            from engine.tensorrt.contracts import resolve_manifest_signing_key
+
+            trt_manifest_signing_key = resolve_manifest_signing_key(trt_manifest_signing_key)
+        self._trt_manifest_signing_key = trt_manifest_signing_key
         self._ctx = mp.get_context("spawn")
         self._process: BaseProcess | None = None
         self._client: WorkerClient | None = None
@@ -66,6 +72,7 @@ class WorkerSupervisor:
         proc = self._ctx.Process(
             target=worker_main,
             args=(child_conn,),
+            kwargs={"trt_manifest_signing_key": self._trt_manifest_signing_key},
             name="infergrid-worker",
             daemon=False,
         )
