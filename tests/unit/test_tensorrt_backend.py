@@ -9,6 +9,8 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+
+pytest.importorskip("numpy")
 from backend.registry.contracts import ArtifactFormat
 from backend.services.registry_adapter import backend_for_artifact_format
 from engine.backends.factory import create_backend, supported_backends

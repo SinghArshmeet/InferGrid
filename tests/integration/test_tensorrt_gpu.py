@@ -7,12 +7,13 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
-import numpy as np
 import pytest
-from engine.backends.onnxruntime import ONNXRuntimeBackend
-from engine.backends.pytorch import PyTorchBackend
-from engine.backends.tensorrt import TensorRTBackend
-from engine.contracts.configuration import (
+
+np = pytest.importorskip("numpy")
+from engine.backends.onnxruntime import ONNXRuntimeBackend  # noqa: E402
+from engine.backends.pytorch import PyTorchBackend  # noqa: E402
+from engine.backends.tensorrt import TensorRTBackend  # noqa: E402
+from engine.contracts.configuration import (  # noqa: E402
     BackendConfig,
     BackendType,
     DeviceKind,
@@ -24,9 +25,9 @@ from engine.contracts.configuration import (
     TensorDType,
     TensorSpec,
 )
-from engine.contracts.requests import TensorPayload
-from engine.runtime.exceptions import EngineError, EngineErrorCode
-from engine.tensorrt.contracts import TensorRTEngineManifest, manifest_path_for
+from engine.contracts.requests import TensorPayload  # noqa: E402
+from engine.runtime.exceptions import EngineError, EngineErrorCode  # noqa: E402
+from engine.tensorrt.contracts import TensorRTEngineManifest, manifest_path_for  # noqa: E402
 
 _BUILDS_JSON = Path("benchmarks/results/phase-10/engine_builds.json")
 

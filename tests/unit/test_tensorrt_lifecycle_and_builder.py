@@ -18,10 +18,11 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
-import numpy as np
 import pytest
-from engine.backends.tensorrt import TensorRTBackend
-from engine.contracts.configuration import (
+
+np = pytest.importorskip("numpy")
+from engine.backends.tensorrt import TensorRTBackend  # noqa: E402
+from engine.contracts.configuration import (  # noqa: E402
     BackendConfig,
     BackendType,
     DeviceKind,
@@ -33,11 +34,11 @@ from engine.contracts.configuration import (
     TensorDType,
     TensorSpec,
 )
-from engine.contracts.requests import TensorPayload
-from engine.runtime.exceptions import EngineError, EngineErrorCode
-from engine.tensorrt import builder as trt_builder
-from engine.tensorrt.cache import TensorRTEngineCache
-from engine.tensorrt.contracts import (
+from engine.contracts.requests import TensorPayload  # noqa: E402
+from engine.runtime.exceptions import EngineError, EngineErrorCode  # noqa: E402
+from engine.tensorrt import builder as trt_builder  # noqa: E402
+from engine.tensorrt.cache import TensorRTEngineCache  # noqa: E402
+from engine.tensorrt.contracts import (  # noqa: E402
     MANIFEST_SCHEMA_VERSION,
     TRUSTED_BUILDER_ID,
     TensorRTBuildConfig,
