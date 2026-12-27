@@ -31,6 +31,19 @@ _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
 )
 
 _BEARER_PATTERN = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*")
+_DSN_CRED_PATTERN = re.compile(
+    r"(?i)((?:postgres(?:ql)?(?:\+\w+)?|rediss?)://[^:/@\s]*:)([^@\s]+)(@)"
+)
+_JWT_PATTERN = re.compile(
+    r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b"
+)
+_INFERGRID_CREDENTIAL_PATTERN = re.compile(
+    r"\b(?:ig_(?:live|test)_[A-Za-z0-9_\-]{8,}|igr_[A-Za-z0-9_\-]{16,})\b"
+)
+_INLINE_SECRET_PATTERN = re.compile(
+    r"(?i)(\b(?:password|passwd|secret|api_key|apikey|access_token|refresh_token|"
+    r"signing_key|private_key)\s*[=:]\s*)([\"']?)([^\s,\"';&}\)]+)\2"
+)
 
 _request_id_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "infergrid_request_id",
@@ -58,9 +71,18 @@ def _is_sensitive_key(key: str) -> bool:
     return any(token in normalized for token in _SENSITIVE_KEY_TOKENS)
 
 
+def _redact_string(text: str) -> str:
+    redacted = _BEARER_PATTERN.sub(f"Bearer {REDACTED}", text)
+    redacted = _DSN_CRED_PATTERN.sub(rf"\g<1>{REDACTED}\g<3>", redacted)
+    redacted = _JWT_PATTERN.sub(REDACTED, redacted)
+    redacted = _INFERGRID_CREDENTIAL_PATTERN.sub(REDACTED, redacted)
+    redacted = _INLINE_SECRET_PATTERN.sub(rf"\g<1>\g<2>{REDACTED}\g<2>", redacted)
+    return redacted
+
+
 def _redact_value(value: Any) -> Any:
     if isinstance(value, str):
-        return _BEARER_PATTERN.sub(f"Bearer {REDACTED}", value)
+        return _redact_string(value)
     if isinstance(value, Mapping):
         return {
             k: REDACTED if isinstance(k, str) and _is_sensitive_key(k) else _redact_value(v)
@@ -105,9 +127,9 @@ def build_shared_processors() -> list[structlog.types.Processor]:
         structlog.stdlib.add_log_level,
         structlog.stdlib.add_logger_name,
         structlog.processors.TimeStamper(fmt="iso", utc=True),
-        _redact_sensitive_data,
         structlog.processors.StackInfoRenderer(),
         structlog.processors.format_exc_info,
+        _redact_sensitive_data,
     ]
 
 

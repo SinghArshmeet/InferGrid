@@ -126,6 +126,16 @@ _ENGINE_ERROR_HTTP_MAP: dict[EngineErrorCode, int] = {
 }
 
 
+_SAFE_ENGINE_ERROR_MESSAGES: dict[EngineErrorCode, str] = {
+    EngineErrorCode.BACKEND_ERROR: "Inference execution failed.",
+    EngineErrorCode.OUT_OF_MEMORY: "Insufficient GPU memory to execute inference request.",
+    EngineErrorCode.WORKER_UNAVAILABLE: "Inference worker is temporarily unavailable.",
+    EngineErrorCode.SCHEDULER_UNAVAILABLE: "Inference scheduler is temporarily unavailable.",
+    EngineErrorCode.REQUEST_TIMEOUT: "Inference request timed out.",
+    EngineErrorCode.MODEL_NOT_READY: "Model is not currently ready to serve inference.",
+}
+
+
 @dataclass(frozen=True)
 class _ResolvedAdmissionContext:
     model_normalized_name: str
@@ -836,11 +846,7 @@ async def _dispatch_inference(
         }:
             submitted_to_runtime = False
         http_status = _ENGINE_ERROR_HTTP_MAP.get(exc.code, status.HTTP_500_INTERNAL_SERVER_ERROR)
-        safe_msg = (
-            "Inference execution failed."
-            if exc.code is EngineErrorCode.BACKEND_ERROR
-            else exc.message
-        )
+        safe_msg = _SAFE_ENGINE_ERROR_MESSAGES.get(exc.code, exc.message)
         raise HTTPException(
             status_code=http_status,
             detail=safe_msg,
