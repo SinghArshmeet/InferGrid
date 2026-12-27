@@ -558,11 +558,26 @@ class _WorkerState:
                 slot.lifecycle.transition(ModelLifecycleState.UNLOADED)
 
 
-def worker_main(conn: Connection) -> None:
+def worker_main(
+    conn: Connection,
+    *,
+    trt_manifest_signing_key: str | None = None,
+) -> None:
     """Entry point executed inside the spawned child worker process."""
     # Ignore SIGINT in worker so parent coordinates graceful shutdown cleanly.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     logging.basicConfig(level=logging.INFO)
+    if trt_manifest_signing_key is not None:
+        import os
+
+        from engine.tensorrt.contracts import (
+            MANIFEST_SIGNING_KEY_ENV,
+            resolve_manifest_signing_key,
+        )
+
+        os.environ[MANIFEST_SIGNING_KEY_ENV] = resolve_manifest_signing_key(
+            trt_manifest_signing_key
+        )
     state = _WorkerState()
 
     try:

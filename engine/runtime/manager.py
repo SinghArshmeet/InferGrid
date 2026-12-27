@@ -85,10 +85,12 @@ class RuntimeManager:
         load_reserved_bytes_provider: Callable[[], int] | None = None,
         clock_ns: Callable[[], int] | None = None,
         refresh_min_interval_ms: float = 250.0,
+        trt_manifest_signing_key: str | None = None,
     ) -> None:
         self._supervisor = WorkerSupervisor(
             max_queue_size=max_queue_size,
             startup_timeout_s=startup_timeout_s,
+            trt_manifest_signing_key=trt_manifest_signing_key,
         )
         self._default_timeout_s = default_timeout_s
         self._counters = RuntimeCounters()

@@ -147,27 +147,53 @@ class RegistryRepositoryProtocol(Protocol):
     ) -> RegistryEventRecord: ...
 
 
-def _write_trt_manifest_sidecar(engine_blob_path: Path, manifest_bytes: bytes) -> None:
-    """Atomically write the verified TensorRT manifest sidecar (refusing replacement)."""
-    import contextlib
+def _fsync_dir(directory: Path) -> None:
+    """Fsync a directory fd so newly linked immutable sidecars are crash-durable."""
+    import os
+
+    dir_fd = os.open(str(directory), os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _verify_existing_trt_manifest(dest_manifest: Path, manifest_bytes: bytes) -> None:
+    """Verify an existing sidecar is a regular file with byte-identical metadata."""
     import hmac
+
+    from engine.tensorrt.contracts import read_regular_file_bytes_no_follow
+
+    existing = read_regular_file_bytes_no_follow(
+        dest_manifest, max_bytes=1024 * 1024, label="existing TensorRT manifest sidecar"
+    )
+    if not hmac.compare_digest(existing, manifest_bytes):
+        raise RegistryError(
+            RegistryErrorCode.ARTIFACT_CORRUPT,
+            "Refusing to overwrite existing immutable TensorRT manifest sidecar "
+            "with different metadata.",
+        )
+
+
+def _write_trt_manifest_sidecar(engine_blob_path: Path, manifest_bytes: bytes) -> None:
+    """Atomically publish the verified TensorRT manifest sidecar without overwrite.
+
+    Uses ``os.link()`` onto ``dest_manifest`` so concurrent writers (threads or
+    independent processes) cannot replace an existing manifest even when both
+    observe it missing before writing. ``os.link()`` also refuses to follow or
+    replace a symlink at ``dest_manifest``.
+    """
+    import contextlib
     import os
     import tempfile
 
-    from engine.tensorrt.contracts import manifest_path_for, read_regular_file_bytes_no_follow
+    from engine.tensorrt.contracts import manifest_path_for
 
     dest_manifest = manifest_path_for(engine_blob_path)
     if dest_manifest.exists() or dest_manifest.is_symlink():
-        existing = read_regular_file_bytes_no_follow(
-            dest_manifest, max_bytes=1024 * 1024, label="existing TensorRT manifest sidecar"
-        )
-        if not hmac.compare_digest(existing, manifest_bytes):
-            raise RegistryError(
-                RegistryErrorCode.ARTIFACT_CORRUPT,
-                "Refusing to overwrite existing immutable TensorRT manifest sidecar "
-                "with different metadata.",
-            )
+        _verify_existing_trt_manifest(dest_manifest, manifest_bytes)
         return
+
     fd, tmp_name = tempfile.mkstemp(
         prefix=".trt-manifest-", suffix=".tmp", dir=str(dest_manifest.parent)
     )
@@ -176,11 +202,15 @@ def _write_trt_manifest_sidecar(engine_blob_path: Path, manifest_bytes: bytes) -
             fh.write(manifest_bytes)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_name, dest_manifest)
-    except BaseException:
+        try:
+            os.link(tmp_name, dest_manifest)
+        except FileExistsError:
+            _verify_existing_trt_manifest(dest_manifest, manifest_bytes)
+            return
+        _fsync_dir(dest_manifest.parent)
+    finally:
         with contextlib.suppress(OSError):
             os.unlink(tmp_name)
-        raise
 
 
 class ModelRegistryService:
@@ -190,9 +220,12 @@ class ModelRegistryService:
         self,
         repo: RegistryRepositoryProtocol,
         artifact_store: ArtifactStore,
+        *,
+        trt_manifest_signing_key: str | None = None,
     ) -> None:
         self._repo = repo
         self._store = artifact_store
+        self._trt_manifest_signing_key = trt_manifest_signing_key
 
     async def register_model(
         self,
@@ -390,6 +423,7 @@ class ModelRegistryService:
             trt_manifest = TensorRTEngineManifest.from_json_file(src_manifest_path)
             verified_trt_engine_bytes = trt_manifest.verify_before_deserialize(
                 source_path,
+                signing_key=self._trt_manifest_signing_key,
                 require_signature=True,
                 expected_engine_sha256=expected_sha256,
             )

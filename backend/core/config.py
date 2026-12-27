@@ -266,6 +266,19 @@ class Settings(BaseSettings):
             return stripped or None
         return value
 
+    @field_validator("trt_manifest_signing_key")
+    @classmethod
+    def _normalize_trt_signing_key(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if len(stripped) < 32:
+            raise ValueError(
+                "trt_manifest_signing_key must be at least 32 non-whitespace characters "
+                "long when configured"
+            )
+        return stripped
+
     @model_validator(mode="after")
     def _validate_cross_field_rules(self) -> Settings:
         if self.environment is AppEnvironment.PRODUCTION and self.debug:
@@ -274,7 +287,8 @@ class Settings(BaseSettings):
             raise ValueError("jwt_secret must be at least 32 characters long when configured")
         if self.trt_manifest_signing_key is not None and len(self.trt_manifest_signing_key) < 32:
             raise ValueError(
-                "trt_manifest_signing_key must be at least 32 characters long when configured"
+                "trt_manifest_signing_key must be at least 32 non-whitespace characters "
+                "long when configured"
             )
         if "*" in self.cors_allowed_origins:
             raise ValueError("wildcard '*' is disallowed in cors_allowed_origins")
