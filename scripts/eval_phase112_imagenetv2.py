@@ -41,6 +41,9 @@ def _load_deterministic_samples(num_samples: int) -> list[tuple[Path, int]]:
     # Even stride across all 1,000 classes for balanced deterministic sampling.
     step = max(1, len(samples) // num_samples)
     picked = samples[::step][:num_samples]
+    ids = [str(s["sample_id"]) for s in picked]
+    if len(set(ids)) != len(ids):
+        raise ValueError("Duplicate sample IDs detected in ImageNetV2 selection")
     return [(extracted / s["relative_path"], int(s["label"])) for s in picked]
 
 
@@ -49,6 +52,7 @@ def _run_model(
     samples: list[tuple[Path, int]],
     *,
     batch_size: int,
+    fused_first: bool = False,
 ) -> dict[str, Any]:
     import torch
     import torchvision.models as tv_models
@@ -136,42 +140,53 @@ def _run_model(
             base_geom_ms += geom_ms
             fused_geom_ms += geom_ms
 
-            # --- Path A: Existing CPU preprocessing + FP32 H2D + inference ---
-            tp0 = time.perf_counter()
-            batch_cpu = torch.stack([baseline_tail(im) for im in cropped])
-            tp1 = time.perf_counter()
-            base_prep_ms += (tp1 - tp0) * 1000.0
+            # --- Ordered paired execution (alternating baseline-first vs fused-first) ---
+            def _do_base(_cropped: list[Any] = cropped) -> tuple[Any, Any]:
+                nonlocal base_prep_ms, base_h2d_ms, base_infer_ms
+                tp0 = time.perf_counter()
+                batch_cpu = torch.stack([baseline_tail(im) for im in _cropped])
+                tp1 = time.perf_counter()
+                base_prep_ms += (tp1 - tp0) * 1000.0
+                ev0.record()
+                xb = batch_cpu.to(device="cuda", non_blocking=False)
+                ev1.record()
+                lb = model(xb)
+                ev2.record()
+                torch.cuda.synchronize()
+                base_h2d_ms += float(ev0.elapsed_time(ev1))
+                base_infer_ms += float(ev1.elapsed_time(ev2))
+                return xb, lb
 
-            ev0.record()
-            x_base = batch_cpu.to(device="cuda", non_blocking=False)
-            ev1.record()
-            logits_base = model(x_base)
-            ev2.record()
-            torch.cuda.synchronize()
-            base_h2d_ms += float(ev0.elapsed_time(ev1))
-            base_infer_ms += float(ev1.elapsed_time(ev2))
+            def _do_fused(_cropped: list[Any] = cropped, _bs: int = bs) -> tuple[Any, Any]:
+                nonlocal fused_prep_ms, fused_stage_ms, fused_h2d_ms
+                nonlocal fused_kern_ms, fused_d2d_ms, fused_infer_ms
+                tf0 = time.perf_counter()
+                nhwc_u8 = np.ascontiguousarray(
+                    np.stack([np.asarray(im, dtype=np.uint8) for im in _cropped], axis=0)
+                )
+                _, pt = ws.run_fused(nhwc_u8, use_pinned_staging=True, copy_to_host=False)
+                td0 = time.perf_counter()
+                tv = gpu_in_buf[:_bs]
+                ws.copy_output_to_torch_tensor(tv, batch=_bs, height=224, width=224)
+                td1 = time.perf_counter()
+                fused_prep_ms += (time.perf_counter() - tf0) * 1000.0
+                fused_stage_ms += pt.stage_ms
+                fused_h2d_ms += pt.h2d_ms
+                fused_kern_ms += pt.kernel_ms
+                fused_d2d_ms += (td1 - td0) * 1000.0
+                ev1.record()
+                lf = model(tv)
+                ev2.record()
+                torch.cuda.synchronize()
+                fused_infer_ms += float(ev1.elapsed_time(ev2))
+                return tv, lf
 
-            # --- Path B: UINT8 NHWC -> Pinned H2D -> Fused CUDA -> D2D -> inference ---
-            tf0 = time.perf_counter()
-            nhwc_u8 = np.ascontiguousarray(
-                np.stack([np.asarray(im, dtype=np.uint8) for im in cropped], axis=0)
-            )
-            _, pt = ws.run_fused(nhwc_u8, use_pinned_staging=True, copy_to_host=False)
-            td0 = time.perf_counter()
-            target_view = gpu_in_buf[:bs]
-            ws.copy_output_to_device_ptr(int(target_view.data_ptr()), nhwc_u8.size)
-            td1 = time.perf_counter()
-            fused_prep_ms += (time.perf_counter() - tf0) * 1000.0
-            fused_stage_ms += pt.stage_ms
-            fused_h2d_ms += pt.h2d_ms
-            fused_kern_ms += pt.kernel_ms
-            fused_d2d_ms += (td1 - td0) * 1000.0
-
-            ev1.record()
-            logits_fused = model(target_view)
-            ev2.record()
-            torch.cuda.synchronize()
-            fused_infer_ms += float(ev1.elapsed_time(ev2))
+            if fused_first:
+                target_view, logits_fused = _do_fused()
+                x_base, logits_base = _do_base()
+            else:
+                x_base, logits_base = _do_base()
+                target_view, logits_fused = _do_fused()
 
             # Parity & accuracy metrics
             in_diff = (x_base - target_view).abs()
@@ -309,24 +324,70 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Paired ImageNetV2 Phase 11.2 evaluation")
     parser.add_argument("--num-samples", type=int, default=1000)
     parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--trials", type=int, default=5)
     parser.add_argument("--out-json", default=str(DEFAULT_OUT_JSON))
     parser.add_argument("--chart-dir", default=str(DEFAULT_CHART_DIR))
     args = parser.parse_args(argv)
 
     samples = _load_deterministic_samples(args.num_samples)
-    print(f"Loaded {len(samples)} deterministic ImageNetV2 samples")
-    results = [
-        _run_model("resnet18", samples, batch_size=args.batch_size),
-        _run_model("resnet50", samples, batch_size=args.batch_size),
-    ]
-    for r in results:
-        p = r["parity"]
+    print(f"Loaded {len(samples)} unique deterministic ImageNetV2 samples (trials={args.trials})")
+    # Warm filesystem page cache once across selected images before alternating trials.
+    for p, _ in samples:
+        _ = p.read_bytes()
+
+    import statistics
+
+    results: list[dict[str, Any]] = []
+    all_trials: dict[str, list[dict[str, Any]]] = {"resnet18": [], "resnet50": []}
+    for model_name in ("resnet18", "resnet50"):
+        for ti in range(args.trials):
+            ff = (ti % 2) == 1
+            r = _run_model(model_name, samples, batch_size=args.batch_size, fused_first=ff)
+            r["trial_index"] = ti
+            r["fused_first"] = ff
+            all_trials[model_name].append(r)
+            print(
+                f"  [{model_name} t={ti + 1}/{args.trials} fused_first={ff}] "
+                f"prep_sp={r['speedup_preprocess_stage']:.2f}x "
+                f"e2e_sp={r['speedup_full_pipeline']:.3f}x "
+                f"base={r['baseline']['total_ms']:.0f}ms fused={r['fused_cuda']['total_ms']:.0f}ms"
+            )
+        rows = all_trials[model_name]
+        rows_sorted = sorted(rows, key=lambda x: float(x["speedup_full_pipeline"]))
+        rep = dict(rows_sorted[len(rows_sorted) // 2])
+        e2e_sps = [float(x["speedup_full_pipeline"]) for x in rows]
+        prep_sps = [float(x["speedup_preprocess_stage"]) for x in rows]
+        rep["trial_summary"] = {
+            "trials": args.trials,
+            "e2e_speedup_median": statistics.median(e2e_sps),
+            "e2e_speedup_min": min(e2e_sps),
+            "e2e_speedup_max": max(e2e_sps),
+            "e2e_speedup_stdev": statistics.stdev(e2e_sps) if len(e2e_sps) > 1 else 0.0,
+            "prep_speedup_median": statistics.median(prep_sps),
+            "base_total_ms_median": statistics.median(
+                [float(x["baseline"]["total_ms"]) for x in rows]
+            ),
+            "fused_total_ms_median": statistics.median(
+                [float(x["fused_cuda"]["total_ms"]) for x in rows]
+            ),
+            "base_ips_median": statistics.median([float(x["baseline"]["img_per_s"]) for x in rows]),
+            "fused_ips_median": statistics.median(
+                [float(x["fused_cuda"]["img_per_s"]) for x in rows]
+            ),
+        }
+        rep["all_trials"] = rows
+        results.append(rep)
+        p = rep["parity"]
+        ts = rep["trial_summary"]
         agree_pct = p["top1_agreement"] * 100.0
         print(
-            f"{r['model']}: prep_speedup={r['speedup_preprocess_stage']:.2f}x | "
-            f"e2e_speedup={r['speedup_full_pipeline']:.3f}x | "
-            f"top1_agree={p['top1_agree_count']}/{r['num_samples']} ({agree_pct:.2f}%) | "
-            f"max_in_err={p['max_input_abs_err']:.2e} | max_logit_err={p['max_logit_abs_err']:.2e}"
+            f"{model_name} MEDIAN ({args.trials} trials): "
+            f"prep_sp={ts['prep_speedup_median']:.2f}x | "
+            f"e2e_sp={ts['e2e_speedup_median']:.3f}x "
+            f"[{ts['e2e_speedup_min']:.3f}..{ts['e2e_speedup_max']:.3f}] | "
+            f"ips={ts['base_ips_median']:.1f}->{ts['fused_ips_median']:.1f} | "
+            f"top1_agree={p['top1_agree_count']}/{rep['num_samples']} ({agree_pct:.2f}%) | "
+            f"max_in={p['max_input_abs_err']:.2e} max_lg={p['max_logit_abs_err']:.2e}"
         )
 
     out_path = Path(args.out_json)

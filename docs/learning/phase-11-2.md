@@ -70,6 +70,8 @@ Each channel does only 3 FLOPs (`div 255`, `sub mean`, `div std`):
 
 Both are **memory-bandwidth bound** — so cutting DRAM traffic by `4.2x` directly cuts resident GPU kernel time and eliminates `2` extra launch overheads plus `2` intermediate FP32 allocations (`38.5 MB` saved at `B=32`)!
 
+> **Benchmarking caution (Phase 11.2.1):** Laptop GPUs aggressively drop P-states (`P0 1890/8001 MHz` → `P8 210/405 MHz`) whenever CPU-heavy loops leave the GPU idle. Always record `nvidia-smi` clock/power telemetry and separate repeated-buffer L2 bandwidth (`BS=16–32` fits in `24 MB` L2) from rotating-buffer `>L2` bandwidth (`192–240 MB` working set → `~164–203 GB/s` on RTX 4060 Laptop).
+
 ---
 
 ## 5. Pinned vs Pageable Memory, Streams & Asynchronous Execution

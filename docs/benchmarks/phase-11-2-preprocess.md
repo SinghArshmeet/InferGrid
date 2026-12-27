@@ -20,7 +20,15 @@ Charts in [`docs/benchmarks/charts/phase-11-2/`](charts/phase-11-2/) are generat
 ### Honest Transfer Observations
 - **GPU-resident (`BS=1..32`):** Crossover vs Torchvision CPU and NumPy is **already at `BS=1`** (`0.152 ms` pageable / `0.171 ms` pinned vs `0.830 ms` Torchvision / `0.222 ms` NumPy).
 - **Explicit CPU staging cost:** For **small `UINT8` H2D-only** GPU-resident calls, `fused_page_gpu` (`1.431 ms` at `BS=32`) slightly beats `fused_pin_async_gpu` (`1.553 ms`) because the extra CPU `memcpy` into pinned staging (`0.299 ms` at `BS=32`) exceeds the pageable-DMA overhead. When copying **`4x` larger `FP32` back to host** (`H2H` at `BS=32`), pinned staging wins (`3.957 ms` vs `4.548 ms`).
-- **Kernel fusion wins decisively:** On resident GPU buffers at `BS=32`, **1 fused kernel (`0.061 ms`)** beats **3 separate kernels (`0.400 ms`) by `6.56x`** and **PyTorch CUDA separate ops (`5.040 ms`) by `82.6x`** while eliminating 2 intermediate FP32 buffers (`38.5 MB` saved).
+- **Kernel fusion (Phase 11.2.1 P0/P3 warm-clock correction):** Phase 11.2's single-run `BS=32` `5.040 ms` PyTorch spike (`82.6×`) was **refuted** by `nvidia-smi` telemetry as a laptop **`P0 ↔ P8` dynamic clock-drop artifact** (`1890/8001 MHz` → `210–300/405 MHz`). At steady warm clocks (`P0/P3`, `1890/7001–8001 MHz`), true resident kernel latencies are:
+  - **`BS=16`:** `pt_prealloc = 0.2369 ms`, `sep_3k = 0.1177 ms`, `fus_1k = 0.0358 ms` (**`6.61×` vs PyTorch, `3.28×` vs separate**).
+  - **`BS=32`:** `pt_prealloc = 0.4729 ms`, `sep_3k = 0.3272 ms`, `fus_1k = 0.0911 ms` (**`5.19×` vs PyTorch, `3.59×` vs separate**).
+  - **Rotating `>L2` (`8 × BS=32` = `192.7–240 MB` >> `24 MB` L2):** `fus_1k = 0.1188 ms` (`202.8 GB/s`) at warm P3 / `0.1469 ms` (`164.0 GB/s`) across clock drop; `sep_3k = 0.3287–0.3399 ms` (`297.6–307.7 GB/s` logical traffic — intermediates partially hit L2).
+- **Phase 11.2.1 5× alternating paired ImageNetV2 reproducibility (`1,000` unique IDs/model, warm page cache, `BS=16`, final partial batch `8`):**
+  - **ResNet-18:** median **`1.189×`** (`[1.171..1.204]`, `126.0 → 148.7 img/s`, prep speedup `7.33×`, `1000/1000`, `0.00e+00` err).
+  - **ResNet-50:** median **`1.296×`** (`[1.200..1.400]`, `107.9 → 138.3 img/s`, prep speedup `13.47×`, `1000/1000`, `0.00e+00` err).
+  - See [phase-11-2-1.md](../audits/phase-11-2-1.md) for complete P-state telemetry and memory-ownership audit findings.
+- **Crossover:** GPU-resident fused preprocessing beats Torchvision CPU and NumPy **starting at `BS=1`**.
 
 ## 2. Paired ImageNetV2 Workload Validation (`1,000` Samples/Model, `BS=16`, Strict FP32 `TF32=False`)
 
