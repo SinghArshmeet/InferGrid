@@ -182,9 +182,12 @@ def test_preprocess_wrapper_contract_without_gpu(monkeypatch: pytest.MonkeyPatch
     ws.upload_uint8(ok)
     assert ws.run_separate_resident(1, 4, 4).batch == 1
     assert ws.run_fused_resident(1, 4, 4).batch == 1
-    assert ws.download_output(1, 4, 4).shape == (1, 3, 4, 4)
+    with pytest.raises(EngineError) as exc_missing_gen:
+        ws.download_output(1, 4, 4, expected_generation=0)
+    assert exc_missing_gen.value.code is EngineErrorCode.INVALID_INPUT
+    assert ws.download_output(1, 4, 4, expected_generation=1).shape == (1, 3, 4, 4)
     with pytest.raises(EngineError):
-        ws.copy_output_to_device_ptr(0, 48)
+        ws.copy_output_to_device_ptr(0, 48, expected_generation=1)
 
 
 @_REQUIRES_NATIVE_CUDA
@@ -265,16 +268,31 @@ def test_cuda_preprocess_patterns_standalone_and_d2d_copy() -> None:
 
     # Zero-host-roundtrip owner-aware D2D copy directly into a PyTorch CUDA tensor
     ws = PreprocessWorkspace(ch_pat.size, allocate_pinned_host=True)
-    ws.run_fused(ch_pat, use_pinned_staging=True, copy_to_host=False)
+    _, t_fus = ws.run_fused(ch_pat, use_pinned_staging=True, copy_to_host=False)
+    gen = t_fus.output_generation
     dst_gpu = torch.empty((1, 3, 17, 19), dtype=torch.float32, device="cuda")
-    ws.copy_output_to_torch_tensor(dst_gpu, batch=1, height=17, width=19)
+    with pytest.raises(EngineError) as exc_zero_gen:
+        ws.copy_output_to_torch_tensor(dst_gpu, batch=1, height=17, width=19, expected_generation=0)
+    assert exc_zero_gen.value.code is EngineErrorCode.INVALID_INPUT
+    ws.copy_output_to_torch_tensor(dst_gpu, batch=1, height=17, width=19, expected_generation=gen)
     torch.cuda.synchronize()
     np.testing.assert_allclose(dst_gpu.cpu().numpy(), ref_pat, rtol=1e-6, atol=1e-6)
+
+    # Atomic convenience wrapper captures generation and copies D2D
+    dst_owned = torch.empty((1, 3, 17, 19), dtype=torch.float32, device="cuda")
+    t_owned = ws.run_fused_to_torch_tensor(ch_pat, dst_owned, use_pinned_staging=True)
+    assert t_owned.output_generation > gen
+    np.testing.assert_allclose(dst_owned.cpu().numpy(), ref_pat, rtol=1e-6, atol=1e-6)
+    gen = t_owned.output_generation
 
     # Owner-aware validation rejects CPU, wrong-shape, wrong-dtype, and non-contiguous tensors.
     with pytest.raises(EngineError) as exc_cpu_dst:
         ws.copy_output_to_torch_tensor(
-            torch.empty((1, 3, 17, 19), dtype=torch.float32), batch=1, height=17, width=19
+            torch.empty((1, 3, 17, 19), dtype=torch.float32),
+            batch=1,
+            height=17,
+            width=19,
+            expected_generation=gen,
         )
     assert exc_cpu_dst.value.code is EngineErrorCode.UNSUPPORTED_DEVICE
     with pytest.raises(EngineError) as exc_sh_dst:
@@ -283,6 +301,7 @@ def test_cuda_preprocess_patterns_standalone_and_d2d_copy() -> None:
             batch=1,
             height=17,
             width=19,
+            expected_generation=gen,
         )
     assert exc_sh_dst.value.code is EngineErrorCode.INVALID_SHAPE
     with pytest.raises(EngineError) as exc_dt_dst:
@@ -291,16 +310,19 @@ def test_cuda_preprocess_patterns_standalone_and_d2d_copy() -> None:
             batch=1,
             height=17,
             width=19,
+            expected_generation=gen,
         )
     assert exc_dt_dst.value.code is EngineErrorCode.UNSUPPORTED_DTYPE
     non_c_dst = torch.empty((1, 17, 19, 3), dtype=torch.float32, device="cuda").permute(0, 3, 1, 2)
     with pytest.raises(EngineError) as exc_nc_dst:
-        ws.copy_output_to_torch_tensor(non_c_dst, batch=1, height=17, width=19)
+        ws.copy_output_to_torch_tensor(
+            non_c_dst, batch=1, height=17, width=19, expected_generation=gen
+        )
     assert exc_nc_dst.value.code is EngineErrorCode.INVALID_INPUT
 
     # Raw pointer escape hatch rejects unregistered / host pointers cleanly.
     with pytest.raises(EngineError) as exc_host_ptr:
-        ws.copy_output_to_device_ptr(int(ch_pat.ctypes.data), ch_pat.size)
+        ws.copy_output_to_device_ptr(int(ch_pat.ctypes.data), ch_pat.size, expected_generation=gen)
     assert exc_host_ptr.value.code is EngineErrorCode.INVALID_INPUT
 
     # Failed native execution (exceeds workspace capacity) invalidates previous output.
@@ -308,7 +330,7 @@ def test_cuda_preprocess_patterns_standalone_and_d2d_copy() -> None:
         ws.run_fused(np.zeros((2, 17, 19, 3), dtype=np.uint8), use_pinned_staging=True)
     assert exc_cap.value.code is EngineErrorCode.INVALID_INPUT
     with pytest.raises(EngineError):
-        ws.download_output(1, 17, 19)
+        ws.download_output(1, 17, 19, expected_generation=gen)
 
     # Concurrent multi-threaded reuse on the same workspace is mutex-serialized & accurate.
     import threading

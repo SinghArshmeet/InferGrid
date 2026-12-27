@@ -167,7 +167,13 @@ def _run_model(
                 _, pt = ws.run_fused(nhwc_u8, use_pinned_staging=True, copy_to_host=False)
                 td0 = time.perf_counter()
                 tv = gpu_in_buf[:_bs]
-                ws.copy_output_to_torch_tensor(tv, batch=_bs, height=224, width=224)
+                ws.copy_output_to_torch_tensor(
+                    tv,
+                    batch=_bs,
+                    height=224,
+                    width=224,
+                    expected_generation=pt.output_generation,
+                )
                 td1 = time.perf_counter()
                 fused_prep_ms += (time.perf_counter() - tf0) * 1000.0
                 fused_stage_ms += pt.stage_ms

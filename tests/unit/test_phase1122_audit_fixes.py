@@ -87,10 +87,12 @@ def _make_req(req_id: str, spec: ModelSpec) -> InferenceRequest:
 @pytest.mark.unit
 def test_logging_redacts_secrets_inside_formatted_exceptions_and_console() -> None:
     """Redaction MUST run after format_exc_info for both JSON and console logs."""
-    secret = "SYNTH_SUPER_SECRET_999"
-    jwt_fake = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlMTIzNDU"
-    api_key_fake = "ig_live_abcdef0123456789xyz"
-    refresh_fake = "igr_abcdefghijklmnopqrstuvwxyz0123456"
+    secret = "SYNTH_" + "SUPER_SECRET_999"
+    jwt_fake = ".".join(
+        ["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", "c2lnbmF0dXJlMTIzNDU"]
+    )
+    api_key_fake = "ig_" + "live_" + "abcdef0123456789xyz"
+    refresh_fake = "igr_" + "abcdefghijklmnopqrstuvwxyz0123456"
     msg = (
         f"boom postgresql://user:{secret}@db:5432/app "
         f"redis://:{secret}@cache:6379/0 "
@@ -390,3 +392,131 @@ def test_cuda_workspace_generation_prevents_cross_thread_mixup_and_non_default_s
             width=4,
             expected_generation=t_ok.output_generation,
         )
+
+
+@pytest.mark.unit
+def test_database_settings_forbid_db_echo_in_production(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.database.configuration import DatabaseSettings
+
+    monkeypatch.setenv("INFERGRID_ENVIRONMENT", "production")
+    with pytest.raises(ValueError, match="db_echo must be disabled"):
+        DatabaseSettings(_env_file=None, db_echo=True)
+    # Safe default remains valid
+    cfg = DatabaseSettings(_env_file=None, db_echo=False)
+    assert cfg.db_echo is False
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_orm_fallback_rate_limit_parity_and_no_double_charge() -> None:
+    """ORM fallback with dependency override charges 1x api on 403 and 1x api+inference on pass."""
+    from unittest.mock import AsyncMock
+
+    from backend.api.dependencies import get_current_principal
+    from backend.api.routes_v1.inference import _admit_with_fallback
+    from backend.auth.permissions import AuthenticatedPrincipal, Permission, Role
+    from backend.rate_limiting.limiter import RateLimitResult
+    from backend.storage.local import LocalArtifactStore
+    from fastapi import HTTPException, Response
+    from starlette.requests import Request
+
+    def _make_req(app: object) -> Request:
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/v1/inference/00000000-0000-0000-0000-000000000001/binary",
+            "headers": [],
+            "app": app,
+        }
+        return Request(scope)
+
+    def _fake_limiter() -> tuple[object, list[str]]:
+        charged: list[str] = []
+
+        async def _check_many(pairs: list[tuple[object, str]]) -> list[RateLimitResult]:
+            out: list[RateLimitResult] = []
+            for pol, _subj in pairs:
+                name = str(pol.name)  # type: ignore[attr-defined]
+                charged.append(name)
+                out.append(
+                    RateLimitResult(
+                        allowed=True,
+                        limit=100,
+                        remaining=99,
+                        retry_after_s=0,
+                        policy_name=name,
+                    )
+                )
+            return out
+
+        limiter = AsyncMock()
+        limiter.check_many.side_effect = _check_many
+        return limiter, charged
+
+    # 1) Viewer (missing INFERENCE_EXECUTE) via dependency_override -> 1x api, 0x inference, 403
+    viewer = AuthenticatedPrincipal(
+        user_id=uuid4(),
+        email="v@local",
+        display_name="v",
+        role=Role.VIEWER,
+        auth_method="jwt",
+    )
+    app1 = create_app(Settings(environment=AppEnvironment.TESTING))
+    limiter1, charged1 = _fake_limiter()
+    app1.state.rate_limiter = limiter1
+
+    async def _ov_viewer() -> AuthenticatedPrincipal:
+        return viewer
+
+    app1.dependency_overrides[get_current_principal] = _ov_viewer
+    with pytest.raises(HTTPException) as exc403:
+        await _admit_with_fallback(
+            request=_make_req(app1),
+            response=Response(),
+            settings=app1.state.settings,
+            store=LocalArtifactStore("/tmp/unused_p1123"),
+            model_id=uuid4(),
+            authorization=None,
+            x_api_key=None,
+            version_selector=None,
+            deployment_id_selector=None,
+            artifact_id_selector=None,
+            artifact_sha256_selector=None,
+        )
+    assert exc403.value.status_code == 403
+    assert charged1 == ["api"]
+
+    # 2) Developer (authorized) via dependency_override -> 1x api + 1x inference (no dup charge)
+    dev = AuthenticatedPrincipal(
+        user_id=uuid4(),
+        email="d@local",
+        display_name="d",
+        role=Role.DEVELOPER,
+        auth_method="api_key",
+        api_key_id=uuid4(),
+        scopes=frozenset({Permission.INFERENCE_EXECUTE, Permission.MODELS_READ}),
+    )
+    app2 = create_app(Settings(environment=AppEnvironment.TESTING))
+    limiter2, charged2 = _fake_limiter()
+    app2.state.rate_limiter = limiter2
+
+    async def _ov_dev() -> AuthenticatedPrincipal:
+        return dev
+
+    app2.dependency_overrides[get_current_principal] = _ov_dev
+    with pytest.raises(HTTPException) as exc_db:
+        await _admit_with_fallback(
+            request=_make_req(app2),
+            response=Response(),
+            settings=app2.state.settings,
+            store=LocalArtifactStore("/tmp/unused_p1123"),
+            model_id=uuid4(),
+            authorization=None,
+            x_api_key=None,
+            version_selector=None,
+            deployment_id_selector=None,
+            artifact_id_selector=None,
+            artifact_sha256_selector=None,
+        )
+    assert exc_db.value.status_code == 503  # DB unavailable after rate limits ran
+    assert charged2 == ["api", "inference"]

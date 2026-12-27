@@ -446,8 +446,14 @@ class PreprocessWorkspace:
         height: int,
         width: int,
         *,
-        expected_generation: int = 0,
+        expected_generation: int,
     ) -> np.ndarray[Any, Any]:
+        """Download FP32 NCHW output bound strictly to ``expected_generation >= 1``."""
+        if expected_generation < 1:
+            raise EngineError(
+                EngineErrorCode.INVALID_INPUT,
+                "expected_generation must be >= 1 to enforce request-level output ownership.",
+            )
         try:
             out = self._inner.download_output(batch, height, width, expected_generation)
         except (ValueError, TypeError, RuntimeError) as exc:
@@ -459,14 +465,20 @@ class PreprocessWorkspace:
         dst_device_ptr: int,
         count: int,
         *,
-        expected_generation: int = 0,
+        expected_generation: int,
     ) -> None:
         """Low-level expert API copying into a validated CUDA device-memory pointer.
 
         Caller MUST guarantee ``dst_device_ptr`` remains alive and holds at least
-        ``count * 4`` writable bytes on ``self.device_index``. Prefer
-        ``copy_output_to_torch_tensor()`` for owner-aware bounds-checked copies.
+        ``count * 4`` writable bytes on ``self.device_index``. Requires
+        ``expected_generation >= 1`` to prevent cross-request silent overwrite reads.
+        Prefer ``copy_output_to_torch_tensor()`` or ``run_fused_to_torch_tensor()``.
         """
+        if expected_generation < 1:
+            raise EngineError(
+                EngineErrorCode.INVALID_INPUT,
+                "expected_generation must be >= 1 to enforce request-level output ownership.",
+            )
         try:
             self._inner.copy_output_to_device_ptr(dst_device_ptr, count, expected_generation)
         except (ValueError, TypeError, RuntimeError) as exc:
@@ -479,15 +491,21 @@ class PreprocessWorkspace:
         batch: int,
         height: int,
         width: int,
-        expected_generation: int = 0,
+        expected_generation: int,
     ) -> None:
         """Owner-aware, bounds-checked D2D copy straight into a PyTorch CUDA tensor.
 
         Validates CUDA storage, matching device index, float32 dtype, C-contiguity,
-        exact ``(batch, 3, height, width)`` shape, optional generation ownership,
-        and synchronizes PyTorch's current CUDA stream before copying on the
-        workspace stream while retaining ``dst_tensor`` alive across the copy.
+        exact ``(batch, 3, height, width)`` shape, mandatory generation ownership
+        (``expected_generation >= 1``), and synchronizes PyTorch's current CUDA
+        stream before copying on the workspace stream while retaining ``dst_tensor``
+        alive across the copy.
         """
+        if expected_generation < 1:
+            raise EngineError(
+                EngineErrorCode.INVALID_INPUT,
+                "expected_generation must be >= 1 to enforce request-level output ownership.",
+            )
         expected_shape = (int(batch), 3, int(height), int(width))
         if not getattr(dst_tensor, "is_cuda", False):
             raise EngineError(
@@ -526,3 +544,34 @@ class PreprocessWorkspace:
             count,
             expected_generation=expected_generation,
         )
+
+    def run_fused_to_torch_tensor(
+        self,
+        images: np.ndarray[Any, Any],
+        dst_tensor: Any,
+        *,
+        mean: tuple[float, float, float] = IMAGENET_MEAN,
+        std: tuple[float, float, float] = IMAGENET_STD,
+        block_size: int = 256,
+        use_pinned_staging: bool = True,
+        sync_transfers: bool = False,
+    ) -> PreprocessTimings:
+        """Run fused preprocessing and copy into ``dst_tensor`` using its captured generation."""
+        _, timings = self.run_fused(
+            images,
+            mean=mean,
+            std=std,
+            block_size=block_size,
+            use_pinned_staging=use_pinned_staging,
+            sync_transfers=sync_transfers,
+            copy_to_host=False,
+        )
+        b, h, w = int(images.shape[0]), int(images.shape[1]), int(images.shape[2])
+        self.copy_output_to_torch_tensor(
+            dst_tensor,
+            batch=b,
+            height=h,
+            width=w,
+            expected_generation=timings.output_generation,
+        )
+        return timings

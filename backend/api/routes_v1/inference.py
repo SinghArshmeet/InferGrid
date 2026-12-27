@@ -972,7 +972,9 @@ async def _admit_with_fallback(
     override = request.app.dependency_overrides.get(get_current_principal)
     if override is not None:
         principal = await override()
+        api_charged = False
     else:
+        # get_current_principal() charges the `api` policy once before returning.
         principal = await get_current_principal(
             request=request,
             response=response,
@@ -980,17 +982,36 @@ async def _admit_with_fallback(
             authorization=authorization,
             x_api_key=x_api_key,
         )
+        api_charged = True
     if not principal.has_permission(Permission.INFERENCE_EXECUTE):
+        if not api_charged:
+            with time_stage("rate_limit_api_ms"):
+                await enforce_rate_limits_many(
+                    request,
+                    response,
+                    [("api", _rate_limit_subject(principal))],
+                )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Insufficient permissions for this operation.",
         )
-    with time_stage("rate_limit_inference_ms"):
-        await enforce_rate_limits_many(
-            request,
-            response,
-            [("inference", principal.actor_label)],
-        )
+    if not api_charged:
+        with time_stage("rate_limit_api_ms"):
+            await enforce_rate_limits_many(
+                request,
+                response,
+                [
+                    ("api", _rate_limit_subject(principal)),
+                    ("inference", principal.actor_label),
+                ],
+            )
+    else:
+        with time_stage("rate_limit_inference_ms"):
+            await enforce_rate_limits_many(
+                request,
+                response,
+                [("inference", principal.actor_label)],
+            )
     if post_auth_check is not None:
         post_auth_check()
     return await _resolve_orm_context_fallback(
