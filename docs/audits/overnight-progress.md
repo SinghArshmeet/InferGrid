@@ -9,8 +9,8 @@
 |---|---|---|---|
 | **11.4.2** Multi-Backend CUDA Integration | **DONE** | `de881b4`, `7087bba`, `e06005f` | 144/144 paired matrix (`<=6.91e-06` ORT / `<=7.63e-06` TRT vs PT), 1,000-sample ImageNetV2 × 3 backends × 4 modes × 5 trials, `c=1,8,16,32` bench, 20-cycle leak audit (`0.00 MiB` drift), 8/8 Compute Sanitizer, `nsys` trace, `9/9 × 3` focused, `315 passed / 85.35%` CPU, `383 passed / 87.46%` GPU, Ruff & strict Mypy clean. |
 | **11.4.3** Authenticated HTTP CUDA Integration | **DONE** | *(committing)* | Optional v1 native headers on `/api/v1/inference/{model_id}/binary` + `GET /api/v1/inference/capabilities`, compact binary/JSON responses, client examples, API guide. Caught & fixed P0/P1 bug in `backend/registry/provenance.py` dropping `normalize_input`/`input_mean`/`input_std`. Verified `2/2` live PG16+Redis+CUDA E2E + `10/10` Phase 5/7.3/9.5 compat + Ruff + strict Mypy (164 files). |
-| **11.4.4** Controlled End-to-End HTTP Study | **IN PROGRESS** | — | 168-config HTTP matrix (`2×3×4×7`), checkpointed JSON, full charts & comparison vs Phase 11.2.3. |
-| **11.5** 60-Min Reliability & Resource Study | PENDING | — | Continuous 60-min mixed workload, 5–10 s telemetry, leak/drift/recovery audit + time-series charts. |
+| **11.4.4** Controlled End-to-End HTTP Study | **DONE** | *(committing)* | 168/168 cells, 0 errors. Broke Phase 9.5 `143.8 RPS` ceiling: `R18 TRT combined@c32 = 176.7 RPS` (5-trial `159.9±3.6`), `R50 TRT preprocess_only@c32 = 165.5 RPS`, `R50 TRT combined = 156.2±4.1`. 8 PNG+SVG charts. |
+| **11.5** 60-Min Reliability & Resource Study | **IN PROGRESS** | — | Continuous 60-min mixed workload, 8 s telemetry, thermal/VRAM guardrails + 4 time-series charts. |
 | **11.6** Final Phase 11 Architecture & Quality Audit | PENDING | — | Architecture, defensive security, clean native build, CPU/GPU suites, docs link check. |
 | **12.0** Advanced Scheduling & IPC Feasibility | PENDING | — | Research/profiling/design only (`docs/planning/phase-12-advanced-scheduling.md`, `docs/audits/phase-12-feasibility.md`). |
 
