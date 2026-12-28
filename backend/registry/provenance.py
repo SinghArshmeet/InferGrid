@@ -176,6 +176,20 @@ def build_engine_model_spec(
 
     in_schema = version.input_schema
     out_schema = version.output_schema
+    ver_meta = version.model_metadata or {}
+    norm_in = bool(ver_meta.get("normalize_input", False))
+    raw_mean = ver_meta.get("input_mean")
+    raw_std = ver_meta.get("input_std")
+    in_mean = (
+        tuple(float(v) for v in raw_mean)
+        if norm_in and isinstance(raw_mean, (list, tuple)) and len(raw_mean) > 0
+        else ()
+    )
+    in_std = (
+        tuple(float(v) for v in raw_std)
+        if norm_in and isinstance(raw_std, (list, tuple)) and len(raw_std) > 0
+        else ()
+    )
     return ModelSpec(
         identity=ModelIdentity(
             model_id=model.normalized_name,
@@ -195,6 +209,9 @@ def build_engine_model_spec(
         ),
         min_batch_size=1,
         max_batch_size=max_batch_size,
+        normalize_input=norm_in,
+        input_mean=in_mean,
+        input_std=in_std,
         backend_config=BackendConfig(
             backend=backend,
             device=device,

@@ -186,6 +186,9 @@ class InferenceTimingResponse(BaseModel):
     batch_queue_wait_ms: float | None = None
     batch_exec_ms: float | None = None
     is_batched: bool = False
+    native_mode: str = "standard"
+    native_preprocess_ms: float = 0.0
+    native_postprocess_ms: float = 0.0
 
 
 class InferenceHttpResponse(BaseModel):
@@ -202,6 +205,32 @@ class InferenceHttpResponse(BaseModel):
     output_dtype: str
     output_data: list[float]
     timing: InferenceTimingResponse
+    native_mode: str = "standard"
+    output_mode: str = "full_logits"
+    top_k: int | None = None
+    full_classes: int | None = None
+    topk_probabilities: list[list[float]] | None = None
+    topk_indices: list[list[int]] | None = None
+
+
+class InferenceCapabilitiesResponse(BaseModel):
+    """Sanitized capability discovery payload (zero secrets or raw pointers)."""
+
+    native_contract_version: str
+    default_mode: str
+    supported_native_modes: list[str]
+    supported_input_layouts: list[str]
+    supported_output_modes: list[str]
+    supported_input_dtypes: list[str]
+    supported_preprocessing_ids: list[str]
+    eligible_backends: list[str]
+    requires_device: str
+    requires_precision: str
+    requires_allow_tf32: bool
+    top_k_min: int
+    top_k_max: int
+    max_inference_bytes: int
+    compact_binary_format: str
 
 
 class RuntimeStatusResponse(BaseModel):
