@@ -235,6 +235,16 @@ class PyTorchBackend(InferenceBackend):
     def is_loaded(self) -> bool:
         return self._loaded and self._model is not None
 
+    @property
+    def native_workspace_bytes(self) -> int:
+        """Exact native cudaMalloc bytes tracked separately from PyTorch allocator."""
+        pre_b = self._native_pre_cap * 5 if self._native_pre_ws is not None else 0
+        post_b = 0
+        if self._native_post_ws is not None and self._native_post_cap is not None:
+            mb, mc, mk = self._native_post_cap
+            post_b = (2 * mb * mc * 4) + (mb * mk * 12)
+        return pre_b + post_b
+
     def load(self, spec: ModelSpec) -> ModelMetadata:
         if self._loaded:
             raise EngineError(

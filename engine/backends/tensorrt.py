@@ -36,9 +36,11 @@ from engine.contracts.configuration import (
     TensorDType,
 )
 from engine.contracts.metadata import ModelMetadata
+from engine.contracts.native_exec import CompactTopKOutput, NativeExecutionConfig
 from engine.contracts.requests import TensorPayload
 from engine.contracts.responses import InferenceTiming, MemoryUsage
 from engine.runtime.exceptions import EngineError, EngineErrorCode
+from engine.runtime.precision import enforce_native_exec_eligibility
 from engine.runtime.validation import validate_input_payload, validate_output_payload
 from engine.telemetry.timing import elapsed_ms, now_ns
 from engine.tensorrt.contracts import (
@@ -120,6 +122,7 @@ class TensorRTBackend(InferenceBackend):
         self._last_device_total_mib: float | None = None
         self._last_device_free_mib: float | None = None
         self._device_hw_identity: str | None = None
+        self._native_holder: Any = None
 
     @property
     def name(self) -> str:
@@ -152,6 +155,12 @@ class TensorRTBackend(InferenceBackend):
     @property
     def io_buffer_bytes(self) -> int:
         return self._io_buffer_bytes
+
+    @property
+    def native_workspace_bytes(self) -> int:
+        if self._native_holder is None:
+            return 0
+        return int(self._native_holder.memory_breakdown().total_native_cuda_bytes)
 
     def _sample_cuda_mem_info(self, torch_mod: Any, device_index: int) -> None:
         try:
@@ -364,14 +373,24 @@ class TensorRTBackend(InferenceBackend):
                 f"Failed to load TensorRT engine: {exc}",
             ) from exc
 
-    def validate(self, payload: TensorPayload) -> None:
+    def validate(
+        self,
+        payload: TensorPayload,
+        *,
+        native_exec: NativeExecutionConfig | None = None,
+    ) -> None:
         if not self._loaded or self._spec is None or self._profile is None:
             raise EngineError(
                 EngineErrorCode.MODEL_NOT_READY,
                 "Cannot validate: TensorRT backend has no loaded model.",
             )
-        validate_input_payload(self._spec, payload)
-        self._profile.validate_shape(payload.shape)
+        eff_native = native_exec if native_exec is not None else self._spec.native_exec
+        validate_input_payload(self._spec, payload, native_exec=eff_native)
+        if eff_native is not None and eff_native.uses_native_preprocess:
+            bs, h, w, ch = payload.shape
+            self._profile.validate_shape((bs, ch, h, w))
+        else:
+            self._profile.validate_shape(payload.shape)
 
     def _execute_array(
         self, arr: np.ndarray[Any, Any]
@@ -485,9 +504,30 @@ class TensorRTBackend(InferenceBackend):
                 ) from exc
         return round(elapsed_ms(t0), 3)
 
+    def _get_native_holder(self) -> Any:
+        if self._native_holder is None:
+            from engine.native.backend_helpers import NativeWorkspaceHolder
+
+            self._native_holder = NativeWorkspaceHolder()
+        return self._native_holder
+
     def infer(
         self, payload: TensorPayload, admission_timestamp_ns: int
     ) -> tuple[TensorPayload, InferenceTiming]:
+        out_payload, timing, _compact = self.infer_with_native(
+            payload,
+            admission_timestamp_ns,
+            native_exec=self._spec.native_exec if self._spec is not None else None,
+        )
+        return out_payload, timing
+
+    def infer_with_native(
+        self,
+        payload: TensorPayload,
+        admission_timestamp_ns: int,
+        *,
+        native_exec: NativeExecutionConfig | None = None,
+    ) -> tuple[TensorPayload, InferenceTiming, CompactTopKOutput | None]:
         if not self._loaded or self._spec is None or self._profile is None:
             raise EngineError(
                 EngineErrorCode.MODEL_NOT_READY,
@@ -499,32 +539,173 @@ class TensorRTBackend(InferenceBackend):
                 "TensorRT execution context is unhealthy after a prior failure; reload required.",
             )
 
-        self.validate(payload)
-        worker_start = now_ns()
-        try:
-            prep_start = now_ns()
-            np_in_dt = _np_dtype_from_tensor_dtype(payload.dtype)
-            arr = np.frombuffer(payload.data, dtype=np_in_dt).reshape(payload.shape)
-            if self._norm_mean is not None and self._norm_std is not None:
-                arr = ((arr.astype(np.float32) - self._norm_mean) / self._norm_std).astype(np_in_dt)
-            if not arr.flags["C_CONTIGUOUS"]:
-                arr = np.ascontiguousarray(arr, dtype=np_in_dt)
-            else:
-                arr = arr.copy()
-            prep_ms = elapsed_ms(prep_start)
-
-            with self._exec_lock:
-                out_np, h2d_ms, exec_ms, d2h_ms = self._execute_array(arr)
-
-            out_prep_start = now_ns()
-            out_payload = TensorPayload(
-                name=self._spec.output_spec.name,
-                shape=tuple(int(d) for d in out_np.shape),
-                dtype=self._spec.output_spec.dtype,
-                data=out_np.tobytes(),
+        cfg = self._spec.backend_config
+        eff_native = native_exec if native_exec is not None else self._spec.native_exec
+        use_pre = eff_native is not None and eff_native.uses_native_preprocess
+        use_post = eff_native is not None and eff_native.uses_native_postprocess
+        if eff_native is not None and eff_native.is_accelerated:
+            out_shape = self._spec.output_spec.shape
+            out_classes = int(out_shape[-1]) if out_shape and out_shape[-1] > 0 else 0
+            enforce_native_exec_eligibility(
+                spec_backend=cfg.backend.value,
+                device=cfg.device,
+                precision=cfg.precision.requested,
+                allow_tf32=cfg.precision.allow_tf32,
+                normalize_input=self._spec.normalize_input,
+                spec_input_mean=self._spec.input_mean,
+                spec_input_std=self._spec.input_std,
+                spec_output_classes=out_classes,
+                native_exec=eff_native,
+                execution_mode=cfg.precision.execution_mode,
             )
-            validate_output_payload(self._spec.output_spec, payload.shape[0], out_payload)
-            out_prep_ms = elapsed_ms(out_prep_start)
+
+        self.validate(payload, native_exec=eff_native)
+        worker_start = now_ns()
+        native_mode = eff_native.mode.value if eff_native is not None else "standard"
+        preprocess_ms = 0.0
+        postprocess_ms = 0.0
+        workspace_reused = False
+        compact_out: CompactTopKOutput | None = None
+
+        try:
+            if (use_pre or use_post) and eff_native is not None:
+                import torch
+
+                assert self._manifest is not None  # noqa: S101
+                assert self._context is not None and self._stream is not None  # noqa: S101
+                assert self._input_buf is not None and self._output_buf is not None  # noqa: S101
+
+                bs = int(payload.shape[0])
+                dev_idx = cfg.device_index
+                holder = self._get_native_holder()
+                in_view = self._input_buf[:bs]
+                out_view = self._output_buf[:bs]
+                in_shape = (bs, *self._profile.non_batch_shape)
+                out_shape_rt = tuple(
+                    bs if d == -1 else int(d) for d in self._spec.output_spec.shape
+                )
+
+                with self._exec_lock:
+                    if use_pre:
+                        _, prep_ms, h2d_ms, preprocess_ms, pre_reused = holder.run_preprocess(
+                            payload=payload,
+                            native_exec=eff_native,
+                            max_batch_size=self._spec.max_batch_size,
+                            dev_idx=dev_idx,
+                            external_dst_view=in_view,
+                        )
+                        workspace_reused = pre_reused
+                    else:
+                        prep_start = now_ns()
+                        np_in_dt = _np_dtype_from_tensor_dtype(payload.dtype)
+                        arr = np.frombuffer(payload.data, dtype=np_in_dt).reshape(payload.shape)
+                        if self._norm_mean is not None and self._norm_std is not None:
+                            arr = (
+                                (arr.astype(np.float32) - self._norm_mean) / self._norm_std
+                            ).astype(np_in_dt)
+                        arr = np.ascontiguousarray(arr, dtype=np_in_dt)
+                        prep_ms = elapsed_ms(prep_start)
+                        h2d_start = now_ns()
+                        with torch.cuda.stream(self._stream):
+                            in_view.copy_(torch.from_numpy(arr), non_blocking=False)
+                        self._stream.synchronize()
+                        h2d_ms = elapsed_ms(h2d_start)
+
+                    # Execute TensorRT directly on GPU-resident in_view -> out_view.
+                    cuda_event_cls: Any = torch.cuda.Event
+                    ev0 = cuda_event_cls(enable_timing=True)
+                    ev1 = cuda_event_cls(enable_timing=True)
+                    with torch.cuda.stream(self._stream):
+                        ev0.record(self._stream)
+                        if not self._context.set_input_shape(self._manifest.input_name, in_shape):
+                            raise EngineError(
+                                EngineErrorCode.INVALID_SHAPE,
+                                f"TensorRT set_input_shape failed for {in_shape}.",
+                            )
+                        if not self._context.set_tensor_address(
+                            self._manifest.input_name, int(in_view.data_ptr())
+                        ) or not self._context.set_tensor_address(
+                            self._manifest.output_name, int(out_view.data_ptr())
+                        ):
+                            raise EngineError(
+                                EngineErrorCode.BACKEND_ERROR,
+                                "TensorRT set_tensor_address failed for I/O buffers.",
+                            )
+                        if not self._context.execute_async_v3(int(self._stream.cuda_stream)):
+                            self._healthy = False
+                            raise EngineError(
+                                EngineErrorCode.BACKEND_ERROR,
+                                "TensorRT execute_async_v3 returned False.",
+                            )
+                        ev1.record(self._stream)
+                    self._stream.synchronize()
+                    exec_ms = float(ev0.elapsed_time(ev1))
+
+                    if use_post:
+                        (
+                            out_payload,
+                            compact_out,
+                            d2h_ms,
+                            postprocess_ms,
+                            out_prep_ms,
+                            post_reused,
+                        ) = holder.run_postprocess(
+                            logits_gpu=out_view,
+                            native_exec=eff_native,
+                            max_batch_size=self._spec.max_batch_size,
+                            dev_idx=dev_idx,
+                            output_name=self._spec.output_spec.name,
+                        )
+                        workspace_reused = (
+                            (workspace_reused and post_reused) if use_pre else post_reused
+                        )
+                        output_bytes = compact_out.total_bytes
+                    else:
+                        d2h_start = now_ns()
+                        host_out_t = torch.empty(out_shape_rt, dtype=out_view.dtype, device="cpu")
+                        with torch.cuda.stream(self._stream):
+                            host_out_t.copy_(out_view, non_blocking=False)
+                        self._stream.synchronize()
+                        d2h_ms = elapsed_ms(d2h_start)
+                        out_prep_start = now_ns()
+                        out_np = np.ascontiguousarray(host_out_t.numpy(), dtype=np.float32)
+                        out_payload = TensorPayload(
+                            name=self._spec.output_spec.name,
+                            shape=tuple(int(d) for d in out_np.shape),
+                            dtype=self._spec.output_spec.dtype,
+                            data=out_np.tobytes(),
+                        )
+                        validate_output_payload(self._spec.output_spec, bs, out_payload)
+                        out_prep_ms = elapsed_ms(out_prep_start)
+                        output_bytes = out_payload.byte_size
+                    self._sample_cuda_mem_info(torch, dev_idx)
+            else:
+                prep_start = now_ns()
+                np_in_dt = _np_dtype_from_tensor_dtype(payload.dtype)
+                arr = np.frombuffer(payload.data, dtype=np_in_dt).reshape(payload.shape)
+                if self._norm_mean is not None and self._norm_std is not None:
+                    arr = ((arr.astype(np.float32) - self._norm_mean) / self._norm_std).astype(
+                        np_in_dt
+                    )
+                if not arr.flags["C_CONTIGUOUS"]:
+                    arr = np.ascontiguousarray(arr, dtype=np_in_dt)
+                else:
+                    arr = arr.copy()
+                prep_ms = elapsed_ms(prep_start)
+
+                with self._exec_lock:
+                    out_np, h2d_ms, exec_ms, d2h_ms = self._execute_array(arr)
+
+                out_prep_start = now_ns()
+                out_payload = TensorPayload(
+                    name=self._spec.output_spec.name,
+                    shape=tuple(int(d) for d in out_np.shape),
+                    dtype=self._spec.output_spec.dtype,
+                    data=out_np.tobytes(),
+                )
+                validate_output_payload(self._spec.output_spec, payload.shape[0], out_payload)
+                out_prep_ms = elapsed_ms(out_prep_start)
+                output_bytes = out_payload.byte_size
 
             worker_total_ms = elapsed_ms(worker_start)
             timing = InferenceTiming(
@@ -535,8 +716,14 @@ class TensorRTBackend(InferenceBackend):
                 d2h_transfer_ms=round(d2h_ms, 4),
                 output_prep_ms=round(out_prep_ms, 4),
                 worker_total_ms=round(worker_total_ms, 4),
+                preprocess_ms=round(preprocess_ms, 4),
+                postprocess_ms=round(postprocess_ms, 4),
+                input_bytes=payload.byte_size,
+                output_bytes=output_bytes,
+                native_mode=native_mode,
+                workspace_reused=workspace_reused,
             )
-            return out_payload, timing
+            return out_payload, timing, compact_out
         except EngineError:
             raise
         except Exception as exc:
@@ -595,6 +782,9 @@ class TensorRTBackend(InferenceBackend):
                     logger.debug("tensorrt_stream_sync_during_unload_failed", exc_info=exc)
             self._loaded = False
             self._healthy = False
+            if self._native_holder is not None:
+                self._native_holder.release()
+                self._native_holder = None
             self._input_buf = None
             self._output_buf = None
             self._io_buffer_bytes = 0

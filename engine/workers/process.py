@@ -422,9 +422,11 @@ class _WorkerState:
             execution_mode=exec_mode,
         )
 
+        from engine.backends.onnxruntime import ONNXRuntimeBackend
         from engine.backends.pytorch import PyTorchBackend
+        from engine.backends.tensorrt import TensorRTBackend
 
-        if isinstance(slot.backend, PyTorchBackend):
+        if isinstance(slot.backend, (PyTorchBackend, ONNXRuntimeBackend, TensorRTBackend)):
             slot.backend.validate(in_payload, native_exec=req_native)
         else:
             slot.backend.validate(in_payload)
@@ -432,7 +434,7 @@ class _WorkerState:
         try:
             queue_wait_ms = elapsed_ms(admission_ns)
             compact_out = None
-            if isinstance(slot.backend, PyTorchBackend):
+            if isinstance(slot.backend, (PyTorchBackend, ONNXRuntimeBackend, TensorRTBackend)):
                 out_payload, timing, compact_out = slot.backend.infer_with_native(
                     in_payload,
                     admission_ns,

@@ -451,11 +451,10 @@ def enforce_native_exec_eligibility(
     if not native_exec.is_accelerated:
         return
 
-    if spec_backend != "pytorch":
+    if spec_backend not in {"pytorch", "onnxruntime", "tensorrt"}:
         raise EngineError(
             EngineErrorCode.UNSUPPORTED_BACKEND,
-            f"Native CUDA acceleration is only integrated for 'pytorch' in Phase 11.4.1 "
-            f"(got backend='{spec_backend}').",
+            f"Native CUDA acceleration does not support backend '{spec_backend}'.",
         )
     if device is not DeviceKind.CUDA:
         raise EngineError(
