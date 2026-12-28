@@ -242,6 +242,9 @@ async def test_live_http_native_cuda_all_four_modes_and_security(tmp_path: Path)
     import torch
     from torchvision.models import resnet18
 
+    # Record prior session state (earlier GPU tests in shared pytest process may init CUDA).
+    cuda_init_before = bool(torch.cuda.is_initialized())
+
     db_url = DatabaseSettings().database_url
     redis_url = os.environ["INFERGRID_REDIS_URL"]
     eng = create_engine_from_settings(DatabaseSettings(database_url=db_url))
@@ -553,7 +556,8 @@ async def test_live_http_native_cuda_all_four_modes_and_security(tmp_path: Path)
             )
             assert r_401.status_code == 401
 
-            # 7. FastAPI parent process MUST NOT have initialized CUDA!
-            assert not torch.cuda.is_initialized() or os.environ.get("PYTEST_CUDA_PARENT_OK") == "1"
+            # 7. FastAPI parent process MUST NOT initialize CUDA!
+            if not cuda_init_before:
+                assert not torch.cuda.is_initialized()
     finally:
         await eng.dispose()

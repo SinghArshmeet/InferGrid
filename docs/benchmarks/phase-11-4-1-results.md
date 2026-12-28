@@ -2,7 +2,7 @@
 
 **Environment:** NVIDIA GeForce RTX 4060 Laptop GPU (`sm_89`, `8,188 MiB` VRAM), PyTorch `2.15.0+cu132`, CUDA `13.2`, WSL2 Ubuntu, Python `3.12.16`. Strict IEEE FP32 (`allow_tf32=False`) through the **real spawned `RuntimeManager` + zero-pickle binary IPC worker** (no authenticated HTTP claims yet — HTTP integration is Phase 11.4.3).
 
-All 6 PNG + SVG chart pairs in [charts/phase-11-4-1/](charts/phase-11-4-1/) were generated strictly from gitignored `benchmarks/results/phase-11-4-1/phase1141_worker.json` via [eval_phase1141_worker.py](../../../scripts/eval_phase1141_worker.py).
+All 6 PNG + SVG chart pairs in [charts/phase-11-4-1/](charts/phase-11-4-1/) were generated strictly from gitignored `benchmarks/results/phase-11-4-1/phase1141_worker.json` via [eval_phase1141_worker.py](../../scripts/eval_phase1141_worker.py).
 
 ---
 

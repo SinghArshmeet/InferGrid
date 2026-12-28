@@ -6,13 +6,13 @@
 - Precision policy: **strict IEEE FP32 (`allow_tf32 = False`, `CUBLAS_PEDANTIC_MATH`)** across all GEMM, softmax, Top-K, and evaluation comparisons
 - Methodology: GPU warmed before timing (`25 × 2048²` FP32 GEMMs), alternating randomized execution order per trial, `5` trials × `30` reps (bounded reps for `2048²`/`4096²` GEMM and huge `N` naive reduction), `nvidia-smi` clocks/P-state/temp/power logged throughout.
 - Note on laptop GPU clocks: `nvidia-smi` recorded `P8 (210/405 MHz)` pre-warmup, `P0` immediately after warmup, `P4 (1005/8001 MHz)` at the end of `kernels_bench.json`, and `P5 (270 MHz)` vs `P0 (1890 MHz)` between the ResNet-18 and ResNet-50 ImageNetV2 runs. Laptop GPUs dynamically downclock within milliseconds during host sync gaps; these transitions are reported transparently rather than hidden.
-- Raw JSON artifacts are stored in gitignored `benchmarks/results/phase-11-3/`. All 15 PNG + SVG charts in [charts/phase-11-3/](charts/phase-11-3/) were generated strictly from measured JSON data by [plot_phase113.py](../../../scripts/plot_phase113.py).
+- Raw JSON artifacts are stored in gitignored `benchmarks/results/phase-11-3/`. All 15 PNG + SVG charts in [charts/phase-11-3/](charts/phase-11-3/) were generated strictly from measured JSON data by [plot_phase113.py](../../scripts/plot_phase113.py).
 
 ---
 
 ## 1. Parallel FP32 Reductions (Sum & Max)
 
-Implementation: [reduce.cu](../../../native/cuda/reduce.cu) | Wrapper: [reduce.py](../../../engine/native/reduce.py)
+Implementation: [reduce.cu](../../native/cuda/reduce.cu) | Wrapper: [reduce.py](../../engine/native/reduce.py)
 
 | N (FP32) | Bytes | Naive (ms) | SharedTree (ms) | WarpShuffle (ms) | Hierarchical (ms) | Hier Eff. BW (GB/s) | PyTorch Sum (ms) | PyTorch BW (GB/s) | NumPy CPU (ms) | CPU FP64 (ms) | Hier Rel. Err vs FP64 |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -37,7 +37,7 @@ Charts: `01_reduction_latency`, `02_reduction_bandwidth`, `03_reduction_block_sw
 
 ## 2. FP32 Row-Major GEMM (Strict IEEE FP32, TF32 OFF)
 
-Implementation: [gemm.cu](../../../native/cuda/gemm.cu) | Wrapper: [gemm.py](../../../engine/native/gemm.py)
+Implementation: [gemm.cu](../../native/cuda/gemm.cu) | Wrapper: [gemm.py](../../engine/native/gemm.py)
 
 | Shape (M×N×K) | Role | Min AI (FLOP/B) | Naive (GF/s) | Tiled 8 | Tiled 16 | Tiled 32 | Reg-Blocked (64×64) | cuBLAS Pedantic | PyTorch CUDA FP32 | NumPy CPU | PyTorch CPU |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -64,7 +64,7 @@ Charts: `05_gemm_gflops_square`, `06_gemm_tile_sensitivity`, `07_gemm_rectangula
 
 ## 3. Batched Softmax & Fused Softmax + Top-K
 
-Implementation: [postprocess.cu](../../../native/cuda/postprocess.cu) | Wrapper: [postprocess.py](../../../engine/native/postprocess.py)
+Implementation: [postprocess.cu](../../native/cuda/postprocess.cu) | Wrapper: [postprocess.py](../../engine/native/postprocess.py)
 
 ### Softmax (`B=32`, resident kernel median latency in ms)
 
@@ -107,7 +107,7 @@ Captured via `$HOME/opt/cuda-13.2/bin/nsys profile --stats=true ./native/build/t
 
 ## 5. Paired ImageNetV2 Postprocessing Evaluation (`1,000` Unique Samples, 5 Alternating Trials)
 
-Script: [eval_phase113_imagenetv2.py](../../../scripts/eval_phase113_imagenetv2.py) | `batch_size = 32`, strict FP32 (`TF32 = False`), paired pre-cached logits eliminating JPEG decode jitter.
+Script: [eval_phase113_imagenetv2.py](../../scripts/eval_phase113_imagenetv2.py) | `batch_size = 32`, strict FP32 (`TF32 = False`), paired pre-cached logits eliminating JPEG decode jitter.
 
 | Model (Fwd Infer ms) | Method | Kernel (ms) | Total (ms) | Throughput (img/s) | D2H Bytes | Top-1 / Top-5 Acc | Exact Agree (T1 / T5) | Max Prob Err vs FP64 | Post-Run SMI |
 |---|---|---:|---:|---:|---:|---|---|---:|---|

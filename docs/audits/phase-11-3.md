@@ -57,11 +57,11 @@ All 14 cases matched probability values identically (`atol=1e-6, rtol=1e-5, equa
 | `single_pos_inf`, `mixed_pos_neg_inf` | No | Fused preserves finite logit order behind `+Inf`; Separate collapses all non-Inf probs to `0.0` → lower-index tie break |
 | `extreme_finite` (`[1000,999,-1000,998,0]`), `subnormal_underflow_ties` (`[0,-104,-105,-106,-104.5,-200]`) | No | **FP32 underflow changes Separate ranking:** `exp(-1000)`/`exp(-104)` flush to `0.0`, causing ties; Fused preserves true logit ordering |
 
-**Fail-closed output policy:** Added `validate_topk_outputs()` in [postprocess.py](../../../engine/native/postprocess.py) rejecting `NaN`, `±Inf`, out-of-range indices, duplicate indices, probability bounds outside `[0, 1]`, and row sums `> 1 + tol` with `EngineError(EngineErrorCode.BACKEND_ERROR)` (diagnostic opt-out available via `fail_closed_nonfinite=False`). Production routing remains untouched.
+**Fail-closed output policy:** Added `validate_topk_outputs()` in [postprocess.py](../../engine/native/postprocess.py) rejecting `NaN`, `±Inf`, out-of-range indices, duplicate indices, probability bounds outside `[0, 1]`, and row sums `> 1 + tol` with `EngineError(EngineErrorCode.BACKEND_ERROR)` (diagnostic opt-out available via `fail_closed_nonfinite=False`). Production routing remains untouched.
 
 ### 5.2 C++ Ownership & Error-Translation Hardening
-- **`PostprocessWorkspace::download_topk`** in [postprocess.cu](../../../native/cuda/postprocess.cu) now rejects `expected_generation < 1` directly in **C++** (not just Python), closing the direct-C++ bypass; verified by `test_phase113_cpp` and all 4 Compute Sanitizers (`0` leaks, `0` hazards, `0` errors).
-- **Consistent structured error mapping:** Reused `_translate_native_error` from `engine/native/preprocess.py` across [reduce.py](../../../engine/native/reduce.py), [gemm.py](../../../engine/native/gemm.py), and [postprocess.py](../../../engine/native/postprocess.py) (`UNSUPPORTED_DEVICE` / `BACKEND_ERROR` / `INVALID_INPUT`).
+- **`PostprocessWorkspace::download_topk`** in [postprocess.cu](../../native/cuda/postprocess.cu) now rejects `expected_generation < 1` directly in **C++** (not just Python), closing the direct-C++ bypass; verified by `test_phase113_cpp` and all 4 Compute Sanitizers (`0` leaks, `0` hazards, `0` errors).
+- **Consistent structured error mapping:** Reused `_translate_native_error` from `engine/native/preprocess.py` across [reduce.py](../../engine/native/reduce.py), [gemm.py](../../engine/native/gemm.py), and [postprocess.py](../../engine/native/postprocess.py) (`UNSUPPORTED_DEVICE` / `BACKEND_ERROR` / `INVALID_INPUT`).
 
 ### 5.3 Development Database Hygiene & Safety Guard
 - **Root cause of leftover `pg-test-resnet` row:** `created_at = 2026-12-24 22:26:53.368864+00` (`27` total rows in dev DB `infergrid`), written during an earlier Phase 9 run before disposable-DB enforcement existed. Existing dev data was **not** deleted.
