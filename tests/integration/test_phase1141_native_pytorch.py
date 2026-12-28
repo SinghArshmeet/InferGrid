@@ -243,7 +243,7 @@ def test_native_eligibility_input_validation_and_batch_keys_cpu() -> None:
 
     for backend, dev, prec, tf32, mean, classes, expected_code in (
         (
-            "onnxruntime",
+            "unknown_backend",
             DeviceKind.CUDA,
             PrecisionKind.FP32,
             False,
@@ -252,7 +252,7 @@ def test_native_eligibility_input_validation_and_batch_keys_cpu() -> None:
             EngineErrorCode.UNSUPPORTED_BACKEND,
         ),
         (
-            "tensorrt",
+            "jax",
             DeviceKind.CUDA,
             PrecisionKind.FP32,
             False,
