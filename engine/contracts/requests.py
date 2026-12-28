@@ -11,6 +11,7 @@ from engine.contracts.configuration import (
     PrecisionKind,
     TensorDType,
 )
+from engine.contracts.native_exec import NativeExecutionConfig
 
 
 @dataclass(frozen=True)
@@ -61,6 +62,7 @@ class InferenceRequest:
     precision: PrecisionKind | None = None
     execution_mode: ExecutionMode | None = None
     deadline_ms: float | None = None
+    native_exec: NativeExecutionConfig | None = None
 
     def __post_init__(self) -> None:
         if not self.request_id.strip():

@@ -417,3 +417,83 @@ def enforce_precision_eligibility(
         )
 
     return rec
+
+
+def enforce_native_exec_eligibility(
+    *,
+    spec_backend: str,
+    device: DeviceKind,
+    precision: PrecisionKind,
+    allow_tf32: bool,
+    normalize_input: bool,
+    spec_input_mean: tuple[float, ...],
+    spec_input_std: tuple[float, ...],
+    spec_output_classes: int,
+    native_exec: object | None,
+    execution_mode: ExecutionMode,
+) -> None:
+    """Enforce Phase 11.4.1 scope and configuration safety for native CUDA acceleration.
+
+    - Standard mode (``None`` or ``mode=STANDARD``) is a no-op, preserving existing paths.
+    - Accelerated modes strictly require PyTorch + CUDA + FP32 + ``allow_tf32=False``.
+    - Double normalization and mismatched preprocessing constants are rejected.
+    - Top-K bounds are checked against loaded model output classes.
+    """
+    from engine.contracts.native_exec import NativeExecutionConfig
+
+    if native_exec is None:
+        return
+    if not isinstance(native_exec, NativeExecutionConfig):
+        raise EngineError(
+            EngineErrorCode.INVALID_INPUT,
+            "Invalid native_exec configuration object.",
+        )
+    if not native_exec.is_accelerated:
+        return
+
+    if spec_backend != "pytorch":
+        raise EngineError(
+            EngineErrorCode.UNSUPPORTED_BACKEND,
+            f"Native CUDA acceleration is only integrated for 'pytorch' in Phase 11.4.1 "
+            f"(got backend='{spec_backend}').",
+        )
+    if device is not DeviceKind.CUDA:
+        raise EngineError(
+            EngineErrorCode.UNSUPPORTED_DEVICE,
+            f"Native CUDA acceleration requires device='cuda' (got '{device.value}').",
+        )
+    if precision is not PrecisionKind.FP32:
+        raise EngineError(
+            EngineErrorCode.UNSUPPORTED_PRECISION,
+            f"Native CUDA acceleration currently targets strict FP32 only "
+            f"(got precision='{precision.value}').",
+        )
+    if allow_tf32 and execution_mode is ExecutionMode.STANDARD:
+        raise EngineError(
+            EngineErrorCode.PRECISION_NOT_VALIDATED,
+            "Native CUDA acceleration requires allow_tf32=False under STANDARD mode.",
+        )
+
+    if (
+        native_exec.uses_native_preprocess
+        and normalize_input
+        and (
+            tuple(float(v) for v in spec_input_mean)
+            != tuple(float(v) for v in native_exec.input_mean)
+            or tuple(float(v) for v in spec_input_std)
+            != tuple(float(v) for v in native_exec.input_std)
+        )
+    ):
+        # Ensure exact normalization constants match when replacing PyTorch normalization.
+        raise EngineError(
+            EngineErrorCode.INVALID_INPUT,
+            "Native preprocessing mean/std do not match ModelSpec normalization constants.",
+        )
+
+    if native_exec.uses_native_postprocess:
+        top_k = int(native_exec.top_k or 0)
+        if spec_output_classes <= 0 or top_k > spec_output_classes:
+            raise EngineError(
+                EngineErrorCode.INVALID_INPUT,
+                f"Requested top_k={top_k} exceeds model output classes ({spec_output_classes}).",
+            )
