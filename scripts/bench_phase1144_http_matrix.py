@@ -789,9 +789,7 @@ async def async_main() -> None:
             f32 = np.ascontiguousarray(u8.astype(np.float32).transpose(0, 3, 1, 2) / 255.0)
             u8_bytes, f32_bytes = u8.tobytes(), f32.tobytes()
 
-            async with httpx.AsyncClient(
-                base_url=base_url, timeout=30.0, trust_env=False
-            ) as cli:
+            async with httpx.AsyncClient(base_url=base_url, timeout=30.0, trust_env=False) as cli:
                 lr = await cli.post(
                     "/api/v1/auth/login", json={"email": admin_email, "password": admin_pw}
                 )
