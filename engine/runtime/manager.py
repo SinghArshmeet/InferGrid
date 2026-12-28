@@ -12,6 +12,14 @@ from engine.batching.contracts import BatchCompatibilityKey, BatchingConfig, Bat
 from engine.batching.scheduler import DynamicBatchScheduler
 from engine.contracts.configuration import DeviceKind, ModelIdentity, ModelSpec
 from engine.contracts.metadata import HardwareCapabilities, ModelStatus, RuntimeHealth
+from engine.contracts.native_exec import (
+    CompactTopKOutput,
+    InputLayout,
+    NativeAccelerationMode,
+    NativeExecutionConfig,
+    OutputMode,
+    estimate_native_workspace_bytes,
+)
 from engine.contracts.requests import InferenceRequest
 from engine.contracts.responses import InferenceResponse, InferenceTiming
 from engine.memory.contracts import (
@@ -28,6 +36,7 @@ from engine.runtime.exceptions import EngineError, EngineErrorCode
 from engine.runtime.precision import (
     ArtifactBatchValidationSnapshot,
     enforce_artifact_batch_eligibility,
+    enforce_native_exec_eligibility,
     format_execution_config_signature,
 )
 from engine.runtime.validation import validate_input_payload
@@ -376,6 +385,33 @@ class RuntimeManager:
             profile=profile,
             safety_multiplier=self._memory_config.workspace_safety_multiplier,
         )
+        if compat_key.native_mode != "standard":
+            eff_nat = NativeExecutionConfig(
+                mode=NativeAccelerationMode(compat_key.native_mode),
+                input_layout=InputLayout(compat_key.input_layout),
+                preprocessing_id=compat_key.preprocessing_id,
+                input_mean=compat_key.native_input_mean,
+                input_std=compat_key.native_input_std,
+                output_mode=OutputMode(compat_key.output_mode),
+                top_k=compat_key.top_k,
+                validation_profile_id=compat_key.validation_profile_id,
+            )
+            in_chw = (
+                (
+                    int(spec.input_spec.shape[1]),
+                    int(spec.input_spec.shape[2]),
+                    int(spec.input_spec.shape[3]),
+                )
+                if len(spec.input_spec.shape) == 4
+                else (3, 1, 1)
+            )
+            out_cls = int(spec.output_spec.shape[-1]) if spec.output_spec.shape[-1] > 0 else 0
+            est_ws += estimate_native_workspace_bytes(
+                native_exec=eff_nat,
+                batch_size=batch_size,
+                input_chw=in_chw,
+                num_classes=out_cls,
+            )
         trigger_refresh = False
         result: tuple[bool, str] | None = None
         now = self._clock_ns()
@@ -841,7 +877,27 @@ class RuntimeManager:
                     expected_input_signature=expected_sig,
                     expected_backend=cfg.backend.value,
                 )
-                validate_input_payload(spec, request.tensor)
+                eff_native = (
+                    request.native_exec if request.native_exec is not None else spec.native_exec
+                )
+                out_cls = (
+                    int(spec.output_spec.shape[-1])
+                    if spec.output_spec.shape and spec.output_spec.shape[-1] > 0
+                    else 0
+                )
+                enforce_native_exec_eligibility(
+                    spec_backend=cfg.backend.value,
+                    device=cfg.device,
+                    precision=cfg.precision.requested,
+                    allow_tf32=cfg.precision.allow_tf32,
+                    normalize_input=spec.normalize_input,
+                    spec_input_mean=spec.input_mean,
+                    spec_input_std=spec.input_std,
+                    spec_output_classes=out_cls,
+                    native_exec=eff_native,
+                    execution_mode=mode,
+                )
+                validate_input_payload(spec, request.tensor, native_exec=eff_native)
             except EngineError:
                 self._counters.inc_rejected()
                 raise
@@ -889,6 +945,26 @@ class RuntimeManager:
                     profile=prof,
                     safety_multiplier=self._memory_config.workspace_safety_multiplier,
                 )
+                in_chw = (
+                    (
+                        int(spec.input_spec.shape[1]),
+                        int(spec.input_spec.shape[2]),
+                        int(spec.input_spec.shape[3]),
+                    )
+                    if len(spec.input_spec.shape) == 4
+                    else (3, 1, 1)
+                )
+                out_cls_m = (
+                    int(spec.output_spec.shape[-1])
+                    if spec.output_spec.shape and spec.output_spec.shape[-1] > 0
+                    else 0
+                )
+                est_ws += estimate_native_workspace_bytes(
+                    native_exec=eff_native,
+                    batch_size=int(request.tensor.shape[0]),
+                    input_chw=in_chw,
+                    num_classes=out_cls_m,
+                )
         if est_ws > 0:
             self._reserve_workspace(request.request_id, est_ws)
 
@@ -903,6 +979,8 @@ class RuntimeManager:
             ),
             "tensor": tensor_header_from_payload(request.tensor),
         }
+        if eff_native is not None:
+            payload["native_exec"] = eff_native.to_dict()
         return admission_ns, payload
 
     def _finalize_request_id(self, request_id: str, model_key: str | None = None) -> None:
@@ -937,8 +1015,34 @@ class RuntimeManager:
             worker_total_ms=raw_timing.worker_total_ms,
             ipc_overhead_ms=round(ipc_overhead_ms, 4),
             total_ms=round(total_ms, 4),
+            preprocess_ms=raw_timing.preprocess_ms,
+            postprocess_ms=raw_timing.postprocess_ms,
+            input_bytes=raw_timing.input_bytes,
+            output_bytes=raw_timing.output_bytes,
+            native_mode=raw_timing.native_mode,
+            workspace_reused=raw_timing.workspace_reused,
         )
-        out_payload = tensor_payload_from_parts(body["tensor"], msg.binary)
+        compact_meta = body.get("compact_topk")
+        classification_out: CompactTopKOutput | None = None
+        if isinstance(compact_meta, dict):
+            prob_len = int(compact_meta["probabilities_bytes"])
+            idx_len = int(compact_meta["indices_bytes"])
+            prob_bytes = msg.binary[:prob_len]
+            idx_bytes = msg.binary[prob_len : prob_len + idx_len]
+            classification_out = CompactTopKOutput(
+                batch_size=int(compact_meta["batch_size"]),
+                k=int(compact_meta["k"]),
+                full_classes=int(compact_meta["full_classes"]),
+                probabilities_data=prob_bytes,
+                indices_data=idx_bytes,
+                normalization_mode=str(
+                    compact_meta.get("normalization_mode", "full_distribution_online_softmax")
+                ),
+                tie_breaking=str(compact_meta.get("tie_breaking", "lower_index_wins")),
+            )
+            out_payload = tensor_payload_from_parts(body["tensor"], prob_bytes)
+        else:
+            out_payload = tensor_payload_from_parts(body["tensor"], msg.binary)
         return InferenceResponse(
             request_id=request.request_id,
             model=request.model,
@@ -950,6 +1054,7 @@ class RuntimeManager:
             output=out_payload,
             timing=timing,
             worker_pid=int(body["worker_pid"]) if body.get("worker_pid") is not None else None,
+            classification_output=classification_out,
         )
 
     def _make_completion_hook(

@@ -35,6 +35,7 @@ from engine.contracts.metadata import (
     ModelMetadata,
     ModelStatus,
 )
+from engine.contracts.native_exec import NativeExecutionConfig
 from engine.contracts.requests import TensorPayload
 from engine.contracts.responses import InferenceTiming, MemoryUsage
 from engine.memory.contracts import GpuMemorySnapshot, MemoryPressureLevel
@@ -240,6 +241,8 @@ def model_spec_to_dict(spec: ModelSpec) -> dict[str, Any]:
     }
     if spec.validation_snapshot is not None:
         out["validation_snapshot"] = validation_snapshot_to_dict(spec.validation_snapshot)
+    if spec.native_exec is not None:
+        out["native_exec"] = spec.native_exec.to_dict()
     return out
 
 
@@ -297,6 +300,11 @@ def model_spec_from_dict(data: dict[str, Any]) -> ModelSpec:
             trt_fp16_io=bool(cfg.get("trt_fp16_io", False)),
         ),
         validation_snapshot=validation_snapshot_from_dict(data.get("validation_snapshot")),
+        native_exec=(
+            NativeExecutionConfig.from_dict(data["native_exec"])
+            if data.get("native_exec") is not None
+            else None
+        ),
     )
 
 
@@ -506,6 +514,12 @@ def timing_to_dict(timing: InferenceTiming) -> dict[str, Any]:
         "worker_total_ms": timing.worker_total_ms,
         "ipc_overhead_ms": timing.ipc_overhead_ms,
         "total_ms": timing.total_ms,
+        "preprocess_ms": timing.preprocess_ms,
+        "postprocess_ms": timing.postprocess_ms,
+        "input_bytes": timing.input_bytes,
+        "output_bytes": timing.output_bytes,
+        "native_mode": timing.native_mode,
+        "workspace_reused": timing.workspace_reused,
     }
 
 
@@ -521,6 +535,12 @@ def timing_from_dict(data: dict[str, Any]) -> InferenceTiming:
         worker_total_ms=float(data["worker_total_ms"]),
         ipc_overhead_ms=float(data["ipc_overhead_ms"]),
         total_ms=float(data["total_ms"]),
+        preprocess_ms=float(data.get("preprocess_ms", 0.0)),
+        postprocess_ms=float(data.get("postprocess_ms", 0.0)),
+        input_bytes=int(data.get("input_bytes", 0)),
+        output_bytes=int(data.get("output_bytes", 0)),
+        native_mode=str(data.get("native_mode", "standard")),
+        workspace_reused=bool(data.get("workspace_reused", False)),
     )
 
 

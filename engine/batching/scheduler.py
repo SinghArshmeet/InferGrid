@@ -22,14 +22,17 @@ from engine.batching.contracts import (
 )
 from engine.batching.telemetry import BatchSchedulerTelemetry
 from engine.contracts.configuration import ExecutionMode, ModelSpec, PrecisionKind
+from engine.contracts.native_exec import CompactTopKOutput
 from engine.contracts.requests import InferenceRequest, TensorPayload
 from engine.contracts.responses import InferenceResponse, InferenceTiming
 from engine.runtime.exceptions import EngineError, EngineErrorCode
 from engine.runtime.precision import (
     ArtifactBatchValidationSnapshot,
     enforce_artifact_batch_eligibility,
+    enforce_native_exec_eligibility,
     format_execution_config_signature,
 )
+from engine.runtime.validation import validate_input_payload
 from engine.workers.protocol import MAX_FRAME_BYTES
 
 _IPC_HEADER_MARGIN_BYTES = 1024 * 1024  # 1 MiB margin for JSON headers
@@ -186,6 +189,35 @@ class DynamicBatchScheduler:
             )
 
         compat_key = BatchCompatibilityKey.from_spec_and_request(spec, request)
+        eff_native = request.native_exec if request.native_exec is not None else spec.native_exec
+        eff_mode_req = (
+            request.execution_mode
+            if request.execution_mode is not None
+            else spec.backend_config.precision.execution_mode
+        )
+        out_cls = (
+            int(spec.output_spec.shape[-1])
+            if spec.output_spec.shape and spec.output_spec.shape[-1] > 0
+            else 0
+        )
+        try:
+            enforce_native_exec_eligibility(
+                spec_backend=spec.backend_config.backend.value,
+                device=spec.backend_config.device,
+                precision=spec.backend_config.precision.requested,
+                allow_tf32=spec.backend_config.precision.allow_tf32,
+                normalize_input=spec.normalize_input,
+                spec_input_mean=spec.input_mean,
+                spec_input_std=spec.input_std,
+                spec_output_classes=out_cls,
+                native_exec=eff_native,
+                execution_mode=eff_mode_req,
+            )
+            if eff_native is not None and eff_native.is_accelerated:
+                validate_input_payload(spec, request.tensor, native_exec=eff_native)
+        except EngineError:
+            self._telemetry.inc_rejected()
+            raise
 
         # Resolve latest validation snapshot before admission so stale approvals cannot queue.
         live_snap = (
@@ -364,6 +396,8 @@ class DynamicBatchScheduler:
                     self._last_dispatched_idx -= 1
 
     def _output_frame_bytes(self, compat_key: BatchCompatibilityKey, batch_size: int) -> int:
+        if compat_key.output_mode == "topk_probs_indices" and compat_key.top_k is not None:
+            return batch_size * int(compat_key.top_k) * 12
         elems_per_sample = (
             math.prod(compat_key.output_non_batch_shape) if compat_key.output_non_batch_shape else 1
         )
@@ -711,6 +745,11 @@ class DynamicBatchScheduler:
         if latest_snap is not head_spec.validation_snapshot:
             head_spec = replace(head_spec, validation_snapshot=latest_snap)
 
+        head_native = (
+            picked[0].request.native_exec
+            if picked[0].request.native_exec is not None
+            else head_spec.native_exec
+        )
         batch = ScheduledBatch(
             batch_id=batch_id,
             compat_key=chosen_key,
@@ -724,6 +763,7 @@ class DynamicBatchScheduler:
             precision=PrecisionKind(chosen_key.precision),
             execution_mode=ExecutionMode(chosen_key.execution_mode),
             spec=head_spec,
+            native_exec=head_native,
         )
         self._in_flight_batches += 1
         self._increment_in_flight(chosen_key.runtime_key, len(picked))
@@ -944,6 +984,7 @@ class DynamicBatchScheduler:
                 tensor=merged_tensor,
                 precision=batch.precision,
                 execution_mode=batch.execution_mode,
+                native_exec=batch.native_exec,
             )
 
             # Compute widest remaining caller timeout (if every caller specified one)
@@ -1001,6 +1042,21 @@ class DynamicBatchScheduler:
     def _validate_batch_response(self, batch: ScheduledBatch, response: InferenceResponse) -> None:
         out = response.output
         compat = batch.compat_key
+        if compat.output_mode == "topk_probs_indices":
+            cls_out = response.classification_output
+            exp_k = int(compat.top_k or 0)
+            if cls_out is None:
+                raise EngineError(
+                    EngineErrorCode.BACKEND_ERROR,
+                    "Missing compact Top-K classification_output in batch response.",
+                )
+            if cls_out.batch_size != batch.total_samples or cls_out.k != exp_k:
+                raise EngineError(
+                    EngineErrorCode.BACKEND_ERROR,
+                    f"Compact Top-K batch mismatch: expected ({batch.total_samples}, {exp_k}), "
+                    f"got ({cls_out.batch_size}, {cls_out.k}).",
+                )
+            return
         if out.dtype is not compat.output_dtype:
             raise EngineError(
                 EngineErrorCode.BACKEND_ERROR,
@@ -1020,6 +1076,12 @@ class DynamicBatchScheduler:
         done_ns = self._clock_ns()
         out = response.output
         compat = batch.compat_key
+        is_topk = (
+            compat.output_mode == "topk_probs_indices"
+            and response.classification_output is not None
+        )
+        cls_out = response.classification_output
+        topk_k = int(compat.top_k or 0)
         elems_per_sample = (
             math.prod(compat.output_non_batch_shape) if compat.output_non_batch_shape else 1
         )
@@ -1035,14 +1097,38 @@ class DynamicBatchScheduler:
 
         raw = out.data
         for item, (start, end) in zip(batch.items, batch.offsets, strict=True):
-            byte_start = start * bytes_per_sample
-            byte_end = end * bytes_per_sample
-            item_out = TensorPayload(
-                name=compat.output_name,
-                shape=(end - start, *compat.output_non_batch_shape),
-                dtype=out.dtype,
-                data=raw[byte_start:byte_end],
-            )
+            item_cls_out: CompactTopKOutput | None = None
+            if is_topk and cls_out is not None:
+                p_start, p_end = start * topk_k * 4, end * topk_k * 4
+                i_start, i_end = start * topk_k * 8, end * topk_k * 8
+                p_slice = cls_out.probabilities_data[p_start:p_end]
+                i_slice = cls_out.indices_data[i_start:i_end]
+                item_cls_out = CompactTopKOutput(
+                    batch_size=end - start,
+                    k=topk_k,
+                    full_classes=cls_out.full_classes,
+                    probabilities_data=p_slice,
+                    indices_data=i_slice,
+                    normalization_mode=cls_out.normalization_mode,
+                    tie_breaking=cls_out.tie_breaking,
+                )
+                item_out = TensorPayload(
+                    name=out.name,
+                    shape=(end - start, topk_k),
+                    dtype=out.dtype,
+                    data=p_slice,
+                )
+                item_out_bytes = item_cls_out.total_bytes
+            else:
+                byte_start = start * bytes_per_sample
+                byte_end = end * bytes_per_sample
+                item_out = TensorPayload(
+                    name=compat.output_name,
+                    shape=(end - start, *compat.output_non_batch_shape),
+                    dtype=out.dtype,
+                    data=raw[byte_start:byte_end],
+                )
+                item_out_bytes = item_out.byte_size
             queue_wait_ms = max(0.0, (batch.formed_ns - item.enqueued_ns) / 1_000_000.0)
             total_ms = max(0.0, (done_ns - item.admission_ns) / 1_000_000.0)
             item_timing = InferenceTiming(
@@ -1056,6 +1142,12 @@ class DynamicBatchScheduler:
                 worker_total_ms=response.timing.worker_total_ms,
                 ipc_overhead_ms=response.timing.ipc_overhead_ms,
                 total_ms=round(total_ms, 4),
+                preprocess_ms=response.timing.preprocess_ms,
+                postprocess_ms=response.timing.postprocess_ms,
+                input_bytes=item.request.tensor.byte_size,
+                output_bytes=item_out_bytes,
+                native_mode=response.timing.native_mode,
+                workspace_reused=response.timing.workspace_reused,
             )
             item_resp = InferenceResponse(
                 request_id=item.request.request_id,
@@ -1071,6 +1163,7 @@ class DynamicBatchScheduler:
                 batch_queue_wait_ms=round(queue_wait_ms, 4),
                 batch_exec_ms=round(response.timing.model_exec_ms, 4),
                 is_batched=len(batch.items) > 1 or batch.total_samples > item.sample_count,
+                classification_output=item_cls_out,
             )
             self._active_request_ids.discard(item.request.request_id)
             self._outstanding_requests = max(0, self._outstanding_requests - 1)

@@ -16,11 +16,15 @@ from engine.backends.factory import create_backend
 from engine.contracts.backend import InferenceBackend
 from engine.contracts.configuration import BackendType, DeviceKind, ExecutionMode, ModelSpec
 from engine.contracts.metadata import HardwareCapabilities, ModelLifecycleState, ModelStatus
+from engine.contracts.native_exec import NativeExecutionConfig
 from engine.contracts.responses import MemoryUsage
 from engine.memory.telemetry import collect_cuda_memory_snapshot
 from engine.runtime.exceptions import EngineError, EngineErrorCode
 from engine.runtime.lifecycle import ModelLifecycleController
-from engine.runtime.precision import enforce_artifact_batch_eligibility
+from engine.runtime.precision import (
+    enforce_artifact_batch_eligibility,
+    enforce_native_exec_eligibility,
+)
 from engine.telemetry.timing import elapsed_ms, now_ns
 from engine.workers.protocol import (
     PROTOCOL_VERSION,
@@ -371,6 +375,12 @@ class _WorkerState:
             )
 
         in_payload = tensor_payload_from_parts(payload["tensor"], binary)
+        raw_native = payload.get("native_exec")
+        req_native = (
+            NativeExecutionConfig.from_dict(raw_native)
+            if isinstance(raw_native, dict)
+            else slot.spec.native_exec
+        )
 
         cfg = slot.spec.backend_config
         req_prec = payload.get("precision")
@@ -397,29 +407,67 @@ class _WorkerState:
             batch_size=in_payload.shape[0],
             execution_mode=exec_mode,
         )
+        out_shape = slot.spec.output_spec.shape
+        out_classes = int(out_shape[-1]) if out_shape and out_shape[-1] > 0 else 0
+        enforce_native_exec_eligibility(
+            spec_backend=cfg.backend.value,
+            device=cfg.device,
+            precision=cfg.precision.requested,
+            allow_tf32=cfg.precision.allow_tf32,
+            normalize_input=slot.spec.normalize_input,
+            spec_input_mean=slot.spec.input_mean,
+            spec_input_std=slot.spec.input_std,
+            spec_output_classes=out_classes,
+            native_exec=req_native,
+            execution_mode=exec_mode,
+        )
 
-        slot.backend.validate(in_payload)
+        from engine.backends.pytorch import PyTorchBackend
+
+        if isinstance(slot.backend, PyTorchBackend):
+            slot.backend.validate(in_payload, native_exec=req_native)
+        else:
+            slot.backend.validate(in_payload)
         slot.in_flight_requests += 1
         try:
             queue_wait_ms = elapsed_ms(admission_ns)
-            out_payload, timing = slot.backend.infer(in_payload, admission_ns)
+            compact_out = None
+            if isinstance(slot.backend, PyTorchBackend):
+                out_payload, timing, compact_out = slot.backend.infer_with_native(
+                    in_payload,
+                    admission_ns,
+                    native_exec=req_native,
+                )
+            else:
+                out_payload, timing = slot.backend.infer(in_payload, admission_ns)
             adjusted_timing = {
                 **timing_to_dict(timing),
                 "queue_wait_ms": round(queue_wait_ms, 4),
             }
-            return (
-                {
-                    "request_id": payload["request_id"],
-                    "model": payload["identity"],
-                    "backend": cfg.backend.value,
-                    "device": cfg.device.value,
-                    "precision": cfg.precision.requested.value,
-                    "worker_pid": self.pid,
-                    "tensor": tensor_header_from_payload(out_payload),
-                    "timing": adjusted_timing,
-                },
-                out_payload.data,
-            )
+            resp_payload: dict[str, Any] = {
+                "request_id": payload["request_id"],
+                "model": payload["identity"],
+                "backend": cfg.backend.value,
+                "device": cfg.device.value,
+                "precision": cfg.precision.requested.value,
+                "worker_pid": self.pid,
+                "tensor": tensor_header_from_payload(out_payload),
+                "timing": adjusted_timing,
+            }
+            resp_binary = out_payload.data
+            if compact_out is not None:
+                resp_payload["compact_topk"] = {
+                    "batch_size": compact_out.batch_size,
+                    "k": compact_out.k,
+                    "full_classes": compact_out.full_classes,
+                    "normalization_mode": compact_out.normalization_mode,
+                    "tie_breaking": compact_out.tie_breaking,
+                    "probabilities_bytes": len(compact_out.probabilities_data),
+                    "indices_bytes": len(compact_out.indices_data),
+                }
+                # Zero full-logits transfer over IPC: probs_bytes + indices_bytes only!
+                resp_binary = compact_out.probabilities_data + compact_out.indices_data
+            return resp_payload, resp_binary
         except EngineError as exc:
             if exc.code is EngineErrorCode.OUT_OF_MEMORY:
                 self.oom_count += 1
