@@ -319,6 +319,16 @@ async def test_live_http_native_cuda_all_four_modes_and_security(tmp_path: Path)
                 source_path=ckpt,
                 artifact_format=ArtifactFormat.PYTORCH_STATE_DICT,
             )
+            from engine.runtime.precision import format_execution_config_signature
+
+            norm_sig = format_execution_config_signature(
+                input_signature="(-1,3,224,224):float32",
+                backend="pytorch",
+                device_type="cuda",
+                normalize_input=True,
+                input_mean=IMAGENET_DEFAULT_MEAN,
+                input_std=IMAGENET_DEFAULT_STD,
+            )
             for bs in (1, 2, 4):
                 await reg.record_validation_evidence(
                     artifact=art,
@@ -328,7 +338,7 @@ async def test_live_http_native_cuda_all_four_modes_and_security(tmp_path: Path)
                     device_hardware_identity=hw_id,
                     precision="fp32",
                     batch_size=bs,
-                    input_signature="(-1,3,224,224):float32",
+                    input_signature=norm_sig,
                     validation_policy_version="combined_v1",
                     numerical_metrics={"source": "p1143_e2e"},
                     validation_status=ValidationOutcome.VALIDATED_PASS,

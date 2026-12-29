@@ -460,19 +460,17 @@ class PreprocessWorkspace:
             raise _translate_native_error(exc) from exc
         return np.asarray(out, dtype=np.float32)
 
-    def copy_output_to_device_ptr(
+    def _copy_output_to_device_ptr(
         self,
         dst_device_ptr: int,
         count: int,
         *,
         expected_generation: int,
     ) -> None:
-        """Low-level expert API copying into a validated CUDA device-memory pointer.
+        """Internal low-level helper copying into a validated CUDA device-memory pointer.
 
-        Caller MUST guarantee ``dst_device_ptr`` remains alive and holds at least
-        ``count * 4`` writable bytes on ``self.device_index``. Requires
-        ``expected_generation >= 1`` to prevent cross-request silent overwrite reads.
-        Prefer ``copy_output_to_torch_tensor()`` or ``run_fused_to_torch_tensor()``.
+        Not part of the public API. External callers MUST use the owner-aware
+        ``copy_output_to_torch_tensor()`` or ``run_fused_to_torch_tensor()`` interfaces.
         """
         if expected_generation < 1:
             raise EngineError(
@@ -480,7 +478,7 @@ class PreprocessWorkspace:
                 "expected_generation must be >= 1 to enforce request-level output ownership.",
             )
         try:
-            self._inner.copy_output_to_device_ptr(dst_device_ptr, count, expected_generation)
+            self._inner._copy_output_to_device_ptr(dst_device_ptr, count, expected_generation)
         except (ValueError, TypeError, RuntimeError) as exc:
             raise _translate_native_error(exc) from exc
 
@@ -539,7 +537,7 @@ class PreprocessWorkspace:
 
         torch.cuda.current_stream(dst_dev_idx).synchronize()
         count = int(batch) * 3 * int(height) * int(width)
-        self.copy_output_to_device_ptr(
+        self._copy_output_to_device_ptr(
             int(dst_tensor.data_ptr()),
             count,
             expected_generation=expected_generation,

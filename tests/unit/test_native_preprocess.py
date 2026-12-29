@@ -124,7 +124,7 @@ def test_preprocess_wrapper_contract_without_gpu(monkeypatch: pytest.MonkeyPatch
         def download_output(self, b: int, h: int, w: int, _expected_gen: int = 0) -> Any:
             return np.zeros((b, 3, h, w), dtype=np.float32)
 
-        def copy_output_to_device_ptr(self, ptr: int, _count: int, _expected_gen: int = 0) -> None:
+        def _copy_output_to_device_ptr(self, ptr: int, _count: int, _expected_gen: int = 0) -> None:
             if ptr == 0:
                 raise ValueError("null device ptr")
 
@@ -186,8 +186,9 @@ def test_preprocess_wrapper_contract_without_gpu(monkeypatch: pytest.MonkeyPatch
         ws.download_output(1, 4, 4, expected_generation=0)
     assert exc_missing_gen.value.code is EngineErrorCode.INVALID_INPUT
     assert ws.download_output(1, 4, 4, expected_generation=1).shape == (1, 3, 4, 4)
+    assert not hasattr(PreprocessWorkspace, "copy_output_to_device_ptr")
     with pytest.raises(EngineError):
-        ws.copy_output_to_device_ptr(0, 48, expected_generation=1)
+        ws._copy_output_to_device_ptr(0, 48, expected_generation=1)
 
 
 @_REQUIRES_NATIVE_CUDA
@@ -320,9 +321,10 @@ def test_cuda_preprocess_patterns_standalone_and_d2d_copy() -> None:
         )
     assert exc_nc_dst.value.code is EngineErrorCode.INVALID_INPUT
 
-    # Raw pointer escape hatch rejects unregistered / host pointers cleanly.
+    # Private low-level helper rejects unregistered / host pointers cleanly.
+    assert not hasattr(ws, "copy_output_to_device_ptr")
     with pytest.raises(EngineError) as exc_host_ptr:
-        ws.copy_output_to_device_ptr(int(ch_pat.ctypes.data), ch_pat.size, expected_generation=gen)
+        ws._copy_output_to_device_ptr(int(ch_pat.ctypes.data), ch_pat.size, expected_generation=gen)
     assert exc_host_ptr.value.code is EngineErrorCode.INVALID_INPUT
 
     # Failed native execution (exceeds workspace capacity) invalidates previous output.

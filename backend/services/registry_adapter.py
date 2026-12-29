@@ -14,6 +14,7 @@ from engine.contracts.configuration import (
 )
 from engine.runtime.precision import (
     ArtifactBatchValidationSnapshot,
+    extract_normalization_config,
     format_execution_config_signature,
 )
 
@@ -272,6 +273,7 @@ async def resolve_verified_model_spec(
         in_shape = tuple(int(d) for d in version.input_schema["shape"])
         in_dtype = str(version.input_schema.get("dtype", "float32"))
         base_sig = f"({','.join(str(d) for d in in_shape)}):{in_dtype}"
+        norm_in, norm_mean, norm_std = extract_normalization_config(version.model_metadata)
         sig = format_execution_config_signature(
             input_signature=base_sig,
             backend=resolved_backend.value,
@@ -284,6 +286,9 @@ async def resolve_verified_model_spec(
             trt_profile_id=trt_profile_id,
             trt_builder_opt_level=trt_builder_opt_level,
             trt_fp16_io=trt_fp16_io,
+            normalize_input=norm_in,
+            input_mean=norm_mean,
+            input_std=norm_std,
         )
         evidence = match_validation_evidence(
             ev_list,

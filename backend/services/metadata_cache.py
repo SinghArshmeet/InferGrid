@@ -15,7 +15,7 @@ import asyncio
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
 
@@ -34,6 +34,7 @@ class ImmutableArtifactDescriptor:
     artifact_format: str
     sha256_digest: str
     size_bytes: int
+    model_metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

@@ -18,7 +18,11 @@ from engine.contracts.configuration import (
     TensorDType,
     TensorSpec,
 )
-from engine.runtime.precision import PrecisionValidationRecord, ValidationStatus
+from engine.runtime.precision import (
+    PrecisionValidationRecord,
+    ValidationStatus,
+    extract_normalization_config,
+)
 
 from backend.registry.contracts import (
     ArtifactRecord,
@@ -176,20 +180,7 @@ def build_engine_model_spec(
 
     in_schema = version.input_schema
     out_schema = version.output_schema
-    ver_meta = version.model_metadata or {}
-    norm_in = bool(ver_meta.get("normalize_input", False))
-    raw_mean = ver_meta.get("input_mean")
-    raw_std = ver_meta.get("input_std")
-    in_mean = (
-        tuple(float(v) for v in raw_mean)
-        if norm_in and isinstance(raw_mean, (list, tuple)) and len(raw_mean) > 0
-        else ()
-    )
-    in_std = (
-        tuple(float(v) for v in raw_std)
-        if norm_in and isinstance(raw_std, (list, tuple)) and len(raw_std) > 0
-        else ()
-    )
+    norm_in, in_mean, in_std = extract_normalization_config(version.model_metadata)
     return ModelSpec(
         identity=ModelIdentity(
             model_id=model.normalized_name,

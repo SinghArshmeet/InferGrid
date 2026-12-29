@@ -275,6 +275,9 @@ async def _register_all_models(
                             input_signature="(-1,3,224,224):float32",
                             backend="pytorch",
                             device_type="cuda",
+                            normalize_input=True,
+                            input_mean=IMAGENET_DEFAULT_MEAN,
+                            input_std=IMAGENET_DEFAULT_STD,
                         )
                         dep_extra: dict[str, Any] = {}
                     elif backend == "onnxruntime":
@@ -292,6 +295,9 @@ async def _register_all_models(
                             onnx_graph_opt_level="all",
                             onnx_enable_io_binding=True,
                             onnx_cudnn_conv_algo_search="DEFAULT",
+                            normalize_input=True,
+                            input_mean=IMAGENET_DEFAULT_MEAN,
+                            input_std=IMAGENET_DEFAULT_STD,
                         )
                         dep_extra = {
                             "onnx_graph_opt_level": "all",
@@ -315,6 +321,9 @@ async def _register_all_models(
                             trt_profile_id=trt_prof_id,
                             trt_builder_opt_level=3,
                             trt_fp16_io=False,
+                            normalize_input=True,
+                            input_mean=IMAGENET_DEFAULT_MEAN,
+                            input_std=IMAGENET_DEFAULT_STD,
                         )
                         dep_extra = {
                             "trt_source_onnx_sha256": trt_src_sha,

@@ -641,7 +641,7 @@ PYBIND11_MODULE(_infergrid_cuda, m) {
             py::arg("expected_generation") = 0
         )
         .def(
-            "copy_output_to_device_ptr",
+            "_copy_output_to_device_ptr",
             [](infergrid::PreprocessWorkspace& ws,
                std::uintptr_t dst_device_ptr,
                std::size_t count,

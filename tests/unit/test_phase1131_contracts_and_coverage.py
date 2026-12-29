@@ -400,7 +400,7 @@ def test_preprocess_and_availability_contracts_cpu(
         def download_output(self, *_a: Any) -> Any:
             raise RuntimeError("stale")
 
-        def copy_output_to_device_ptr(self, *_a: Any) -> None:
+        def _copy_output_to_device_ptr(self, *_a: Any) -> None:
             raise ValueError("null ptr")
 
     monkeypatch.setattr(
@@ -420,11 +420,11 @@ def test_preprocess_and_availability_contracts_cpu(
         (lambda: ws.download_output(1, 4, 4, expected_generation=0), EngineErrorCode.INVALID_INPUT),
         (lambda: ws.download_output(1, 4, 4, expected_generation=1), EngineErrorCode.BACKEND_ERROR),
         (
-            lambda: ws.copy_output_to_device_ptr(0, 16, expected_generation=0),
+            lambda: ws._copy_output_to_device_ptr(0, 16, expected_generation=0),
             EngineErrorCode.INVALID_INPUT,
         ),
         (
-            lambda: ws.copy_output_to_device_ptr(0, 16, expected_generation=1),
+            lambda: ws._copy_output_to_device_ptr(0, 16, expected_generation=1),
             EngineErrorCode.INVALID_INPUT,
         ),
         (

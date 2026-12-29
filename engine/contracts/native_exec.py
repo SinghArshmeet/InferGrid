@@ -207,6 +207,41 @@ class CompactTopKOutput:
         return len(self.probabilities_data) + len(self.indices_data)
 
 
+def estimate_native_workspace_components(
+    *,
+    native_exec: NativeExecutionConfig | None,
+    batch_size: int,
+    input_chw: tuple[int, int, int],
+    num_classes: int,
+    alloc_batch_size: int | None = None,
+    include_in_buf: bool = True,
+    include_output_buf: bool = False,
+) -> tuple[int, int, int]:
+    """Return exact persistent GPU bytes as ``(pre_bytes, out_buf_bytes, post_bytes)``.
+
+    Tracked component-wise so sequential ``PREPROCESS_ONLY`` followed by
+    ``POSTPROCESS_ONLY`` accounts for both retained workspaces without dropping
+    the smaller component.
+    """
+    if native_exec is None or not native_exec.is_accelerated or batch_size <= 0:
+        return 0, 0, 0
+    alloc_b = max(int(batch_size), int(alloc_batch_size)) if alloc_batch_size else int(batch_size)
+    c_in, h, w = input_chw
+    pre_b = 0
+    if native_exec.uses_native_preprocess:
+        u8_elems = alloc_b * c_in * h * w
+        # Native cudaMalloc (UINT8 + FP32 out) + optional PyTorch caching-allocator _in_buf
+        pre_b = u8_elems + (u8_elems * 4) + (u8_elems * 4 if include_in_buf else 0)
+    out_b = (alloc_b * num_classes * 4) if (include_output_buf and num_classes > 0) else 0
+    post_b = 0
+    if native_exec.uses_native_postprocess:
+        k = int(native_exec.top_k or 0)
+        alloc_k = min(max(k, 16), 64)
+        # PostprocessWorkspace allocates d_logits + d_probs + d_vals + d_idx
+        post_b = (2 * alloc_b * num_classes * 4) + (alloc_b * alloc_k * 12)
+    return pre_b, out_b, post_b
+
+
 def estimate_native_workspace_bytes(
     *,
     native_exec: NativeExecutionConfig | None,
@@ -217,33 +252,18 @@ def estimate_native_workspace_bytes(
     include_in_buf: bool = True,
     include_output_buf: bool = False,
 ) -> int:
-    """Exact GPU byte footprint for persistent native pre/postprocessing workspaces.
+    """Exact total GPU byte footprint for persistent native pre/postprocessing workspaces.
 
     Accounts for ``NativeWorkspaceHolder`` allocation sizing (``max(batch, max_batch_size)``
-    and ``alloc_k = min(max(k, 16), 64)``):
-    - PreprocessWorkspace: UINT8 device input (B*H*W*3) + FP32 NCHW output (B*3*H*W*4)
-      + optional reusable PyTorch D2D input buffer (B*3*H*W*4; skipped for TensorRT which
-      writes directly into engine-owned ``_input_buf``).
-    - Optional reusable PyTorch GPU output buffer (B*C*4; used by ORT DLPack I/O binding).
-    - PostprocessWorkspace: logits copy (B*C*4) + separate-mode reserve (B*C*4)
-      + Top-K vals/idx buffers (B*alloc_k*12).
-
-    Pinned host staging RAM (``B*H*W*3`` bytes) is host memory and excluded from GPU VRAM.
+    and ``alloc_k = min(max(k, 16), 64)``). Pinned host staging RAM is excluded.
     """
-    if native_exec is None or not native_exec.is_accelerated or batch_size <= 0:
-        return 0
-    alloc_b = max(int(batch_size), int(alloc_batch_size)) if alloc_batch_size else int(batch_size)
-    total = 0
-    c_in, h, w = input_chw
-    if native_exec.uses_native_preprocess:
-        u8_elems = alloc_b * c_in * h * w
-        # Native cudaMalloc (UINT8 + FP32 out) + optional PyTorch caching-allocator _in_buf
-        total += u8_elems + (u8_elems * 4) + (u8_elems * 4 if include_in_buf else 0)
-    if include_output_buf and num_classes > 0:
-        total += alloc_b * num_classes * 4
-    if native_exec.uses_native_postprocess:
-        k = int(native_exec.top_k or 0)
-        alloc_k = min(max(k, 16), 64)
-        # PostprocessWorkspace allocates d_logits + d_probs + d_vals + d_idx
-        total += (2 * alloc_b * num_classes * 4) + (alloc_b * alloc_k * 12)
-    return total
+    pre_b, out_b, post_b = estimate_native_workspace_components(
+        native_exec=native_exec,
+        batch_size=batch_size,
+        input_chw=input_chw,
+        num_classes=num_classes,
+        alloc_batch_size=alloc_batch_size,
+        include_in_buf=include_in_buf,
+        include_output_buf=include_output_buf,
+    )
+    return pre_b + out_b + post_b

@@ -160,6 +160,9 @@ def _attach_validation_snapshot(spec: ModelSpec, batch_sizes: frozenset[int]) ->
         trt_profile_id=cfg.trt_profile_id,
         trt_builder_opt_level=cfg.trt_builder_opt_level,
         trt_fp16_io=cfg.trt_fp16_io,
+        normalize_input=spec.normalize_input,
+        input_mean=spec.input_mean,
+        input_std=spec.input_std,
     )
     snap = ArtifactBatchValidationSnapshot(
         model_id=spec.identity.model_id,

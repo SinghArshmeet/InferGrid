@@ -180,7 +180,8 @@ def test_provenance_normalization_propagation_and_signature_isolation() -> None:
         input_std=IMAGENET_DEFAULT_STD,
     )
     assert sig_legacy == "(-1,3,224,224):float32"
-    assert sig_norm != sig_legacy and "|norm=1|" in sig_norm
+    assert sig_norm != sig_legacy and "|norm=" in sig_norm
+    assert len(sig_norm) <= 128
 
     legacy_snap = ArtifactBatchValidationSnapshot(
         model_id="r18-norm-test",
@@ -300,8 +301,9 @@ def test_exact_native_gpu_memory_accounting_and_synthetic_budget_gate() -> None:
     ok1, reason1 = rt_ok._reserve_batch_memory(ck, spec, 1, 150528, "b-1")
     assert ok1, reason1
     assert rt_ok.persistent_native_workspace_bytes == pt_b
-    rt_ok._release_workspace("batch-b-1")
-    assert rt_ok.persistent_native_workspace_bytes == pt_b  # stays accounted after request ends!
+    # Worker completion commits the persistent allocation; transient 30 MiB is released.
+    rt_ok._finalize_request_id("batch-b-1")
+    assert rt_ok.persistent_native_workspace_bytes == pt_b
     assert rt_ok.active_workspace_bytes == pt_b
 
     # Second concurrent batch with transient 30 MiB + persistent 41.6 MiB fits inside 105 MiB!
@@ -309,12 +311,12 @@ def test_exact_native_gpu_memory_accounting_and_synthetic_budget_gate() -> None:
     assert ok2, reason2
     assert rt_ok.persistent_native_workspace_bytes == pt_b  # zero double counting!
     assert rt_ok.active_workspace_bytes == pt_b + 31_457_280
-    rt_ok._release_workspace("batch-b-2")
+    rt_ok._finalize_request_id("batch-b-2")
     assert rt_ok.active_workspace_bytes == pt_b
 
     # Simulate model unload cleanup clears persistent accounting cleanly
     with rt_ok._lock:
-        rt_ok._persistent_native_ws_bytes.pop(spec.identity.key, None)
+        rt_ok._persistent_native_ws.pop(spec.identity.key, None)
     assert rt_ok.persistent_native_workspace_bytes == 0
 
 

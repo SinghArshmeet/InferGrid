@@ -46,6 +46,7 @@ from engine.runtime.exceptions import EngineError, EngineErrorCode
 from engine.runtime.precision import (
     ArtifactBatchValidationSnapshot,
     enforce_artifact_batch_eligibility,
+    extract_normalization_config,
     format_execution_config_signature,
 )
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
@@ -649,6 +650,9 @@ async def _resolve_orm_context_fallback(
                     in_dtype = str(version.input_schema.get("dtype", "float32"))
                     base_sig = f"({','.join(str(d) for d in in_shape)}):{in_dtype}"
                     dep_cfg = DeploymentConfig.from_dict(selected_dep.deployment_config)
+                    norm_in, norm_mean, norm_std = extract_normalization_config(
+                        version.model_metadata
+                    )
                     sig = format_execution_config_signature(
                         input_signature=base_sig,
                         backend=selected_dep.backend,
@@ -661,6 +665,9 @@ async def _resolve_orm_context_fallback(
                         trt_profile_id=dep_cfg.trt_profile_id,
                         trt_builder_opt_level=dep_cfg.trt_builder_opt_level,
                         trt_fp16_io=dep_cfg.trt_fp16_io,
+                        normalize_input=norm_in,
+                        input_mean=norm_mean,
+                        input_std=norm_std,
                     )
                     expected_exec_sig = sig
                     expected_backend = selected_dep.backend

@@ -28,6 +28,7 @@ from uuid import UUID
 
 from engine.runtime.precision import (
     ArtifactBatchValidationSnapshot,
+    extract_normalization_config,
     format_execution_config_signature,
 )
 from sqlalchemy import text
@@ -95,6 +96,7 @@ _SQL_ACTIVE_ROUTE_CONTEXT_PG = """
            v.archived_at AS version_archived_at,
            v.input_schema,
            v.output_schema,
+           v.model_metadata,
            a.artifact_format,
            a.sha256_digest,
            a.size_bytes,
@@ -153,6 +155,7 @@ _SQL_DEPLOYMENT_CONTEXT_PG = """
            v.archived_at AS version_archived_at,
            v.input_schema,
            v.output_schema,
+           v.model_metadata,
            a.artifact_format,
            a.sha256_digest,
            a.size_bytes,
@@ -213,6 +216,7 @@ _SQL_API_KEY_ACTIVE_ROUTE_PG = """
            v.archived_at AS version_archived_at,
            v.input_schema,
            v.output_schema,
+           v.model_metadata,
            a.artifact_format,
            a.sha256_digest,
            a.size_bytes,
@@ -276,6 +280,7 @@ _SQL_API_KEY_DEPLOYMENT_PG = """
            v.archived_at AS version_archived_at,
            v.input_schema,
            v.output_schema,
+           v.model_metadata,
            a.artifact_format,
            a.sha256_digest,
            a.size_bytes,
@@ -336,6 +341,7 @@ _SQL_USER_ACTIVE_ROUTE_PG = """
            v.archived_at AS version_archived_at,
            v.input_schema,
            v.output_schema,
+           v.model_metadata,
            a.artifact_format,
            a.sha256_digest,
            a.size_bytes,
@@ -396,6 +402,7 @@ _SQL_USER_DEPLOYMENT_PG = """
            v.archived_at AS version_archived_at,
            v.input_schema,
            v.output_schema,
+           v.model_metadata,
            a.artifact_format,
            a.sha256_digest,
            a.size_bytes,
@@ -523,6 +530,7 @@ _SQL_ACTIVE_ROUTE_CONTEXT = text(
            v.archived_at AS version_archived_at,
            v.input_schema,
            v.output_schema,
+           v.model_metadata,
            a.artifact_format,
            a.sha256_digest,
            a.size_bytes,
@@ -583,6 +591,7 @@ _SQL_DEPLOYMENT_CONTEXT = text(
            v.archived_at AS version_archived_at,
            v.input_schema,
            v.output_schema,
+           v.model_metadata,
            a.artifact_format,
            a.sha256_digest,
            a.size_bytes,
@@ -831,6 +840,7 @@ def _build_descriptor_from_row(
             artifact_format=str(data["artifact_format"]),
             sha256_digest=art_sha,
             size_bytes=int(data["size_bytes"]),
+            model_metadata=dict(_decode_json_field(data.get("model_metadata"), {})),
         )
         metadata_cache.put(key, desc)
         if rec is not None:
@@ -847,6 +857,7 @@ def _build_descriptor_from_row(
         artifact_format=str(data["artifact_format"]),
         sha256_digest=art_sha,
         size_bytes=int(data["size_bytes"]),
+        model_metadata=dict(_decode_json_field(data.get("model_metadata"), {})),
     )
 
 
@@ -1017,6 +1028,7 @@ def build_validation_snapshot_from_entries(
     hw_id = str(data.get("device_identity") or "").strip()
     precision = str(data["precision"])
     policy_version = str(data["validation_policy_version"])
+    norm_in, norm_mean, norm_std = extract_normalization_config(descriptor.model_metadata)
     sig = format_execution_config_signature(
         input_signature=base_sig,
         backend=backend,
@@ -1029,6 +1041,9 @@ def build_validation_snapshot_from_entries(
         trt_profile_id=dep_cfg.trt_profile_id,
         trt_builder_opt_level=dep_cfg.trt_builder_opt_level,
         trt_fp16_io=dep_cfg.trt_fp16_io,
+        normalize_input=norm_in,
+        input_mean=norm_mean,
+        input_std=norm_std,
     )
 
     passed: set[int] = set()
@@ -1087,6 +1102,7 @@ async def fetch_exact_validation_snapshot_core(
     hw_id = str(data.get("device_identity") or "").strip()
     precision = str(data["precision"])
     policy_version = str(data["validation_policy_version"])
+    norm_in, norm_mean, norm_std = extract_normalization_config(descriptor.model_metadata)
     sig = format_execution_config_signature(
         input_signature=base_sig,
         backend=backend,
@@ -1099,6 +1115,9 @@ async def fetch_exact_validation_snapshot_core(
         trt_profile_id=dep_cfg.trt_profile_id,
         trt_builder_opt_level=dep_cfg.trt_builder_opt_level,
         trt_fp16_io=dep_cfg.trt_fp16_io,
+        normalize_input=norm_in,
+        input_mean=norm_mean,
+        input_std=norm_std,
     )
 
     passed: set[int] = set()
