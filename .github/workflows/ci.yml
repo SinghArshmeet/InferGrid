@@ -162,14 +162,37 @@ jobs:
       - name: Set up Python 3.12
         run: uv python install 3.12
 
-      - name: Run pinned Gitleaks (v8.21.2)
+      - name: Run pinned Gitleaks (v8.21.2) with SHA-256 verification
         run: |
           GITLEAKS_VER="8.21.2"
-          curl -sSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VER}/gitleaks_${GITLEAKS_VER}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          GITLEAKS_SHA256="5bc41815076e6ed6ef8fbecc9d9b75bcae31f39029ceb55da08086315316e3ba"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VER}/gitleaks_${GITLEAKS_VER}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum -c -
           tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
           /tmp/gitleaks detect --source . --redact --verbose --no-banner
 
-      - name: Export locked requirements and run pinned pip-audit (2.7.3)
+      - name: Export locked requirements and run pinned pip-audit (2.7.3) across all groups
         run: |
           uv export --frozen --no-emit-project --no-hashes -o /tmp/requirements-audit.txt
           uvx --from pip-audit==2.7.3 pip-audit -r /tmp/requirements-audit.txt --strict --progress-spinner off
+          # Optional groups (cpu conflicts with gpu in uv.lock, so export separately).
+          # Normalize local +cpu/+cu* wheel suffixes for OSV lookup; --no-deps --disable-pip
+          # avoids pulling CUDA wheels on the CPU runner.
+          # Ignore GHSA-rr9w-vmjp-9cg9 (Pillow 13.0.0 ImageMath div/mod crash): latest PyPI
+          # release is 13.0.0 with no upstream fix yet, and InferGrid never uses ImageMath.
+          uv export --frozen --no-emit-project --no-hashes --group cpu --group cuda-dev -o /tmp/req-cpu-raw.txt
+          uv export --frozen --no-emit-project --no-hashes --group gpu --group tensorrt --group cuda-dev -o /tmp/req-gpu-raw.txt
+          python3 -c '
+          import re
+          pkgs = set()
+          for path in ("/tmp/req-cpu-raw.txt", "/tmp/req-gpu-raw.txt"):
+              for raw in open(path):
+                  s = raw.strip()
+                  if not s or s.startswith("#") or s.startswith("-"):
+                      continue
+                  pkg = s.split(";", 1)[0].strip()
+                  pkgs.add(re.sub(r"\+(cpu|cu\d+)$", "", pkg))
+          open("/tmp/requirements-all-groups.txt", "w").write("\n".join(sorted(pkgs)) + "\n")
+          print(f"Auditing {len(pkgs)} unique locked packages across default+cpu+gpu+tensorrt+cuda-dev")
+          '
+          uvx --from pip-audit==2.7.3 pip-audit -r /tmp/requirements-all-groups.txt --no-deps --disable-pip --strict --ignore-vuln GHSA-rr9w-vmjp-9cg9 --progress-spinner off
