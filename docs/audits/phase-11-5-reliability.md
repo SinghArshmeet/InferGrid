@@ -1,5 +1,8 @@
 # Phase 11.5 — 60-Minute Continuous Reliability & Resource Soak Report
 
+> [!WARNING]
+> **Phase 11.6.1 Verdict Update:** This original Phase 11.5 run is **preserved intact as historical evidence**, but is **PARTIAL / SUPERSEDED** for multi-transition lifecycle & API telemetry validation because the harness did not refresh its admin JWT (default 15-min TTL). Only `2 / 9` transitions completed (`t=370 s`, `t=731 s`), and API-sourced VRAM metrics fell back to fabricated `0.0` after `t≈900 s`. See the corrected Phase 11.5.1 soak in `phase-11-6-1.md`.
+
 **Duration:** `60.1 minutes` (`3,605.0 s`), **`442` telemetry samples** (~8 s cadence), **`aborted=None`** (never hit `88 °C` thermal or `512 MiB` VRAM safety stop).  
 **Environment:** Real loopback TCP `uvicorn` FastAPI server + disposable PostgreSQL 16 + authenticated Redis 7 + `DeploymentController` + dynamic batching + spawned CUDA worker on RTX 4060 Laptop GPU (`sm_89`).  
 **Raw JSON:** gitignored `benchmarks/results/phase-11-5/phase115_soak.json`.

@@ -31,8 +31,10 @@ Raw checkpoint JSON: gitignored `benchmarks/results/phase-11-4-4/phase1144_check
 | **Highest HTTP RPS (Screening)** | `resnet18 / tensorrt / combined @ c=32` | **`176.74 RPS`** (`259.5 ms` P99) |
 | **Highest HTTP RPS (5-Trial Mean)** | `resnet18 / tensorrt / combined @ c=32` | **`159.9 ± 3.6 RPS`** (`181.4 ms` P50) |
 | **Best Tail Latency (`c=32`, 5-Trial)** | `resnet50 / tensorrt / combined @ c=32` | **`292.2 ms` P99** (`156.2 RPS`) |
-| **Best Power Efficiency (Sampled)** | `resnet18 / tensorrt / combined @ c=8` | **`18.09 RPS/W`** (`145.08 RPS @ 8.02 W`) |
+| **Best Sampled GPU Power Ratio*** | `resnet18 / tensorrt / combined @ c=8` | **`18.09 RPS/W`** (`145.08 RPS @ 8.02 W`)* |
 | **Lowest Server+Worker RSS (`c=32`)** | `resnet18 / pytorch / standard` | **`1,431 MiB`** (`129` srv + `1,302` wrk) |
+
+*\*Power measurement caveat (Phase 11.6.1 audit):* `8.02 W` was a **single post-cell GPU-only `nvidia-smi` sample** (`P0`, `735 MHz`, `30 °C`, `64%` util) taken right after a `0.3309 s` (`48`-request) window. It does **not** represent continuous integrated power or total system (CPU + RAM + motherboard + GPU) energy efficiency.
 
 ---
 
