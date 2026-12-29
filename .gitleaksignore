@@ -15,3 +15,7 @@ c7f350dae77afabb227179882ca01f6fff22255f:tests/integration/test_phase6_deploymen
 276b14cdfe97d506ed5aacd027448187d137f4bb:tests/integration/test_phase55_review_fixes.py:generic-api-key:54
 04765b6345fd0fae196ecf3a834c183692d85eb0:tests/integration/test_phase5_api_e2e.py:generic-api-key:51
 755477545173f1f2f268ce0b89df238e69351bf6:tests/unit/test_logging.py:generic-api-key:83
+
+# Phase 11.7.1 audit doc quoted two synthetic placeholder strings above (redacted at HEAD)
+547f7553ec2964b7cd253ac7f7796d0e828a81ac:docs/audits/phase-11-7-1.md:generic-api-key:50
+547f7553ec2964b7cd253ac7f7796d0e828a81ac:docs/audits/phase-11-7-1.md:generic-api-key:56

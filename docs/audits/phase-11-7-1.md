@@ -47,13 +47,13 @@ Resumed `feat/cuda-kernels` at `0e0fd56` (PR #9 remains open and unmerged). Ever
   - **Finding:** `pillow==13.0.0` (optional `cpu`/`gpu` groups) carries unpatched upstream advisory `GHSA-rr9w-vmjp-9cg9` (`ImageMath` integer div/mod hardware exception, CVSS 4.0 `AV:L/AC:H/AT:P/PR:N/UI:P/VC:N/VI:N/VA:H`). Latest PyPI release is `13.0.0` (no fix available), and InferGrid never imports or uses `ImageMath`. Explicitly ignored only `GHSA-rr9w-vmjp-9cg9` with comment; all other 110 packages have zero known vulnerabilities.
 - **`.gitleaksignore` review (11 exact `commit:file:rule:line` fingerprints, zero rule/path disables, zero real secrets):**
   - `0726fd26...` (`tests/unit/test_phase1122_audit_fixes.py:91,92`, `jwt` & `generic-api-key`): synthetic placeholder tokens for log-redaction tests (later split into concatenations in `3b326b0`).
-  - `5d763125...` (`scripts/repro_phase101_r50_ort.py:59`): `BENCH_JWT_SECRET = "phase101-ephemeral-bench-secret-min-32-bytes"`.
+  - `5d763125...` (`scripts/repro_phase101_r50_ort.py:59`): ephemeral Phase 10.1 benchmark JWT placeholder string.
   - `9451c950...` (`scripts/bench_phase95_api_perf.py:1002,1034,1057`): synthetic benchmark secret / key variable names (`m_key`, `single_api_key`).
-  - `b3c409c3...` (`tests/integration/test_phase6_reliability.py:93`): `"phase61-test-secret-key-at-least-32-chars-long"`.
-  - `c7f350da...` (`tests/integration/test_phase6_deployments_e2e.py:89`): `"phase6-test-secret-key-at-least-32-chars-long"`.
-  - `276b14cd...` (`tests/integration/test_phase55_review_fixes.py:54`): `"phase55-test-jwt-secret-key-at-least-32-chars-long"`.
-  - `04765b63...` (`tests/integration/test_phase5_api_e2e.py:51`): `"e2e-test-jwt-secret-key-at-least-32-characters-long"`.
-  - `75547754...` (`tests/unit/test_logging.py:83`): `api_key="sk-live-12345"` synthetic redaction fixture.
+  - `b3c409c3...` (`tests/integration/test_phase6_reliability.py:93`): ephemeral Phase 6.1 test JWT placeholder string.
+  - `c7f350da...` (`tests/integration/test_phase6_deployments_e2e.py:89`): ephemeral Phase 6 test JWT placeholder string.
+  - `276b14cd...` (`tests/integration/test_phase55_review_fixes.py:54`): ephemeral Phase 5.5 test JWT placeholder string.
+  - `04765b63...` (`tests/integration/test_phase5_api_e2e.py:51`): ephemeral Phase 5 E2E test JWT placeholder string.
+  - `75547754...` (`tests/unit/test_logging.py:83`): synthetic API-key redaction fixture string.
 
 ---
 
