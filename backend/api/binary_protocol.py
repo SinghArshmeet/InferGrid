@@ -28,6 +28,7 @@ from engine.contracts.native_exec import (
 )
 from engine.contracts.responses import InferenceResponse
 from fastapi import HTTPException, Request, Response, status
+from starlette.requests import ClientDisconnect
 
 from backend.services.inference import LoadedModelProvenance
 
@@ -472,32 +473,38 @@ async def read_exact_binary_body(
     first_chunk: bytes | None = None
     buf: bytearray | None = None
     total_len = 0
-    async for chunk in request.stream():
-        if not chunk:
-            continue
-        new_len = total_len + len(chunk)
-        if new_len > max_inference_bytes:
-            raise HTTPException(
-                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                detail="Request body exceeds maximum allowed size.",
-            )
-        if new_len > expected_bytes:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=(
-                    f"Request body exceeds expected tensor byte length ({expected_bytes} bytes); "
-                    "unexpected trailing bytes."
-                ),
-            )
-        if first_chunk is None and buf is None:
-            first_chunk = chunk
-            total_len = new_len
-        else:
-            if buf is None:
-                buf = bytearray(first_chunk or b"")
-                first_chunk = None
-            buf.extend(chunk)
-            total_len = new_len
+    try:
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            new_len = total_len + len(chunk)
+            if new_len > max_inference_bytes:
+                raise HTTPException(
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    detail="Request body exceeds maximum allowed size.",
+                )
+            if new_len > expected_bytes:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"Request body exceeds expected tensor byte length "
+                        f"({expected_bytes} bytes); unexpected trailing bytes."
+                    ),
+                )
+            if first_chunk is None and buf is None:
+                first_chunk = chunk
+                total_len = new_len
+            else:
+                if buf is None:
+                    buf = bytearray(first_chunk or b"")
+                    first_chunk = None
+                buf.extend(chunk)
+                total_len = new_len
+    except ClientDisconnect as exc:
+        raise HTTPException(
+            status_code=499,
+            detail="Client disconnected before request body completed.",
+        ) from exc
 
     if total_len == 0:
         raise HTTPException(

@@ -213,25 +213,37 @@ def estimate_native_workspace_bytes(
     batch_size: int,
     input_chw: tuple[int, int, int],
     num_classes: int,
+    alloc_batch_size: int | None = None,
+    include_in_buf: bool = True,
+    include_output_buf: bool = False,
 ) -> int:
-    """Conservative GPU byte footprint for native pre/postprocessing workspaces.
+    """Exact GPU byte footprint for persistent native pre/postprocessing workspaces.
 
-    Accounts for:
+    Accounts for ``NativeWorkspaceHolder`` allocation sizing (``max(batch, max_batch_size)``
+    and ``alloc_k = min(max(k, 16), 64)``):
     - PreprocessWorkspace: UINT8 device input (B*H*W*3) + FP32 NCHW output (B*3*H*W*4)
-      + persistent D2D PyTorch tensor buffer (B*3*H*W*4).
-    - PostprocessWorkspace: logits D2D copy (B*C*4) + separate-mode reserve (B*C*4)
-      + Top-K vals/idx buffers (B*K*12).
+      + optional reusable PyTorch D2D input buffer (B*3*H*W*4; skipped for TensorRT which
+      writes directly into engine-owned ``_input_buf``).
+    - Optional reusable PyTorch GPU output buffer (B*C*4; used by ORT DLPack I/O binding).
+    - PostprocessWorkspace: logits copy (B*C*4) + separate-mode reserve (B*C*4)
+      + Top-K vals/idx buffers (B*alloc_k*12).
+
+    Pinned host staging RAM (``B*H*W*3`` bytes) is host memory and excluded from GPU VRAM.
     """
     if native_exec is None or not native_exec.is_accelerated or batch_size <= 0:
         return 0
+    alloc_b = max(int(batch_size), int(alloc_batch_size)) if alloc_batch_size else int(batch_size)
     total = 0
     c_in, h, w = input_chw
     if native_exec.uses_native_preprocess:
-        u8_elems = batch_size * c_in * h * w
-        # UINT8 input + workspace FP32 out + reusable PyTorch GPU input tensor
-        total += u8_elems + (2 * u8_elems * 4)
+        u8_elems = alloc_b * c_in * h * w
+        # Native cudaMalloc (UINT8 + FP32 out) + optional PyTorch caching-allocator _in_buf
+        total += u8_elems + (u8_elems * 4) + (u8_elems * 4 if include_in_buf else 0)
+    if include_output_buf and num_classes > 0:
+        total += alloc_b * num_classes * 4
     if native_exec.uses_native_postprocess:
         k = int(native_exec.top_k or 0)
+        alloc_k = min(max(k, 16), 64)
         # PostprocessWorkspace allocates d_logits + d_probs + d_vals + d_idx
-        total += (2 * batch_size * num_classes * 4) + (batch_size * k * 12)
+        total += (2 * alloc_b * num_classes * 4) + (alloc_b * alloc_k * 12)
     return total

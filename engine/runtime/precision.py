@@ -276,32 +276,39 @@ def format_execution_config_signature(
     trt_profile_id: str | None = None,
     trt_builder_opt_level: int = 3,
     trt_fp16_io: bool = False,
+    normalize_input: bool = False,
+    input_mean: tuple[float, ...] = (),
+    input_std: tuple[float, ...] = (),
 ) -> str:
     """Build deterministic validation-evidence signature binding output-affecting settings.
 
-    Preserves ``input_signature`` unchanged for PyTorch so existing PyTorch
-    validation evidence remains 100% valid. For ONNX Runtime, appends canonical
-    execution-configuration keys so DEFAULT passing evidence can never authorize
-    EXHAUSTIVE/HEURISTIC runs. For TensorRT, binds the exact engine digest,
-    optimization profile, TF32, builder opt level, and FP16 I/O mode so evidence
-    from one compiled engine can never authorize a different engine/profile.
+    Preserves ``input_signature`` unchanged for unnormalized PyTorch so existing
+    PyTorch validation evidence remains 100% valid. When ``normalize_input=True``,
+    appends ``|norm=1|mean=...|std=...`` so legacy unnormalized evidence can never
+    authorize incompatible normalized deployments.
     """
+    norm_suffix = ""
+    if normalize_input:
+        m_s = ",".join(f"{float(v):.6g}" for v in input_mean)
+        s_s = ",".join(f"{float(v):.6g}" for v in input_std)
+        norm_suffix = f"|norm=1|mean={m_s}|std={s_s}"
     if backend == "tensorrt":
         eng_tag = trt_engine_sha256.strip().lower()[:16] if trt_engine_sha256 else "none"
         prof_tag = trt_profile_id.strip() if trt_profile_id else "none"
         return (
             f"{input_signature}|tf32={int(bool(allow_tf32))}"
             f"|opt={int(trt_builder_opt_level)}|prof={prof_tag}"
-            f"|fp16io={int(bool(trt_fp16_io))}|eng={eng_tag}"
+            f"|fp16io={int(bool(trt_fp16_io))}|eng={eng_tag}{norm_suffix}"
         )
     if backend != "onnxruntime":
-        return input_signature
+        return f"{input_signature}{norm_suffix}"
     base = f"{input_signature}|tf32={int(bool(allow_tf32))}|opt={onnx_graph_opt_level}"
     if device_type == DeviceKind.CUDA.value:
         return (
-            f"{base}|algo={onnx_cudnn_conv_algo_search}|iobind={int(bool(onnx_enable_io_binding))}"
+            f"{base}|algo={onnx_cudnn_conv_algo_search}"
+            f"|iobind={int(bool(onnx_enable_io_binding))}{norm_suffix}"
         )
-    return base
+    return f"{base}{norm_suffix}"
 
 
 def enforce_artifact_batch_eligibility(

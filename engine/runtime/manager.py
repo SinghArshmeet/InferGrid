@@ -132,6 +132,7 @@ class RuntimeManager:
         self._oom_retries_attempted = 0
         self._workspace_reservations: dict[str, int] = {}
         self._active_workspace_bytes = 0
+        self._persistent_native_ws_bytes: dict[str, int] = {}
         self._batching_config = batching_config if batching_config is not None else BatchingConfig()
         self._batch_scheduler: DynamicBatchScheduler | None = (
             DynamicBatchScheduler(
@@ -193,7 +194,13 @@ class RuntimeManager:
     @property
     def active_workspace_bytes(self) -> int:
         with self._lock:
-            return self._active_workspace_bytes
+            return self._active_workspace_bytes + sum(self._persistent_native_ws_bytes.values())
+
+    @property
+    def persistent_native_workspace_bytes(self) -> int:
+        """Total GPU bytes reserved for model-owned persistent native CUDA workspaces."""
+        with self._lock:
+            return sum(self._persistent_native_ws_bytes.values())
 
     def schedule_async_snapshot_refresh(self, *, device_index: int = 0) -> bool:
         """Coalesced, rate-limited background refresh (never blocks caller or loop)."""
@@ -385,6 +392,7 @@ class RuntimeManager:
             profile=profile,
             safety_multiplier=self._memory_config.workspace_safety_multiplier,
         )
+        native_ws_need = 0
         if compat_key.native_mode != "standard":
             eff_nat = NativeExecutionConfig(
                 mode=NativeAccelerationMode(compat_key.native_mode),
@@ -406,11 +414,15 @@ class RuntimeManager:
                 else (3, 1, 1)
             )
             out_cls = int(spec.output_spec.shape[-1]) if spec.output_spec.shape[-1] > 0 else 0
-            est_ws += estimate_native_workspace_bytes(
+            b_val = spec.backend_config.backend.value
+            native_ws_need = estimate_native_workspace_bytes(
                 native_exec=eff_nat,
                 batch_size=batch_size,
+                alloc_batch_size=max(batch_size, spec.max_batch_size),
                 input_chw=in_chw,
                 num_classes=out_cls,
+                include_in_buf=(b_val != "tensorrt"),
+                include_output_buf=(b_val == "onnxruntime"),
             )
         trigger_refresh = False
         result: tuple[bool, str] | None = None
@@ -419,7 +431,12 @@ class RuntimeManager:
             if reserve_id is not None and reserve_id in self._workspace_reservations:
                 return True, ""
             cached = self._cached_gpu_snapshot
-            in_flight_ws = self._active_workspace_bytes
+            prev_persistent = self._persistent_native_ws_bytes.get(spec.identity.key, 0)
+            native_delta = max(0, native_ws_need - prev_persistent)
+            total_need = est_ws + native_delta
+            in_flight_ws = self._active_workspace_bytes + sum(
+                self._persistent_native_ws_bytes.values()
+            )
             live_load_b = (
                 max(0, int(self._load_reserved_bytes_provider()))
                 if self._load_reserved_bytes_provider is not None
@@ -427,10 +444,11 @@ class RuntimeManager:
             )
             if self._memory_config.synthetic_budget_bytes is not None:
                 avail = max(0, self._memory_config.synthetic_budget_bytes - in_flight_ws)
-                if est_ws > avail:
+                if total_need > avail:
                     return (
                         False,
-                        f"Batch workspace {est_ws} B exceeds synthetic memory budget {avail} B.",
+                        f"Batch workspace {total_need} B exceeds synthetic memory budget "
+                        f"{avail} B.",
                     )
             elif (
                 cached is None
@@ -466,10 +484,10 @@ class RuntimeManager:
                     - in_flight_ws
                     - self._memory_config.gpu_headroom_bytes,
                 )
-                if est_ws > usable:
+                if total_need > usable:
                     return (
                         False,
-                        f"Batch workspace {est_ws} B exceeds usable GPU budget {usable} B.",
+                        f"Batch workspace {total_need} B exceeds usable GPU budget {usable} B.",
                     )
                 # Proactively refresh before expiry so steady-state serving never hits
                 # reactive stale bs=1 cliffs (hard cap still applies if refresh fails).
@@ -478,9 +496,12 @@ class RuntimeManager:
                 result = None
 
             if result is None:
-                if reserve_id is not None and est_ws > 0:
-                    self._workspace_reservations[reserve_id] = est_ws
-                    self._active_workspace_bytes += est_ws
+                if reserve_id is not None:
+                    if est_ws > 0:
+                        self._workspace_reservations[reserve_id] = est_ws
+                        self._active_workspace_bytes += est_ws
+                    if native_ws_need > prev_persistent:
+                        self._persistent_native_ws_bytes[spec.identity.key] = native_ws_need
                 if not trigger_refresh:
                     return True, ""
 
@@ -603,6 +624,7 @@ class RuntimeManager:
             self._cached_gpu_snapshot = None
             self._workspace_reservations.clear()
             self._active_workspace_bytes = 0
+            self._persistent_native_ws_bytes.clear()
             self._refresh_in_flight = False
             self._last_refresh_attempt_ns = 0
             self._supervisor.restart()
@@ -627,6 +649,7 @@ class RuntimeManager:
             self._cached_gpu_snapshot = None
             self._workspace_reservations.clear()
             self._active_workspace_bytes = 0
+            self._persistent_native_ws_bytes.clear()
             self._refresh_in_flight = False
             self._supervisor.stop(graceful_timeout_s=graceful_timeout_s)
 
@@ -725,6 +748,7 @@ class RuntimeManager:
         with self._lock:
             removed_spec = self._loaded_specs.pop(identity.key, None)
             self._last_used_ns.pop(identity.key, None)
+            self._persistent_native_ws_bytes.pop(identity.key, None)
         unloaded = bool(msg.header["payload"].get("unloaded", False))
         if removed_spec is not None and removed_spec.backend_config.device is DeviceKind.CUDA:
             with contextlib.suppress(EngineError):
@@ -959,12 +983,21 @@ class RuntimeManager:
                     if spec.output_spec.shape and spec.output_spec.shape[-1] > 0
                     else 0
                 )
-                est_ws += estimate_native_workspace_bytes(
-                    native_exec=eff_native,
-                    batch_size=int(request.tensor.shape[0]),
-                    input_chw=in_chw,
-                    num_classes=out_cls_m,
-                )
+                if eff_native is not None and eff_native.is_accelerated:
+                    b_val = cfg.backend.value
+                    native_need_direct = estimate_native_workspace_bytes(
+                        native_exec=eff_native,
+                        batch_size=int(request.tensor.shape[0]),
+                        alloc_batch_size=max(int(request.tensor.shape[0]), spec.max_batch_size),
+                        input_chw=in_chw,
+                        num_classes=out_cls_m,
+                        include_in_buf=(b_val != "tensorrt"),
+                        include_output_buf=(b_val == "onnxruntime"),
+                    )
+                    # Caller already holds self._lock inside _prepare_infer().
+                    prev_p = self._persistent_native_ws_bytes.get(spec.identity.key, 0)
+                    if native_need_direct > prev_p:
+                        self._persistent_native_ws_bytes[spec.identity.key] = native_need_direct
         if est_ws > 0:
             self._reserve_workspace(request.request_id, est_ws)
 
