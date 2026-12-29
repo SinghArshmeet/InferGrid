@@ -214,8 +214,9 @@ def test_native_execution_contracts_and_validation_cpu() -> None:
     ws_comb = estimate_native_workspace_bytes(
         native_exec=comb, batch_size=4, input_chw=(3, 224, 224), num_classes=1000
     )
+    # PostprocessWorkspace allocates alloc_k = min(max(k, 16), 64) for warp-friendly Top-K
     assert ws_comb == (
-        4 * 3 * 224 * 224 + 2 * 4 * 3 * 224 * 224 * 4 + 2 * 4 * 1000 * 4 + 4 * 5 * 12
+        4 * 3 * 224 * 224 + 2 * 4 * 3 * 224 * 224 * 4 + 2 * 4 * 1000 * 4 + 4 * 16 * 12
     )
 
     # IPC protocol round-trip with native_exec & additive timing fields
