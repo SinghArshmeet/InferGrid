@@ -47,6 +47,8 @@ async def login(
     except AuthError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
     return TokenResponse(
         access_token=pair.access_token,
         access_expires_at=pair.access_expires_at,
@@ -80,6 +82,8 @@ async def refresh_tokens(
     except AuthError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
     return TokenResponse(
         access_token=pair.access_token,
         access_expires_at=pair.access_expires_at,
@@ -111,8 +115,11 @@ async def logout(
 
 @router.get("/me", response_model=UserResponse, summary="Current authenticated identity")
 async def get_me(
+    response: Response,
     principal: Annotated[AuthenticatedPrincipal, Depends(get_current_principal)],
 ) -> UserResponse:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
     return UserResponse(
         id=principal.user_id,
         email=principal.email,

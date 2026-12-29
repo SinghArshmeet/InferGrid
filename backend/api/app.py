@@ -21,7 +21,7 @@ from backend.api.routes_v1 import (
     versions,
 )
 from backend.api.schemas import ComponentStatus
-from backend.core.config import Settings, get_settings
+from backend.core.config import AppEnvironment, Settings, get_settings
 from backend.core.logging import configure_logging, get_logger
 from backend.core.profiling import EventLoopLagMonitor, RequestProfiler
 from backend.database.configuration import DatabaseSettings
@@ -330,6 +330,7 @@ def create_app(
     """
     resolved_settings = settings if settings is not None else get_settings()
 
+    is_production = resolved_settings.environment is AppEnvironment.PRODUCTION
     app = FastAPI(
         title=resolved_settings.app_name,
         version=resolved_settings.app_version,
@@ -337,9 +338,9 @@ def create_app(
             "InferGrid self-hosted GPU AI inference & model deployment control-plane API."
         ),
         debug=resolved_settings.debug,
-        openapi_url=f"{resolved_settings.api_prefix}/openapi.json",
-        docs_url="/docs",
-        redoc_url="/redoc",
+        openapi_url=None if is_production else f"{resolved_settings.api_prefix}/openapi.json",
+        docs_url=None if is_production else "/docs",
+        redoc_url=None if is_production else "/redoc",
         lifespan=_build_lifespan(resolved_settings),
     )
 

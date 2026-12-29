@@ -1,0 +1,21 @@
+# Audited historical false-positive Gitleaks fingerprints (zero real secrets).
+# Scoped strictly to exact commit:file:rule:line fingerprints; no rules or paths disabled.
+
+# Phase 11.2.2 log-redaction test (synthetic placeholder strings; later split in 3b326b0)
+0726fd265bb5f01b00f8ebdce8f16ecbf7af0409:tests/unit/test_phase1122_audit_fixes.py:jwt:91
+0726fd265bb5f01b00f8ebdce8f16ecbf7af0409:tests/unit/test_phase1122_audit_fixes.py:generic-api-key:92
+
+# Pre-existing main history (Phases 5-10): synthetic test/bench secrets and variable names
+5d76312546c9c3e296e2db84d7f335ddc2369b06:scripts/repro_phase101_r50_ort.py:generic-api-key:59
+9451c950534f49cec507104f269f4b92ea777a4e:scripts/bench_phase95_api_perf.py:generic-api-key:1002
+9451c950534f49cec507104f269f4b92ea777a4e:scripts/bench_phase95_api_perf.py:generic-api-key:1034
+9451c950534f49cec507104f269f4b92ea777a4e:scripts/bench_phase95_api_perf.py:generic-api-key:1057
+b3c409c309666253ea7574bd995089e605d365e7:tests/integration/test_phase6_reliability.py:generic-api-key:93
+c7f350dae77afabb227179882ca01f6fff22255f:tests/integration/test_phase6_deployments_e2e.py:generic-api-key:89
+276b14cdfe97d506ed5aacd027448187d137f4bb:tests/integration/test_phase55_review_fixes.py:generic-api-key:54
+04765b6345fd0fae196ecf3a834c183692d85eb0:tests/integration/test_phase5_api_e2e.py:generic-api-key:51
+755477545173f1f2f268ce0b89df238e69351bf6:tests/unit/test_logging.py:generic-api-key:83
+
+# Phase 11.7.1 audit doc quoted two synthetic placeholder strings above (redacted at HEAD)
+547f7553ec2964b7cd253ac7f7796d0e828a81ac:docs/audits/phase-11-7-1.md:generic-api-key:50
+547f7553ec2964b7cd253ac7f7796d0e828a81ac:docs/audits/phase-11-7-1.md:generic-api-key:56

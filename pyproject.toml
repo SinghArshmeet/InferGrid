@@ -53,6 +53,9 @@ gpu = [
 tensorrt = [
     "tensorrt-cu13==11.5.0.63",
 ]
+cuda-dev = [
+    "pybind11>=2.13.0,<4.0.0",
+]
 
 [tool.uv]
 package = false

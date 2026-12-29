@@ -11,7 +11,10 @@ from uuid import UUID, uuid4
 from engine.contracts.configuration import DeviceKind, ModelIdentity, PrecisionKind
 from engine.contracts.metadata import HardwareCapabilities, ModelLifecycleState
 from engine.runtime.exceptions import EngineError, EngineErrorCode
-from engine.runtime.precision import format_execution_config_signature
+from engine.runtime.precision import (
+    extract_normalization_config,
+    format_execution_config_signature,
+)
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from backend.core.logging import get_logger
@@ -1125,6 +1128,7 @@ class DeploymentController:
             in_dtype = str(version.input_schema.get("dtype", "float32"))
             base_sig = f"({','.join(str(d) for d in in_shape)}):{in_dtype}"
             dep_cfg_ref = DeploymentConfig.from_dict(dep.deployment_config)
+            norm_in, norm_mean, norm_std = extract_normalization_config(version.model_metadata)
             sig = format_execution_config_signature(
                 input_signature=base_sig,
                 backend=dep.backend,
@@ -1137,6 +1141,9 @@ class DeploymentController:
                 trt_profile_id=dep_cfg_ref.trt_profile_id,
                 trt_builder_opt_level=dep_cfg_ref.trt_builder_opt_level,
                 trt_fp16_io=dep_cfg_ref.trt_fp16_io,
+                normalize_input=norm_in,
+                input_mean=norm_mean,
+                input_std=norm_std,
             )
             snapshot = build_artifact_validation_snapshot(
                 ev_list,

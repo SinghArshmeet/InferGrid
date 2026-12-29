@@ -14,6 +14,7 @@ from engine.contracts.configuration import (
     PrecisionKind,
     TensorDType,
 )
+from engine.contracts.native_exec import NativeExecutionConfig
 from engine.contracts.requests import InferenceRequest
 from engine.contracts.responses import InferenceResponse
 from engine.runtime.exceptions import EngineError, EngineErrorCode
@@ -136,6 +137,15 @@ class BatchCompatibilityKey:
     trt_profile_id: str | None = None
     trt_builder_opt_level: int = 3
     trt_fp16_io: bool = False
+    native_exec_version: str | None = None
+    native_mode: str = "standard"
+    input_layout: str = "nchw_float"
+    preprocessing_id: str | None = None
+    native_input_mean: tuple[float, ...] = ()
+    native_input_std: tuple[float, ...] = ()
+    output_mode: str = "full_logits"
+    top_k: int | None = None
+    validation_profile_id: str | None = None
 
     @classmethod
     def from_spec_and_request(
@@ -151,6 +161,7 @@ class BatchCompatibilityKey:
             if request.execution_mode is not None
             else cfg.precision.execution_mode
         )
+        eff_native = request.native_exec if request.native_exec is not None else spec.native_exec
         return cls(
             runtime_key=spec.identity.key,
             model_id=spec.identity.model_id,
@@ -176,6 +187,17 @@ class BatchCompatibilityKey:
             trt_profile_id=cfg.trt_profile_id,
             trt_builder_opt_level=cfg.trt_builder_opt_level,
             trt_fp16_io=cfg.trt_fp16_io,
+            native_exec_version=eff_native.contract_version if eff_native is not None else None,
+            native_mode=eff_native.mode.value if eff_native is not None else "standard",
+            input_layout=eff_native.input_layout.value if eff_native is not None else "nchw_float",
+            preprocessing_id=eff_native.preprocessing_id if eff_native is not None else None,
+            native_input_mean=eff_native.input_mean if eff_native is not None else (),
+            native_input_std=eff_native.input_std if eff_native is not None else (),
+            output_mode=eff_native.output_mode.value if eff_native is not None else "full_logits",
+            top_k=eff_native.top_k if eff_native is not None else None,
+            validation_profile_id=(
+                eff_native.validation_profile_id if eff_native is not None else None
+            ),
         )
 
 
@@ -268,6 +290,7 @@ class ScheduledBatch:
     precision: PrecisionKind
     execution_mode: ExecutionMode
     spec: ModelSpec = field(repr=False)
+    native_exec: NativeExecutionConfig | None = None
 
 
 @dataclass(frozen=True)

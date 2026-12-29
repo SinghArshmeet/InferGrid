@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from engine.contracts.configuration import ModelIdentity, PrecisionKind
+from engine.contracts.native_exec import CompactTopKOutput
 from engine.contracts.requests import TensorPayload
 
 
@@ -43,6 +44,12 @@ class InferenceTiming:
     worker_total_ms: float = 0.0
     ipc_overhead_ms: float = 0.0
     total_ms: float = 0.0
+    preprocess_ms: float = 0.0
+    postprocess_ms: float = 0.0
+    input_bytes: int = 0
+    output_bytes: int = 0
+    native_mode: str = "standard"
+    workspace_reused: bool = False
 
 
 @dataclass(frozen=True)
@@ -62,3 +69,4 @@ class InferenceResponse:
     batch_queue_wait_ms: float | None = None
     batch_exec_ms: float | None = None
     is_batched: bool = False
+    classification_output: CompactTopKOutput | None = None

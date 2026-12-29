@@ -782,6 +782,30 @@ async def _bench_worker_and_batching(builds: dict[str, Any]) -> dict[str, Any]:
     return {"rows": rows, "sustained_30s": sustained}
 
 
+def _materialize_signed_trt_fixture(src_eng_path: Path, dst_dir: Path, signing_key: str) -> Path:
+    """Copy a local engine into a disposable directory with an ephemeral v2 HMAC manifest.
+
+    Never modifies or re-signs historical unsigned artifacts in place.
+    """
+    import dataclasses
+
+    from engine.tensorrt.contracts import (
+        MANIFEST_SCHEMA_VERSION,
+        TensorRTEngineManifest,
+        manifest_path_for,
+    )
+
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    src_man = TensorRTEngineManifest.from_json_file(manifest_path_for(src_eng_path))
+    dst_eng = dst_dir / src_eng_path.name
+    dst_eng.write_bytes(src_eng_path.read_bytes())
+    signed_man = dataclasses.replace(src_man, schema_version=MANIFEST_SCHEMA_VERSION).signed(
+        signing_key
+    )
+    manifest_path_for(dst_eng).write_text(signed_man.to_json(), encoding="utf-8")
+    return dst_eng
+
+
 def _run_server_subprocess(cfg_path: str) -> None:
     import uvicorn
     from backend.api.app import create_app
@@ -793,6 +817,7 @@ def _run_server_subprocess(cfg_path: str) -> None:
         database_url=cfg["db_url"],
         redis_url=cfg["redis_url"],
         jwt_secret=BENCH_JWT_SECRET,
+        trt_manifest_signing_key=os.environ.get("INFERGRID_TRT_MANIFEST_SIGNING_KEY"),
         artifact_store_root=cfg["store_root"],
         inference_enabled=True,
         deployment_manager_enabled=True,
@@ -819,6 +844,8 @@ async def _seed_http_fixtures(
     store_root: Path,
     weights_dir: Path,
     builds: dict[str, Any],
+    *,
+    trt_signing_key: str | None = None,
 ) -> dict[str, Any]:
     eng = create_engine_from_settings(DatabaseSettings(database_url=db_url))
     sf = create_session_factory(eng)
@@ -870,7 +897,11 @@ async def _seed_http_fixtures(
                 )
                 api_keys.append(c.plaintext_key)
 
-            reg = ModelRegistryService(SqlAlchemyRegistryRepository(session), store)
+            reg = ModelRegistryService(
+                SqlAlchemyRegistryRepository(session),
+                store,
+                trt_manifest_signing_key=trt_signing_key,
+            )
 
             # PyTorch R18 & R50
             pt_ctors: tuple[tuple[str, Any], ...] = (
@@ -1005,6 +1036,10 @@ async def _seed_http_fixtures(
             for arch, label, bkey, prec, tf32, fp16_io in trt_jobs:
                 ent = builds[bkey]
                 eng_path = Path(str(ent["engine_path"]))
+                if trt_signing_key is not None:
+                    eng_path = _materialize_signed_trt_fixture(
+                        eng_path, weights_dir / "trt_signed_v2", trt_signing_key
+                    )
                 model = await reg.register_model(
                     name=f"p10-{label}",
                     description=f"Phase 10 TRT {label}",
@@ -1097,7 +1132,18 @@ async def _bench_http(builds: dict[str, Any]) -> dict[str, Any]:
     server_log_fh: Any = None
     rows: list[dict[str, Any]] = []
     try:
-        seeded = await _seed_http_fixtures(db_url, store_root, weights_dir, builds)
+        import secrets
+
+        ephemeral_trt_key = os.environ.get("INFERGRID_TRT_MANIFEST_SIGNING_KEY") or (
+            secrets.token_hex(32)
+        )
+        seeded = await _seed_http_fixtures(
+            db_url,
+            store_root,
+            weights_dir,
+            builds,
+            trt_signing_key=ephemeral_trt_key,
+        )
         cfg_file = tmp_dir / "server_cfg.json"
         cfg_file.write_text(
             json.dumps(
@@ -1112,10 +1158,13 @@ async def _bench_http(builds: dict[str, Any]) -> dict[str, Any]:
         )
         server_log_path = tmp_dir / "server_stderr.log"
         server_log_fh = server_log_path.open("w", encoding="utf-8")
+        srv_env = os.environ.copy()
+        srv_env["INFERGRID_TRT_MANIFEST_SIGNING_KEY"] = ephemeral_trt_key
         proc = subprocess.Popen(  # noqa: ASYNC220, S603
             [sys.executable, __file__, "--server-cfg", str(cfg_file)],
             stderr=subprocess.STDOUT,
             stdout=server_log_fh,
+            env=srv_env,
             text=True,
         )
         # Wait for readiness

@@ -7,6 +7,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from engine.contracts.native_exec import NativeExecutionConfig
     from engine.runtime.precision import ArtifactBatchValidationSnapshot
 
 
@@ -45,16 +46,25 @@ class TensorDType(StrEnum):
 
     FLOAT32 = "float32"
     FLOAT16 = "float16"
+    UINT8 = "uint8"
 
     @property
     def itemsize(self) -> int:
         """Byte width of a single scalar element."""
-        return 4 if self is TensorDType.FLOAT32 else 2
+        if self is TensorDType.FLOAT32:
+            return 4
+        if self is TensorDType.FLOAT16:
+            return 2
+        return 1
 
     @property
     def struct_format(self) -> str:
         """Python ``struct`` format code for single scalar unpacking."""
-        return "f" if self is TensorDType.FLOAT32 else "e"
+        if self is TensorDType.FLOAT32:
+            return "f"
+        if self is TensorDType.FLOAT16:
+            return "e"
+        return "B"
 
 
 @dataclass(frozen=True)
@@ -195,6 +205,7 @@ class ModelSpec:
     input_std: tuple[float, ...] = ()
     backend_config: BackendConfig = field(default_factory=BackendConfig)
     validation_snapshot: ArtifactBatchValidationSnapshot | None = None
+    native_exec: NativeExecutionConfig | None = None
 
     def __post_init__(self) -> None:
         if not self.architecture.strip():

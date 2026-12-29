@@ -6,12 +6,20 @@ import asyncio
 import contextlib
 import threading
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from engine.batching.contracts import BatchCompatibilityKey, BatchingConfig, BatchSchedulerMetrics
 from engine.batching.scheduler import DynamicBatchScheduler
 from engine.contracts.configuration import DeviceKind, ModelIdentity, ModelSpec
 from engine.contracts.metadata import HardwareCapabilities, ModelStatus, RuntimeHealth
+from engine.contracts.native_exec import (
+    CompactTopKOutput,
+    InputLayout,
+    NativeAccelerationMode,
+    NativeExecutionConfig,
+    OutputMode,
+    estimate_native_workspace_components,
+)
 from engine.contracts.requests import InferenceRequest
 from engine.contracts.responses import InferenceResponse, InferenceTiming
 from engine.memory.contracts import (
@@ -28,6 +36,7 @@ from engine.runtime.exceptions import EngineError, EngineErrorCode
 from engine.runtime.precision import (
     ArtifactBatchValidationSnapshot,
     enforce_artifact_batch_eligibility,
+    enforce_native_exec_eligibility,
     format_execution_config_signature,
 )
 from engine.runtime.validation import validate_input_payload
@@ -48,6 +57,39 @@ from engine.workers.protocol import (
     timing_from_dict,
 )
 from engine.workers.supervisor import WorkerSupervisor
+
+
+@dataclass
+class _NativeWorkspaceReservation:
+    """Component-wise model-owned persistent CUDA workspace accounting.
+
+    Separates ``pre`` / ``out_buf`` / ``post`` so sequential ``PREPROCESS_ONLY``
+    and ``POSTPROCESS_ONLY`` retain both allocations, and separates ``committed``
+    (worker completed allocation) from ``reflected`` (observed inside a later
+    ``cudaMemGetInfo()`` snapshot) to eliminate double subtraction.
+    """
+
+    committed_pre: int = 0
+    committed_out: int = 0
+    committed_post: int = 0
+    reserved_pre: int = 0
+    reserved_out: int = 0
+    reserved_post: int = 0
+    reflected_pre: int = 0
+    reflected_out: int = 0
+    reflected_post: int = 0
+
+    @property
+    def total_reserved(self) -> int:
+        return self.reserved_pre + self.reserved_out + self.reserved_post
+
+    @property
+    def total_unreflected(self) -> int:
+        return (
+            max(0, self.reserved_pre - self.reflected_pre)
+            + max(0, self.reserved_out - self.reflected_out)
+            + max(0, self.reserved_post - self.reflected_post)
+        )
 
 
 def _unwrap_response(msg: IPCMessage) -> IPCMessage:
@@ -123,6 +165,8 @@ class RuntimeManager:
         self._oom_retries_attempted = 0
         self._workspace_reservations: dict[str, int] = {}
         self._active_workspace_bytes = 0
+        self._persistent_native_ws: dict[str, _NativeWorkspaceReservation] = {}
+        self._pending_native_reqs: dict[str, tuple[str, int, int, int]] = {}
         self._batching_config = batching_config if batching_config is not None else BatchingConfig()
         self._batch_scheduler: DynamicBatchScheduler | None = (
             DynamicBatchScheduler(
@@ -170,11 +214,70 @@ class RuntimeManager:
             self._workspace_reservations[request_id] = amount_bytes
             self._active_workspace_bytes += amount_bytes
 
+    def _recompute_native_reserved_locked(self, model_key: str) -> None:
+        entry = self._persistent_native_ws.get(model_key)
+        if entry is None:
+            return
+        max_pre = entry.committed_pre
+        max_out = entry.committed_out
+        max_post = entry.committed_post
+        for mk, p_pre, p_out, p_post in self._pending_native_reqs.values():
+            if mk == model_key:
+                if p_pre > max_pre:
+                    max_pre = p_pre
+                if p_out > max_out:
+                    max_out = p_out
+                if p_post > max_post:
+                    max_post = p_post
+        entry.reserved_pre = max_pre
+        entry.reserved_out = max_out
+        entry.reserved_post = max_post
+        if (
+            entry.committed_pre == 0
+            and entry.committed_out == 0
+            and entry.committed_post == 0
+            and entry.total_reserved == 0
+        ):
+            self._persistent_native_ws.pop(model_key, None)
+
+    def _rollback_native_reservation(self, request_id: str) -> None:
+        with self._lock:
+            rec = self._pending_native_reqs.pop(request_id, None)
+            if rec is not None:
+                self._recompute_native_reserved_locked(rec[0])
+
+    def _commit_native_reservation(self, request_id: str) -> None:
+        with self._lock:
+            rec = self._pending_native_reqs.pop(request_id, None)
+            if rec is None:
+                return
+            mk, p_pre, p_out, p_post = rec
+            entry = self._persistent_native_ws.get(mk)
+            if entry is None:
+                entry = _NativeWorkspaceReservation()
+                self._persistent_native_ws[mk] = entry
+            if p_pre > entry.committed_pre:
+                entry.committed_pre = p_pre
+            if p_out > entry.committed_out:
+                entry.committed_out = p_out
+            if p_post > entry.committed_post:
+                entry.committed_post = p_post
+            self._recompute_native_reserved_locked(mk)
+
     def _release_workspace(self, request_id: str) -> None:
         with self._lock:
             removed = self._workspace_reservations.pop(request_id, None)
             if removed is not None:
                 self._active_workspace_bytes = max(0, self._active_workspace_bytes - removed)
+            rec = self._pending_native_reqs.pop(request_id, None)
+            if rec is not None:
+                self._recompute_native_reserved_locked(rec[0])
+
+    def _total_native_reserved_locked(self) -> int:
+        return sum(e.total_reserved for e in self._persistent_native_ws.values())
+
+    def _total_native_unreflected_locked(self) -> int:
+        return sum(e.total_unreflected for e in self._persistent_native_ws.values())
 
     def set_load_reserved_bytes_provider(self, provider: Callable[[], int] | None) -> None:
         """Bind a live reader for un-reflected deployment load reservations."""
@@ -184,7 +287,19 @@ class RuntimeManager:
     @property
     def active_workspace_bytes(self) -> int:
         with self._lock:
-            return self._active_workspace_bytes
+            return self._active_workspace_bytes + self._total_native_reserved_locked()
+
+    @property
+    def persistent_native_workspace_bytes(self) -> int:
+        """Total GPU bytes reserved for model-owned persistent native CUDA workspaces."""
+        with self._lock:
+            return self._total_native_reserved_locked()
+
+    @property
+    def unreflected_native_workspace_bytes(self) -> int:
+        """Persistent native CUDA bytes not yet observed in ``cached.device_free_bytes``."""
+        with self._lock:
+            return self._total_native_unreflected_locked()
 
     def schedule_async_snapshot_refresh(self, *, device_index: int = 0) -> bool:
         """Coalesced, rate-limited background refresh (never blocks caller or loop)."""
@@ -248,7 +363,16 @@ class RuntimeManager:
             and cached.worker_generation == gen
             and cached.is_fresh(self._memory_config.snapshot_max_age_ms, now_ns=now)
         ):
-            return replace(cached, pending_workspace_reserved_bytes=self.active_workspace_bytes)
+            with self._lock:
+                unref = self._active_workspace_bytes + self._total_native_unreflected_locked()
+            return replace(cached, pending_workspace_reserved_bytes=unref)
+        # Capture already-completed native allocations BEFORE issuing the worker
+        # snapshot RPC so in-flight reservations cannot be marked reflected early.
+        with self._lock:
+            completed_before_rpc = {
+                mk: (e.committed_pre, e.committed_out, e.committed_post)
+                for mk, e in self._persistent_native_ws.items()
+            }
         client = self._require_client()
         captured_gen = expected_generation if expected_generation is not None else gen
         msg = client.call_sync(
@@ -259,7 +383,17 @@ class RuntimeManager:
         raw = gpu_memory_snapshot_from_dict(msg.header["payload"]["snapshot"])
         with self._lock:
             cur_gen = self._supervisor.generation
-            ws = self._active_workspace_bytes
+            if captured_gen == cur_gen:
+                for mk, (c_pre, c_out, c_post) in completed_before_rpc.items():
+                    entry = self._persistent_native_ws.get(mk)
+                    if entry is not None:
+                        if c_pre > entry.reflected_pre:
+                            entry.reflected_pre = c_pre
+                        if c_out > entry.reflected_out:
+                            entry.reflected_out = c_out
+                        if c_post > entry.reflected_post:
+                            entry.reflected_post = c_post
+            ws = self._active_workspace_bytes + self._total_native_unreflected_locked()
             snap = replace(
                 raw,
                 worker_generation=captured_gen,
@@ -376,6 +510,38 @@ class RuntimeManager:
             profile=profile,
             safety_multiplier=self._memory_config.workspace_safety_multiplier,
         )
+        need_pre = need_out = need_post = 0
+        if compat_key.native_mode != "standard":
+            eff_nat = NativeExecutionConfig(
+                mode=NativeAccelerationMode(compat_key.native_mode),
+                input_layout=InputLayout(compat_key.input_layout),
+                preprocessing_id=compat_key.preprocessing_id,
+                input_mean=compat_key.native_input_mean,
+                input_std=compat_key.native_input_std,
+                output_mode=OutputMode(compat_key.output_mode),
+                top_k=compat_key.top_k,
+                validation_profile_id=compat_key.validation_profile_id,
+            )
+            in_chw = (
+                (
+                    int(spec.input_spec.shape[1]),
+                    int(spec.input_spec.shape[2]),
+                    int(spec.input_spec.shape[3]),
+                )
+                if len(spec.input_spec.shape) == 4
+                else (3, 1, 1)
+            )
+            out_cls = int(spec.output_spec.shape[-1]) if spec.output_spec.shape[-1] > 0 else 0
+            b_val = spec.backend_config.backend.value
+            need_pre, need_out, need_post = estimate_native_workspace_components(
+                native_exec=eff_nat,
+                batch_size=batch_size,
+                alloc_batch_size=max(batch_size, spec.max_batch_size),
+                input_chw=in_chw,
+                num_classes=out_cls,
+                include_in_buf=(b_val != "tensorrt"),
+                include_output_buf=(b_val == "onnxruntime"),
+            )
         trigger_refresh = False
         result: tuple[bool, str] | None = None
         now = self._clock_ns()
@@ -383,18 +549,29 @@ class RuntimeManager:
             if reserve_id is not None and reserve_id in self._workspace_reservations:
                 return True, ""
             cached = self._cached_gpu_snapshot
-            in_flight_ws = self._active_workspace_bytes
+            prev_entry = self._persistent_native_ws.get(spec.identity.key)
+            prev_pre = prev_entry.reserved_pre if prev_entry is not None else 0
+            prev_out = prev_entry.reserved_out if prev_entry is not None else 0
+            prev_post = prev_entry.reserved_post if prev_entry is not None else 0
+            native_delta = (
+                max(0, need_pre - prev_pre)
+                + max(0, need_out - prev_out)
+                + max(0, need_post - prev_post)
+            )
+            total_need = est_ws + native_delta
             live_load_b = (
                 max(0, int(self._load_reserved_bytes_provider()))
                 if self._load_reserved_bytes_provider is not None
                 else 0
             )
             if self._memory_config.synthetic_budget_bytes is not None:
+                in_flight_ws = self._active_workspace_bytes + self._total_native_reserved_locked()
                 avail = max(0, self._memory_config.synthetic_budget_bytes - in_flight_ws)
-                if est_ws > avail:
+                if total_need > avail:
                     return (
                         False,
-                        f"Batch workspace {est_ws} B exceeds synthetic memory budget {avail} B.",
+                        f"Batch workspace {total_need} B exceeds synthetic memory budget "
+                        f"{avail} B.",
                     )
             elif (
                 cached is None
@@ -422,6 +599,11 @@ class RuntimeManager:
                 else:
                     result = None
             else:
+                # Only subtract unreflected persistent bytes; already-allocated workspaces
+                # are reflected inside cached.device_free_bytes (no double subtraction).
+                in_flight_ws = (
+                    self._active_workspace_bytes + self._total_native_unreflected_locked()
+                )
                 pending_load = max(cached.pending_load_reserved_bytes, live_load_b)
                 usable = max(
                     0,
@@ -430,10 +612,10 @@ class RuntimeManager:
                     - in_flight_ws
                     - self._memory_config.gpu_headroom_bytes,
                 )
-                if est_ws > usable:
+                if total_need > usable:
                     return (
                         False,
-                        f"Batch workspace {est_ws} B exceeds usable GPU budget {usable} B.",
+                        f"Batch workspace {total_need} B exceeds usable GPU budget {usable} B.",
                     )
                 # Proactively refresh before expiry so steady-state serving never hits
                 # reactive stale bs=1 cliffs (hard cap still applies if refresh fails).
@@ -442,9 +624,22 @@ class RuntimeManager:
                 result = None
 
             if result is None:
-                if reserve_id is not None and est_ws > 0:
-                    self._workspace_reservations[reserve_id] = est_ws
-                    self._active_workspace_bytes += est_ws
+                if reserve_id is not None:
+                    if est_ws > 0:
+                        self._workspace_reservations[reserve_id] = est_ws
+                        self._active_workspace_bytes += est_ws
+                    if need_pre > 0 or need_out > 0 or need_post > 0:
+                        entry = self._persistent_native_ws.get(spec.identity.key)
+                        if entry is None:
+                            entry = _NativeWorkspaceReservation()
+                            self._persistent_native_ws[spec.identity.key] = entry
+                        self._pending_native_reqs[reserve_id] = (
+                            spec.identity.key,
+                            need_pre,
+                            need_out,
+                            need_post,
+                        )
+                        self._recompute_native_reserved_locked(spec.identity.key)
                 if not trigger_refresh:
                     return True, ""
 
@@ -567,6 +762,8 @@ class RuntimeManager:
             self._cached_gpu_snapshot = None
             self._workspace_reservations.clear()
             self._active_workspace_bytes = 0
+            self._persistent_native_ws.clear()
+            self._pending_native_reqs.clear()
             self._refresh_in_flight = False
             self._last_refresh_attempt_ns = 0
             self._supervisor.restart()
@@ -591,6 +788,8 @@ class RuntimeManager:
             self._cached_gpu_snapshot = None
             self._workspace_reservations.clear()
             self._active_workspace_bytes = 0
+            self._persistent_native_ws.clear()
+            self._pending_native_reqs.clear()
             self._refresh_in_flight = False
             self._supervisor.stop(graceful_timeout_s=graceful_timeout_s)
 
@@ -689,6 +888,12 @@ class RuntimeManager:
         with self._lock:
             removed_spec = self._loaded_specs.pop(identity.key, None)
             self._last_used_ns.pop(identity.key, None)
+            self._persistent_native_ws.pop(identity.key, None)
+            stale_reqs = [
+                rid for rid, rec in self._pending_native_reqs.items() if rec[0] == identity.key
+            ]
+            for rid in stale_reqs:
+                self._pending_native_reqs.pop(rid, None)
         unloaded = bool(msg.header["payload"].get("unloaded", False))
         if removed_spec is not None and removed_spec.backend_config.device is DeviceKind.CUDA:
             with contextlib.suppress(EngineError):
@@ -827,6 +1032,9 @@ class RuntimeManager:
                     trt_profile_id=cfg.trt_profile_id,
                     trt_builder_opt_level=cfg.trt_builder_opt_level,
                     trt_fp16_io=cfg.trt_fp16_io,
+                    normalize_input=spec.normalize_input,
+                    input_mean=spec.input_mean,
+                    input_std=spec.input_std,
                 )
                 enforce_artifact_batch_eligibility(
                     snapshot=spec.validation_snapshot,
@@ -841,7 +1049,27 @@ class RuntimeManager:
                     expected_input_signature=expected_sig,
                     expected_backend=cfg.backend.value,
                 )
-                validate_input_payload(spec, request.tensor)
+                eff_native = (
+                    request.native_exec if request.native_exec is not None else spec.native_exec
+                )
+                out_cls = (
+                    int(spec.output_spec.shape[-1])
+                    if spec.output_spec.shape and spec.output_spec.shape[-1] > 0
+                    else 0
+                )
+                enforce_native_exec_eligibility(
+                    spec_backend=cfg.backend.value,
+                    device=cfg.device,
+                    precision=cfg.precision.requested,
+                    allow_tf32=cfg.precision.allow_tf32,
+                    normalize_input=spec.normalize_input,
+                    spec_input_mean=spec.input_mean,
+                    spec_input_std=spec.input_std,
+                    spec_output_classes=out_cls,
+                    native_exec=eff_native,
+                    execution_mode=mode,
+                )
+                validate_input_payload(spec, request.tensor, native_exec=eff_native)
             except EngineError:
                 self._counters.inc_rejected()
                 raise
@@ -854,6 +1082,7 @@ class RuntimeManager:
             if (
                 self._memory_config.enabled
                 and request.request_id not in self._workspace_reservations
+                and request.request_id not in self._pending_native_reqs
                 and (
                     cfg.device is DeviceKind.CUDA
                     or self._memory_config.synthetic_budget_bytes is not None
@@ -889,6 +1118,111 @@ class RuntimeManager:
                     profile=prof,
                     safety_multiplier=self._memory_config.workspace_safety_multiplier,
                 )
+                in_chw = (
+                    (
+                        int(spec.input_spec.shape[1]),
+                        int(spec.input_spec.shape[2]),
+                        int(spec.input_spec.shape[3]),
+                    )
+                    if len(spec.input_spec.shape) == 4
+                    else (3, 1, 1)
+                )
+                out_cls_m = (
+                    int(spec.output_spec.shape[-1])
+                    if spec.output_spec.shape and spec.output_spec.shape[-1] > 0
+                    else 0
+                )
+                if eff_native is not None and eff_native.is_accelerated:
+                    b_val = cfg.backend.value
+                    need_pre, need_out, need_post = estimate_native_workspace_components(
+                        native_exec=eff_native,
+                        batch_size=int(request.tensor.shape[0]),
+                        alloc_batch_size=max(int(request.tensor.shape[0]), spec.max_batch_size),
+                        input_chw=in_chw,
+                        num_classes=out_cls_m,
+                        include_in_buf=(b_val != "tensorrt"),
+                        include_output_buf=(b_val == "onnxruntime"),
+                    )
+                    # Caller already holds self._lock inside _prepare_infer().
+                    prev_entry = self._persistent_native_ws.get(spec.identity.key)
+                    prev_pre = prev_entry.reserved_pre if prev_entry is not None else 0
+                    prev_out = prev_entry.reserved_out if prev_entry is not None else 0
+                    prev_post = prev_entry.reserved_post if prev_entry is not None else 0
+                    native_delta = (
+                        max(0, need_pre - prev_pre)
+                        + max(0, need_out - prev_out)
+                        + max(0, need_post - prev_post)
+                    )
+                    total_need = est_ws + native_delta
+                    if self._memory_config.synthetic_budget_bytes is not None:
+                        in_flight_ws = (
+                            self._active_workspace_bytes + self._total_native_reserved_locked()
+                        )
+                        avail = max(0, self._memory_config.synthetic_budget_bytes - in_flight_ws)
+                        if total_need > avail:
+                            self._active_request_ids.discard(request.request_id)
+                            rem = self._in_flight_by_key.get(key, 0) - 1
+                            if rem <= 0:
+                                self._in_flight_by_key.pop(key, None)
+                            else:
+                                self._in_flight_by_key[key] = rem
+                            self._counters.rollback_accepted_to_rejected()
+                            raise EngineError(
+                                EngineErrorCode.OUT_OF_MEMORY,
+                                f"Direct inference workspace {total_need} B exceeds synthetic "
+                                f"memory budget {avail} B.",
+                            )
+                    elif (
+                        self._cached_gpu_snapshot is not None
+                        and self._cached_gpu_snapshot.worker_generation
+                        == self._supervisor.generation
+                        and self._cached_gpu_snapshot.is_fresh(
+                            self._memory_config.snapshot_max_age_ms, now_ns=admission_ns
+                        )
+                        and self._cached_gpu_snapshot.device_free_bytes is not None
+                    ):
+                        live_load_b = (
+                            max(0, int(self._load_reserved_bytes_provider()))
+                            if self._load_reserved_bytes_provider is not None
+                            else 0
+                        )
+                        in_flight_ws = (
+                            self._active_workspace_bytes + self._total_native_unreflected_locked()
+                        )
+                        pending_load = max(
+                            self._cached_gpu_snapshot.pending_load_reserved_bytes, live_load_b
+                        )
+                        usable = max(
+                            0,
+                            self._cached_gpu_snapshot.device_free_bytes
+                            - pending_load
+                            - in_flight_ws
+                            - self._memory_config.gpu_headroom_bytes,
+                        )
+                        if total_need > usable:
+                            self._active_request_ids.discard(request.request_id)
+                            rem = self._in_flight_by_key.get(key, 0) - 1
+                            if rem <= 0:
+                                self._in_flight_by_key.pop(key, None)
+                            else:
+                                self._in_flight_by_key[key] = rem
+                            self._counters.rollback_accepted_to_rejected()
+                            raise EngineError(
+                                EngineErrorCode.OUT_OF_MEMORY,
+                                f"Direct inference workspace {total_need} B exceeds usable "
+                                f"GPU budget {usable} B.",
+                            )
+                    if need_pre > 0 or need_out > 0 or need_post > 0:
+                        if prev_entry is None:
+                            prev_entry = _NativeWorkspaceReservation()
+                            self._persistent_native_ws[spec.identity.key] = prev_entry
+                        self._pending_native_reqs[request.request_id] = (
+                            spec.identity.key,
+                            need_pre,
+                            need_out,
+                            need_post,
+                        )
+                        self._recompute_native_reserved_locked(spec.identity.key)
         if est_ws > 0:
             self._reserve_workspace(request.request_id, est_ws)
 
@@ -903,9 +1237,14 @@ class RuntimeManager:
             ),
             "tensor": tensor_header_from_payload(request.tensor),
         }
+        if eff_native is not None:
+            payload["native_exec"] = eff_native.to_dict()
         return admission_ns, payload
 
     def _finalize_request_id(self, request_id: str, model_key: str | None = None) -> None:
+        # Release transient workspace and commit any pending native delta that survived
+        # to worker execution completion (pre-dispatch errors roll back before done_hook).
+        self._commit_native_reservation(request_id)
         self._release_workspace(request_id)
         with self._lock:
             self._active_request_ids.discard(request_id)
@@ -937,8 +1276,34 @@ class RuntimeManager:
             worker_total_ms=raw_timing.worker_total_ms,
             ipc_overhead_ms=round(ipc_overhead_ms, 4),
             total_ms=round(total_ms, 4),
+            preprocess_ms=raw_timing.preprocess_ms,
+            postprocess_ms=raw_timing.postprocess_ms,
+            input_bytes=raw_timing.input_bytes,
+            output_bytes=raw_timing.output_bytes,
+            native_mode=raw_timing.native_mode,
+            workspace_reused=raw_timing.workspace_reused,
         )
-        out_payload = tensor_payload_from_parts(body["tensor"], msg.binary)
+        compact_meta = body.get("compact_topk")
+        classification_out: CompactTopKOutput | None = None
+        if isinstance(compact_meta, dict):
+            prob_len = int(compact_meta["probabilities_bytes"])
+            idx_len = int(compact_meta["indices_bytes"])
+            prob_bytes = msg.binary[:prob_len]
+            idx_bytes = msg.binary[prob_len : prob_len + idx_len]
+            classification_out = CompactTopKOutput(
+                batch_size=int(compact_meta["batch_size"]),
+                k=int(compact_meta["k"]),
+                full_classes=int(compact_meta["full_classes"]),
+                probabilities_data=prob_bytes,
+                indices_data=idx_bytes,
+                normalization_mode=str(
+                    compact_meta.get("normalization_mode", "full_distribution_online_softmax")
+                ),
+                tie_breaking=str(compact_meta.get("tie_breaking", "lower_index_wins")),
+            )
+            out_payload = tensor_payload_from_parts(body["tensor"], prob_bytes)
+        else:
+            out_payload = tensor_payload_from_parts(body["tensor"], msg.binary)
         return InferenceResponse(
             request_id=request.request_id,
             model=request.model,
@@ -950,6 +1315,7 @@ class RuntimeManager:
             output=out_payload,
             timing=timing,
             worker_pid=int(body["worker_pid"]) if body.get("worker_pid") is not None else None,
+            classification_output=classification_out,
         )
 
     def _make_completion_hook(
@@ -1006,6 +1372,7 @@ class RuntimeManager:
                 on_complete=done_hook,
             )
         except EngineError as exc:
+            self._rollback_native_reservation(request.request_id)
             done_hook()
             if exc.code in {EngineErrorCode.QUEUE_FULL, EngineErrorCode.WORKER_UNAVAILABLE}:
                 self._counters.rollback_accepted_to_rejected()
@@ -1015,6 +1382,7 @@ class RuntimeManager:
 
         try:
             msg = _unwrap_response(fut.result(timeout=effective_timeout))
+            self._commit_native_reservation(request.request_id)
             response = self._build_inference_response(request, admission_ns, msg)
             self._counters.mark_succeeded()
             return response
@@ -1115,6 +1483,7 @@ class RuntimeManager:
                 on_complete=done_hook,
             )
         except EngineError as exc:
+            self._rollback_native_reservation(request.request_id)
             done_hook()
             if exc.code in {EngineErrorCode.QUEUE_FULL, EngineErrorCode.WORKER_UNAVAILABLE}:
                 self._counters.rollback_accepted_to_rejected()
@@ -1125,6 +1494,7 @@ class RuntimeManager:
         aio_fut = asyncio.wrap_future(cf_fut)
         try:
             msg = _unwrap_response(await asyncio.wait_for(aio_fut, timeout=effective_timeout))
+            self._commit_native_reservation(request.request_id)
             response = self._build_inference_response(request, admission_ns, msg)
             self._counters.mark_succeeded()
             return response

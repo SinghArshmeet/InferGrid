@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 
 from backend.api.dependencies import get_auth_service, require_permission
 from backend.api.v1_schemas import (
@@ -28,6 +28,7 @@ router = APIRouter(prefix="/api-keys", tags=["api-keys"])
 )
 async def create_api_key(
     payload: ApiKeyCreateRequest,
+    response: Response,
     principal: Annotated[
         AuthenticatedPrincipal, Depends(require_permission(Permission.API_KEYS_MANAGE))
     ],
@@ -45,6 +46,8 @@ async def create_api_key(
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
     rec = created.record
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
     return ApiKeyCreatedResponse(
         id=rec.id,
         name=rec.name,

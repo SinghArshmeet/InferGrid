@@ -7,8 +7,13 @@ registry.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Any
 
 from engine.contracts.configuration import DeviceKind, ExecutionMode, PrecisionKind
 from engine.runtime.exceptions import EngineError, EngineErrorCode
@@ -263,6 +268,33 @@ class ArtifactBatchValidationSnapshot:
         return True, ""
 
 
+_MAX_INPUT_SIGNATURE_LEN = 128
+
+
+def extract_normalization_config(
+    metadata: Mapping[str, Any] | None,
+) -> tuple[bool, tuple[float, ...], tuple[float, ...]]:
+    """Extract canonical ``(normalize_input, input_mean, input_std)`` from model metadata."""
+    if not isinstance(metadata, Mapping):
+        return False, (), ()
+    norm_in = bool(metadata.get("normalize_input", False))
+    if not norm_in:
+        return False, (), ()
+    raw_mean = metadata.get("input_mean")
+    raw_std = metadata.get("input_std")
+    in_mean = (
+        tuple(float(v) for v in raw_mean)
+        if isinstance(raw_mean, (list, tuple)) and len(raw_mean) > 0
+        else ()
+    )
+    in_std = (
+        tuple(float(v) for v in raw_std)
+        if isinstance(raw_std, (list, tuple)) and len(raw_std) > 0
+        else ()
+    )
+    return True, in_mean, in_std
+
+
 def format_execution_config_signature(
     *,
     input_signature: str,
@@ -276,32 +308,55 @@ def format_execution_config_signature(
     trt_profile_id: str | None = None,
     trt_builder_opt_level: int = 3,
     trt_fp16_io: bool = False,
+    normalize_input: bool = False,
+    input_mean: tuple[float, ...] = (),
+    input_std: tuple[float, ...] = (),
 ) -> str:
     """Build deterministic validation-evidence signature binding output-affecting settings.
 
-    Preserves ``input_signature`` unchanged for PyTorch so existing PyTorch
-    validation evidence remains 100% valid. For ONNX Runtime, appends canonical
-    execution-configuration keys so DEFAULT passing evidence can never authorize
-    EXHAUSTIVE/HEURISTIC runs. For TensorRT, binds the exact engine digest,
-    optimization profile, TF32, builder opt level, and FP16 I/O mode so evidence
-    from one compiled engine can never authorize a different engine/profile.
+    Preserves ``input_signature`` unchanged for unnormalized PyTorch so existing
+    unnormalized validation evidence remains 100% valid. When ``normalize_input=True``,
+    appends a compact full-precision SHA-256 digest (``|norm=<12-hex>``) of the
+    canonical IEEE-754 ``mean``/``std`` values so signatures stay strictly within
+    PostgreSQL's ``validation_records.input_signature`` ``VARCHAR(128)`` column while
+    preserving exact float distinction and isolating legacy unnormalized evidence.
     """
+    norm_suffix = ""
+    if normalize_input:
+        canon = json.dumps(
+            {
+                "m": [repr(float(v)) for v in input_mean],
+                "s": [repr(float(v)) for v in input_std],
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        norm_hash = hashlib.sha256(canon).hexdigest()[:12]
+        norm_suffix = f"|norm={norm_hash}"
     if backend == "tensorrt":
         eng_tag = trt_engine_sha256.strip().lower()[:16] if trt_engine_sha256 else "none"
         prof_tag = trt_profile_id.strip() if trt_profile_id else "none"
-        return (
+        sig = (
             f"{input_signature}|tf32={int(bool(allow_tf32))}"
             f"|opt={int(trt_builder_opt_level)}|prof={prof_tag}"
-            f"|fp16io={int(bool(trt_fp16_io))}|eng={eng_tag}"
+            f"|fp16io={int(bool(trt_fp16_io))}|eng={eng_tag}{norm_suffix}"
         )
-    if backend != "onnxruntime":
-        return input_signature
-    base = f"{input_signature}|tf32={int(bool(allow_tf32))}|opt={onnx_graph_opt_level}"
-    if device_type == DeviceKind.CUDA.value:
-        return (
-            f"{base}|algo={onnx_cudnn_conv_algo_search}|iobind={int(bool(onnx_enable_io_binding))}"
+    elif backend != "onnxruntime":
+        sig = f"{input_signature}{norm_suffix}"
+    else:
+        base = f"{input_signature}|tf32={int(bool(allow_tf32))}|opt={onnx_graph_opt_level}"
+        if device_type == DeviceKind.CUDA.value:
+            sig = (
+                f"{base}|algo={onnx_cudnn_conv_algo_search}"
+                f"|iobind={int(bool(onnx_enable_io_binding))}{norm_suffix}"
+            )
+        else:
+            sig = f"{base}{norm_suffix}"
+    if len(sig) > _MAX_INPUT_SIGNATURE_LEN:
+        raise ValueError(
+            f"Execution-config signature length ({len(sig)}) exceeds database limit "
+            f"({_MAX_INPUT_SIGNATURE_LEN}): '{sig}'."
         )
-    return base
+    return sig
 
 
 def enforce_artifact_batch_eligibility(
@@ -417,3 +472,102 @@ def enforce_precision_eligibility(
         )
 
     return rec
+
+
+def enforce_native_exec_eligibility(
+    *,
+    spec_backend: str,
+    device: DeviceKind,
+    precision: PrecisionKind,
+    allow_tf32: bool,
+    normalize_input: bool,
+    spec_input_mean: tuple[float, ...],
+    spec_input_std: tuple[float, ...],
+    spec_output_classes: int,
+    native_exec: object | None,
+    execution_mode: ExecutionMode,
+) -> None:
+    """Enforce Phase 11.4.1 scope and configuration safety for native CUDA acceleration.
+
+    - Standard mode (``None`` or ``mode=STANDARD``) is a no-op, preserving existing paths.
+    - Accelerated modes strictly require PyTorch + CUDA + FP32 + ``allow_tf32=False``.
+    - Double normalization and mismatched preprocessing constants are rejected.
+    - Top-K bounds are checked against loaded model output classes.
+    """
+    from engine.contracts.native_exec import NativeExecutionConfig
+
+    if native_exec is None:
+        return
+    if not isinstance(native_exec, NativeExecutionConfig):
+        raise EngineError(
+            EngineErrorCode.INVALID_INPUT,
+            "Invalid native_exec configuration object.",
+        )
+    if not native_exec.is_accelerated:
+        return
+
+    if spec_backend not in {"pytorch", "onnxruntime", "tensorrt"}:
+        raise EngineError(
+            EngineErrorCode.UNSUPPORTED_BACKEND,
+            f"Native CUDA acceleration does not support backend '{spec_backend}'.",
+        )
+    if device is not DeviceKind.CUDA:
+        raise EngineError(
+            EngineErrorCode.UNSUPPORTED_DEVICE,
+            f"Native CUDA acceleration requires device='cuda' (got '{device.value}').",
+        )
+    if precision is not PrecisionKind.FP32:
+        raise EngineError(
+            EngineErrorCode.UNSUPPORTED_PRECISION,
+            f"Native CUDA acceleration currently targets strict FP32 only "
+            f"(got precision='{precision.value}').",
+        )
+    if allow_tf32 and execution_mode is ExecutionMode.STANDARD:
+        raise EngineError(
+            EngineErrorCode.PRECISION_NOT_VALIDATED,
+            "Native CUDA acceleration requires allow_tf32=False under STANDARD mode.",
+        )
+
+    if native_exec.uses_native_preprocess:
+        if not normalize_input:
+            raise EngineError(
+                EngineErrorCode.INVALID_INPUT,
+                "Native preprocessing applies channel normalization and cannot be used "
+                "with a model whose normalization metadata is disabled or missing "
+                "(normalize_input=False).",
+            )
+        if len(spec_input_mean) != 3 or len(spec_input_std) != 3:
+            raise EngineError(
+                EngineErrorCode.INVALID_INPUT,
+                "Native preprocessing requires 3-channel finite ModelSpec normalization "
+                "constants (input_mean/input_std).",
+            )
+        for m_val, s_val in zip(spec_input_mean, spec_input_std, strict=True):
+            if not (math.isfinite(float(m_val)) and math.isfinite(float(s_val))):
+                raise EngineError(
+                    EngineErrorCode.INVALID_INPUT,
+                    "ModelSpec normalization constants must be finite.",
+                )
+            if float(s_val) <= 0.0:
+                raise EngineError(
+                    EngineErrorCode.INVALID_INPUT,
+                    "ModelSpec input_std values must be strictly positive.",
+                )
+        if tuple(float(v) for v in spec_input_mean) != tuple(
+            float(v) for v in native_exec.input_mean
+        ) or tuple(float(v) for v in spec_input_std) != tuple(
+            float(v) for v in native_exec.input_std
+        ):
+            # Ensure exact normalization constants match when replacing backend normalization.
+            raise EngineError(
+                EngineErrorCode.INVALID_INPUT,
+                "Native preprocessing mean/std do not match ModelSpec normalization constants.",
+            )
+
+    if native_exec.uses_native_postprocess:
+        top_k = int(native_exec.top_k or 0)
+        if spec_output_classes <= 0 or top_k > spec_output_classes:
+            raise EngineError(
+                EngineErrorCode.INVALID_INPUT,
+                f"Requested top_k={top_k} exceeds model output classes ({spec_output_classes}).",
+            )

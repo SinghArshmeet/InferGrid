@@ -1,0 +1,11 @@
+# Phase 11.4.2 Learning Guide — Multi-Backend Native CUDA Integration
+
+## Key Takeaways
+
+1. **Zero-copy interoperability via DLPack (`OrtValue.from_dlpack`):** Instead of bouncing tensors through NumPy/CPU RAM between PyTorch native CUDA workspaces and ONNX Runtime CUDA, DLPack passes GPU buffer metadata cleanly while keeping memory ownership inside PyTorch's caching allocator.
+2. **Direct engine I/O buffers in TensorRT 11.5:** Writing native preprocessed FP32 data straight into `self._input_buf[:B]` avoids allocating and copying through an intermediate `_in_buf`, saving both VRAM and a full D2D copy.
+3. **Never assume allocator metrics tell the whole story:** `torch.cuda.memory_allocated()` only reports allocations made by PyTorch's caching allocator. Native `cudaMalloc` workspaces (`23.22 MiB` at `BS=32`), ORT's BFC arena, and TensorRT's deserialized engines are invisible to it. Always track native allocations explicitly (`backend.native_workspace_bytes`).
+4. **Always profile safety checks — `torch.isfinite().all().item()` vs fused kernels:** A single harmless-looking Python line launched **four elementwise kernels plus a reduction plus a blocking host sync** (`0.2776 ms` wall time) — **14× slower on GPU** than our entire fused Softmax+Top-K kernel (`11.6 µs`).
+5. **Verify suspicious zeros and check loop placement in benchmarks:** Checking why `max_logit_err_vs_pt_fp32` differed on synthetic tensors caught RNG generation living inside `for backend in BACKENDS:`. Hoisting inputs outside the backend loop immediately produced clean paired cross-backend deltas (`<= 6.91e-06` ORT vs PT, `<= 7.63e-06` TRT vs PT).
+6. **Hardware telemetry explains surprising rankings:** On `ResNet-18 c=32`, TensorRT clocked `1530 MHz / 17.6 W` while PyTorch clocked `2220 MHz / 26.5 W`. Recording `nvidia-smi` P-state, SM clock, power, temp, and utilization prevents misinterpreting thermal/clock variance as kernel regressions.
+7. **Always verify stream happens-before across mixed libraries:** When PyTorch, custom CUDA streams, ORT CUDA EP, and TensorRT async execution share buffers, explicit synchronization (`impl_->stream.synchronize()`, `binding.synchronize_outputs()`, `self._stream.synchronize()`) eliminates silent cross-stream data races.

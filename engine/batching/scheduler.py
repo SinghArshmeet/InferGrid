@@ -22,14 +22,17 @@ from engine.batching.contracts import (
 )
 from engine.batching.telemetry import BatchSchedulerTelemetry
 from engine.contracts.configuration import ExecutionMode, ModelSpec, PrecisionKind
+from engine.contracts.native_exec import CompactTopKOutput
 from engine.contracts.requests import InferenceRequest, TensorPayload
 from engine.contracts.responses import InferenceResponse, InferenceTiming
 from engine.runtime.exceptions import EngineError, EngineErrorCode
 from engine.runtime.precision import (
     ArtifactBatchValidationSnapshot,
     enforce_artifact_batch_eligibility,
+    enforce_native_exec_eligibility,
     format_execution_config_signature,
 )
+from engine.runtime.validation import validate_input_payload
 from engine.workers.protocol import MAX_FRAME_BYTES
 
 _IPC_HEADER_MARGIN_BYTES = 1024 * 1024  # 1 MiB margin for JSON headers
@@ -186,6 +189,35 @@ class DynamicBatchScheduler:
             )
 
         compat_key = BatchCompatibilityKey.from_spec_and_request(spec, request)
+        eff_native = request.native_exec if request.native_exec is not None else spec.native_exec
+        eff_mode_req = (
+            request.execution_mode
+            if request.execution_mode is not None
+            else spec.backend_config.precision.execution_mode
+        )
+        out_cls = (
+            int(spec.output_spec.shape[-1])
+            if spec.output_spec.shape and spec.output_spec.shape[-1] > 0
+            else 0
+        )
+        try:
+            enforce_native_exec_eligibility(
+                spec_backend=spec.backend_config.backend.value,
+                device=spec.backend_config.device,
+                precision=spec.backend_config.precision.requested,
+                allow_tf32=spec.backend_config.precision.allow_tf32,
+                normalize_input=spec.normalize_input,
+                spec_input_mean=spec.input_mean,
+                spec_input_std=spec.input_std,
+                spec_output_classes=out_cls,
+                native_exec=eff_native,
+                execution_mode=eff_mode_req,
+            )
+            if eff_native is not None and eff_native.is_accelerated:
+                validate_input_payload(spec, request.tensor, native_exec=eff_native)
+        except EngineError:
+            self._telemetry.inc_rejected()
+            raise
 
         # Resolve latest validation snapshot before admission so stale approvals cannot queue.
         live_snap = (
@@ -364,6 +396,8 @@ class DynamicBatchScheduler:
                     self._last_dispatched_idx -= 1
 
     def _output_frame_bytes(self, compat_key: BatchCompatibilityKey, batch_size: int) -> int:
+        if compat_key.output_mode == "topk_probs_indices" and compat_key.top_k is not None:
+            return batch_size * int(compat_key.top_k) * 12
         elems_per_sample = (
             math.prod(compat_key.output_non_batch_shape) if compat_key.output_non_batch_shape else 1
         )
@@ -420,6 +454,9 @@ class DynamicBatchScheduler:
             trt_profile_id=cfg.trt_profile_id,
             trt_builder_opt_level=cfg.trt_builder_opt_level,
             trt_fp16_io=cfg.trt_fp16_io,
+            normalize_input=spec.normalize_input,
+            input_mean=spec.input_mean,
+            input_std=spec.input_std,
         )
         seen_snaps: set[int] = set()
         for snap in snapshots:
@@ -711,6 +748,11 @@ class DynamicBatchScheduler:
         if latest_snap is not head_spec.validation_snapshot:
             head_spec = replace(head_spec, validation_snapshot=latest_snap)
 
+        head_native = (
+            picked[0].request.native_exec
+            if picked[0].request.native_exec is not None
+            else head_spec.native_exec
+        )
         batch = ScheduledBatch(
             batch_id=batch_id,
             compat_key=chosen_key,
@@ -724,6 +766,7 @@ class DynamicBatchScheduler:
             precision=PrecisionKind(chosen_key.precision),
             execution_mode=ExecutionMode(chosen_key.execution_mode),
             spec=head_spec,
+            native_exec=head_native,
         )
         self._in_flight_batches += 1
         self._increment_in_flight(chosen_key.runtime_key, len(picked))
@@ -754,18 +797,60 @@ class DynamicBatchScheduler:
         batch = self._select_next_batch(self._clock_ns())
         if batch is None:
             return None
+        batch_exec_done = self._make_batch_exec_done_hook(batch)
+        exec_state = {"entered": False}
         if self._loop is None:
+            self._resolve_batch_callers_failure(
+                batch,
+                EngineError(
+                    EngineErrorCode.SCHEDULER_UNAVAILABLE,
+                    "Dynamic batch scheduler loop is not initialized.",
+                    retryable=True,
+                ),
+            )
+            batch_exec_done()
             raise EngineError(
                 EngineErrorCode.SCHEDULER_UNAVAILABLE,
                 "Dynamic batch scheduler loop is not initialized.",
                 retryable=True,
             )
-        task = self._loop.create_task(
-            self._execute_batch(batch),
-            name=f"infergrid-batch-{batch.batch_id[:8]}",
-        )
+        try:
+            task = self._loop.create_task(
+                self._execute_batch(
+                    batch,
+                    batch_exec_done=batch_exec_done,
+                    exec_state=exec_state,
+                ),
+                name=f"infergrid-batch-{batch.batch_id[:8]}",
+            )
+        except BaseException as exc:
+            self._resolve_batch_callers_failure(
+                batch,
+                EngineError(
+                    EngineErrorCode.SCHEDULER_UNAVAILABLE,
+                    f"Failed to schedule batch execution task: {exc}",
+                    retryable=True,
+                ),
+            )
+            batch_exec_done()
+            raise
         self._batch_tasks.add(task)
-        task.add_done_callback(self._batch_tasks.discard)
+
+        def _on_task_done(done_task: asyncio.Task[None]) -> None:
+            self._batch_tasks.discard(done_task)
+            if not exec_state["entered"]:
+                # Task was cancelled or failed before entering _execute_batch().
+                self._resolve_batch_callers_failure(
+                    batch,
+                    EngineError(
+                        EngineErrorCode.SCHEDULER_UNAVAILABLE,
+                        "Batch execution cancelled before coroutine startup.",
+                        retryable=True,
+                    ),
+                )
+                batch_exec_done()
+
+        task.add_done_callback(_on_task_done)
         return batch
 
     async def _dispatch_loop(self) -> None:
@@ -861,59 +946,70 @@ class DynamicBatchScheduler:
 
         return _done
 
-    async def _execute_batch(self, batch: ScheduledBatch) -> None:
+    async def _execute_batch(
+        self,
+        batch: ScheduledBatch,
+        *,
+        batch_exec_done: Callable[[], None] | None = None,
+        exec_state: dict[str, bool] | None = None,
+    ) -> None:
         """Execute one merged batch outside any queue lock and split outputs by offset."""
+        if batch_exec_done is None:
+            batch_exec_done = self._make_batch_exec_done_hook(batch)
         compat = batch.compat_key
-        batch_exec_done = self._make_batch_exec_done_hook(batch)
-        if all(it.future.done() for it in batch.items):
-            # Every caller cancelled/timed out before worker dispatch; avoid wasted GPU work.
-            self._resolve_batch_callers_failure(
-                batch,
-                EngineError(
-                    EngineErrorCode.REQUEST_CANCELLED,
-                    "All callers cancelled before batch dispatch.",
-                ),
-            )
-            batch_exec_done()
-            return
-
-        merged_shape = (batch.total_samples, *compat.input_non_batch_shape)
-        merged_bytes = b"".join(item.request.tensor.data for item in batch.items)
-        merged_tensor = TensorPayload(
-            name=compat.input_name,
-            shape=merged_shape,
-            dtype=compat.input_dtype,
-            data=merged_bytes,
-        )
-        batch_req = InferenceRequest(
-            request_id=f"batch-{batch.batch_id}",
-            model=batch.spec.identity,
-            tensor=merged_tensor,
-            precision=batch.precision,
-            execution_mode=batch.execution_mode,
-        )
-
-        # Compute widest remaining caller timeout (if every caller specified one)
-        # so an early caller timeout does not prematurely kill the shared batch.
-        batch_timeout_s: float | None = None
-        now_ns = self._clock_ns()
-        deadlines = [it.request_deadline_ns for it in batch.items if not it.future.done()]
-        if deadlines and all(d is not None for d in deadlines):
-            max_dl = max(int(d) for d in deadlines if d is not None)
-            batch_timeout_s = max(0.05, (max_dl - now_ns) / 1_000_000_000.0)
-
+        dispatched_to_executor = False
         release_now = True
         try:
+            if exec_state is not None:
+                exec_state["entered"] = True
+            if all(it.future.done() for it in batch.items):
+                # Every caller cancelled/timed out before worker dispatch; avoid wasted GPU work.
+                self._resolve_batch_callers_failure(
+                    batch,
+                    EngineError(
+                        EngineErrorCode.REQUEST_CANCELLED,
+                        "All callers cancelled before batch dispatch.",
+                    ),
+                )
+                return
+
+            merged_shape = (batch.total_samples, *compat.input_non_batch_shape)
+            merged_bytes = b"".join(item.request.tensor.data for item in batch.items)
+            merged_tensor = TensorPayload(
+                name=compat.input_name,
+                shape=merged_shape,
+                dtype=compat.input_dtype,
+                data=merged_bytes,
+            )
+            batch_req = InferenceRequest(
+                request_id=f"batch-{batch.batch_id}",
+                model=batch.spec.identity,
+                tensor=merged_tensor,
+                precision=batch.precision,
+                execution_mode=batch.execution_mode,
+                native_exec=batch.native_exec,
+            )
+
+            # Compute widest remaining caller timeout (if every caller specified one)
+            # so an early caller timeout does not prematurely kill the shared batch.
+            batch_timeout_s: float | None = None
+            now_ns = self._clock_ns()
+            deadlines = [it.request_deadline_ns for it in batch.items if not it.future.done()]
+            if deadlines and all(d is not None for d in deadlines):
+                max_dl = max(int(d) for d in deadlines if d is not None)
+                batch_timeout_s = max(0.05, (max_dl - now_ns) / 1_000_000_000.0)
+
             exec_kwargs: dict[str, Any] = {}
             if self._has_execution_hook:
                 exec_kwargs["on_execution_complete"] = batch_exec_done
+            dispatched_to_executor = True
             response = await self._executor(batch_req, batch.spec, batch_timeout_s, **exec_kwargs)
             self._validate_batch_response(batch, response)
             self._resolve_batch_callers_success(batch, response)
         except asyncio.CancelledError:
             # Forced shutdown cancellation: fail every unresolved caller future cleanly.
-            # When executor owns the physical execution hook, retain leases & in-flight
-            # counters until the worker actually replies or terminates!
+            # When executor was invoked and owns the physical execution hook, retain leases
+            # & in-flight counters until the worker actually replies or terminates!
             self._resolve_batch_callers_failure(
                 batch,
                 EngineError(
@@ -922,11 +1018,15 @@ class DynamicBatchScheduler:
                     retryable=True,
                 ),
             )
-            release_now = not self._has_execution_hook
+            release_now = not (dispatched_to_executor and self._has_execution_hook)
             raise
         except EngineError as exc:
             self._resolve_batch_callers_failure(batch, exc)
-            if exc.code is EngineErrorCode.REQUEST_TIMEOUT and self._has_execution_hook:
+            if (
+                dispatched_to_executor
+                and exc.code is EngineErrorCode.REQUEST_TIMEOUT
+                and self._has_execution_hook
+            ):
                 # Worker may still be executing: keep leases & in_flight_batches owned
                 # by WorkerClient until late reply or confirmed worker termination.
                 release_now = False
@@ -945,6 +1045,21 @@ class DynamicBatchScheduler:
     def _validate_batch_response(self, batch: ScheduledBatch, response: InferenceResponse) -> None:
         out = response.output
         compat = batch.compat_key
+        if compat.output_mode == "topk_probs_indices":
+            cls_out = response.classification_output
+            exp_k = int(compat.top_k or 0)
+            if cls_out is None:
+                raise EngineError(
+                    EngineErrorCode.BACKEND_ERROR,
+                    "Missing compact Top-K classification_output in batch response.",
+                )
+            if cls_out.batch_size != batch.total_samples or cls_out.k != exp_k:
+                raise EngineError(
+                    EngineErrorCode.BACKEND_ERROR,
+                    f"Compact Top-K batch mismatch: expected ({batch.total_samples}, {exp_k}), "
+                    f"got ({cls_out.batch_size}, {cls_out.k}).",
+                )
+            return
         if out.dtype is not compat.output_dtype:
             raise EngineError(
                 EngineErrorCode.BACKEND_ERROR,
@@ -964,6 +1079,12 @@ class DynamicBatchScheduler:
         done_ns = self._clock_ns()
         out = response.output
         compat = batch.compat_key
+        is_topk = (
+            compat.output_mode == "topk_probs_indices"
+            and response.classification_output is not None
+        )
+        cls_out = response.classification_output
+        topk_k = int(compat.top_k or 0)
         elems_per_sample = (
             math.prod(compat.output_non_batch_shape) if compat.output_non_batch_shape else 1
         )
@@ -979,14 +1100,38 @@ class DynamicBatchScheduler:
 
         raw = out.data
         for item, (start, end) in zip(batch.items, batch.offsets, strict=True):
-            byte_start = start * bytes_per_sample
-            byte_end = end * bytes_per_sample
-            item_out = TensorPayload(
-                name=compat.output_name,
-                shape=(end - start, *compat.output_non_batch_shape),
-                dtype=out.dtype,
-                data=raw[byte_start:byte_end],
-            )
+            item_cls_out: CompactTopKOutput | None = None
+            if is_topk and cls_out is not None:
+                p_start, p_end = start * topk_k * 4, end * topk_k * 4
+                i_start, i_end = start * topk_k * 8, end * topk_k * 8
+                p_slice = cls_out.probabilities_data[p_start:p_end]
+                i_slice = cls_out.indices_data[i_start:i_end]
+                item_cls_out = CompactTopKOutput(
+                    batch_size=end - start,
+                    k=topk_k,
+                    full_classes=cls_out.full_classes,
+                    probabilities_data=p_slice,
+                    indices_data=i_slice,
+                    normalization_mode=cls_out.normalization_mode,
+                    tie_breaking=cls_out.tie_breaking,
+                )
+                item_out = TensorPayload(
+                    name=out.name,
+                    shape=(end - start, topk_k),
+                    dtype=out.dtype,
+                    data=p_slice,
+                )
+                item_out_bytes = item_cls_out.total_bytes
+            else:
+                byte_start = start * bytes_per_sample
+                byte_end = end * bytes_per_sample
+                item_out = TensorPayload(
+                    name=compat.output_name,
+                    shape=(end - start, *compat.output_non_batch_shape),
+                    dtype=out.dtype,
+                    data=raw[byte_start:byte_end],
+                )
+                item_out_bytes = item_out.byte_size
             queue_wait_ms = max(0.0, (batch.formed_ns - item.enqueued_ns) / 1_000_000.0)
             total_ms = max(0.0, (done_ns - item.admission_ns) / 1_000_000.0)
             item_timing = InferenceTiming(
@@ -1000,6 +1145,12 @@ class DynamicBatchScheduler:
                 worker_total_ms=response.timing.worker_total_ms,
                 ipc_overhead_ms=response.timing.ipc_overhead_ms,
                 total_ms=round(total_ms, 4),
+                preprocess_ms=response.timing.preprocess_ms,
+                postprocess_ms=response.timing.postprocess_ms,
+                input_bytes=item.request.tensor.byte_size,
+                output_bytes=item_out_bytes,
+                native_mode=response.timing.native_mode,
+                workspace_reused=response.timing.workspace_reused,
             )
             item_resp = InferenceResponse(
                 request_id=item.request.request_id,
@@ -1015,6 +1166,7 @@ class DynamicBatchScheduler:
                 batch_queue_wait_ms=round(queue_wait_ms, 4),
                 batch_exec_ms=round(response.timing.model_exec_ms, 4),
                 is_batched=len(batch.items) > 1 or batch.total_samples > item.sample_count,
+                classification_output=item_cls_out,
             )
             self._active_request_ids.discard(item.request.request_id)
             self._outstanding_requests = max(0, self._outstanding_requests - 1)

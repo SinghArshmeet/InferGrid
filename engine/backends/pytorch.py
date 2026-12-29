@@ -19,9 +19,11 @@ from engine.contracts.configuration import (
     TensorDType,
 )
 from engine.contracts.metadata import ModelMetadata
+from engine.contracts.native_exec import CompactTopKOutput, NativeExecutionConfig
 from engine.contracts.requests import TensorPayload
 from engine.contracts.responses import InferenceTiming, MemoryUsage
 from engine.runtime.exceptions import EngineError, EngineErrorCode
+from engine.runtime.precision import enforce_native_exec_eligibility
 from engine.runtime.validation import validate_input_payload, validate_output_payload
 from engine.telemetry.timing import elapsed_ms, now_ns
 
@@ -217,6 +219,13 @@ class PyTorchBackend(InferenceBackend):
         self._norm_std: Any = None
         self._loaded = False
         self._oom_count = 0
+        # Phase 11.4.1: lazily allocated, model-owned persistent native CUDA workspaces.
+        self._native_pre_ws: Any = None
+        self._native_pre_cap: int = 0
+        self._native_in_buf: Any = None
+        self._native_in_shape: tuple[int, ...] | None = None
+        self._native_post_ws: Any = None
+        self._native_post_cap: tuple[int, int, int] | None = None
 
     @property
     def name(self) -> str:
@@ -225,6 +234,16 @@ class PyTorchBackend(InferenceBackend):
     @property
     def is_loaded(self) -> bool:
         return self._loaded and self._model is not None
+
+    @property
+    def native_workspace_bytes(self) -> int:
+        """Exact native cudaMalloc bytes tracked separately from PyTorch allocator."""
+        pre_b = self._native_pre_cap * 5 if self._native_pre_ws is not None else 0
+        post_b = 0
+        if self._native_post_ws is not None and self._native_post_cap is not None:
+            mb, mc, mk = self._native_post_cap
+            post_b = (2 * mb * mc * 4) + (mb * mk * 12)
+        return pre_b + post_b
 
     def load(self, spec: ModelSpec) -> ModelMetadata:
         if self._loaded:
@@ -355,13 +374,78 @@ class PyTorchBackend(InferenceBackend):
                 f"Failed to load PyTorch model: {exc}",
             ) from exc
 
-    def validate(self, payload: TensorPayload) -> None:
+    def validate(
+        self,
+        payload: TensorPayload,
+        *,
+        native_exec: NativeExecutionConfig | None = None,
+    ) -> None:
         if not self._loaded or self._spec is None:
             raise EngineError(
                 EngineErrorCode.MODEL_NOT_READY,
                 "Cannot validate input: backend has no loaded model.",
             )
-        validate_input_payload(self._spec, payload)
+        eff_native = native_exec if native_exec is not None else self._spec.native_exec
+        validate_input_payload(self._spec, payload, native_exec=eff_native)
+
+    def _ensure_native_pre_workspace(
+        self, batch: int, height: int, width: int
+    ) -> tuple[Any, Any, bool]:
+        """Lazily allocate or grow reusable PreprocessWorkspace + D2D GPU tensor."""
+        import torch
+
+        from engine.native.preprocess import PreprocessWorkspace
+
+        needed_elems = batch * height * width * 3
+        dev_idx = self._spec.backend_config.device_index if self._spec is not None else 0
+        reused = True
+        if self._native_pre_ws is None or needed_elems > self._native_pre_cap:
+            cap = needed_elems
+            if self._spec is not None and self._spec.max_batch_size > batch:
+                cap = max(cap, self._spec.max_batch_size * height * width * 3)
+            self._native_pre_ws = PreprocessWorkspace(
+                cap, device_index=dev_idx, allocate_pinned_host=True
+            )
+            self._native_pre_cap = cap
+            reused = False
+
+        target_shape = (batch, 3, height, width)
+        if (
+            self._native_in_buf is None
+            or self._native_in_shape is None
+            or self._native_in_shape[0] < batch
+            or self._native_in_shape[1:] != target_shape[1:]
+        ):
+            alloc_b = max(batch, self._spec.max_batch_size) if self._spec is not None else batch
+            self._native_in_buf = torch.empty(
+                (alloc_b, 3, height, width), dtype=torch.float32, device=self._device
+            )
+            self._native_in_shape = (alloc_b, 3, height, width)
+            reused = False
+        return self._native_pre_ws, self._native_in_buf[:batch], reused
+
+    def _ensure_native_post_workspace(self, batch: int, classes: int, k: int) -> tuple[Any, bool]:
+        """Lazily allocate or grow reusable PostprocessWorkspace."""
+        from engine.native.postprocess import PostprocessWorkspace
+
+        dev_idx = self._spec.backend_config.device_index if self._spec is not None else 0
+        if (
+            self._native_post_ws is not None
+            and self._native_post_cap is not None
+            and self._native_post_cap[0] >= batch
+            and self._native_post_cap[1] >= classes
+            and self._native_post_cap[2] >= k
+        ):
+            return self._native_post_ws, True
+
+        alloc_b = max(batch, self._spec.max_batch_size) if self._spec is not None else batch
+        alloc_k = max(k, 16)
+        alloc_k = min(alloc_k, 64)
+        self._native_post_ws = PostprocessWorkspace(
+            alloc_b, classes, max_k=alloc_k, device_index=dev_idx
+        )
+        self._native_post_cap = (alloc_b, classes, alloc_k)
+        return self._native_post_ws, False
 
     def warmup(self, iterations: int) -> float:
         if not self._loaded or self._spec is None or self._model is None:
@@ -411,6 +495,21 @@ class PyTorchBackend(InferenceBackend):
         payload: TensorPayload,
         admission_timestamp_ns: int,
     ) -> tuple[TensorPayload, InferenceTiming]:
+        out_payload, timing, _compact = self.infer_with_native(
+            payload,
+            admission_timestamp_ns,
+            native_exec=self._spec.native_exec if self._spec is not None else None,
+        )
+        return out_payload, timing
+
+    def infer_with_native(
+        self,
+        payload: TensorPayload,
+        admission_timestamp_ns: int,
+        *,
+        native_exec: NativeExecutionConfig | None = None,
+    ) -> tuple[TensorPayload, InferenceTiming, CompactTopKOutput | None]:
+        """Execute standard or explicitly opted-in native CUDA pre/postprocessing inference."""
         if not self._loaded or self._spec is None or self._model is None:
             raise EngineError(
                 EngineErrorCode.MODEL_NOT_READY,
@@ -421,24 +520,85 @@ class PyTorchBackend(InferenceBackend):
         import torch
 
         worker_start = now_ns()
-        is_cuda = self._spec.backend_config.device is DeviceKind.CUDA
+        cfg = self._spec.backend_config
+        is_cuda = cfg.device is DeviceKind.CUDA
+        eff_native = native_exec if native_exec is not None else self._spec.native_exec
+        use_pre = eff_native is not None and eff_native.uses_native_preprocess
+        use_post = eff_native is not None and eff_native.uses_native_postprocess
+
+        if eff_native is not None and eff_native.is_accelerated:
+            out_shape = self._spec.output_spec.shape
+            out_classes = int(out_shape[-1]) if out_shape and out_shape[-1] > 0 else 0
+            enforce_native_exec_eligibility(
+                spec_backend=cfg.backend.value,
+                device=cfg.device,
+                precision=cfg.precision.requested,
+                allow_tf32=cfg.precision.allow_tf32,
+                normalize_input=self._spec.normalize_input,
+                spec_input_mean=self._spec.input_mean,
+                spec_input_std=self._spec.input_std,
+                spec_output_classes=out_classes,
+                native_exec=eff_native,
+                execution_mode=cfg.precision.execution_mode,
+            )
+
+        native_mode = eff_native.mode.value if eff_native is not None else "standard"
+        workspace_reused = False
+        preprocess_ms = 0.0
+        postprocess_ms = 0.0
 
         try:
-            # 1. Input preparation (bytes -> CPU tensor, no copy if writable fallback)
-            prep_start = now_ns()
-            np_in_dtype = np.float32 if payload.dtype is TensorDType.FLOAT32 else np.float16
-            arr = np.frombuffer(payload.data, dtype=np_in_dtype).reshape(payload.shape).copy()
-            host_tensor = torch.from_numpy(arr)
-            prep_ms = elapsed_ms(prep_start)
+            # 1 & 2. Input preparation + H2D transfer (+ optional fused CUDA preprocess)
+            if use_pre and eff_native is not None:
+                prep_start = now_ns()
+                b, h, w, ch = payload.shape
+                if payload.dtype is not TensorDType.UINT8 or ch != 3:
+                    raise EngineError(
+                        EngineErrorCode.UNSUPPORTED_DTYPE,
+                        "Native preprocessing requires contiguous RGB uint8 NHWC input.",
+                    )
+                nhwc_u8 = np.frombuffer(payload.data, dtype=np.uint8).reshape((b, h, w, ch))
+                pre_ws, gpu_in_view, pre_reused = self._ensure_native_pre_workspace(b, h, w)
+                workspace_reused = pre_reused
+                prep_ms = elapsed_ms(prep_start)
 
-            # 2. Host-to-device transfer (+ optional normalization on device)
-            h2d_start = now_ns()
-            dev_tensor = host_tensor.to(device=self._device, dtype=self._dtype)
-            if self._norm_mean is not None and self._norm_std is not None:
-                dev_tensor = (dev_tensor - self._norm_mean) / self._norm_std
-            if is_cuda:
-                torch.cuda.synchronize(self._device)
-            h2d_ms = elapsed_ms(h2d_start)
+                h2d_start = now_ns()
+                mean_t = (
+                    float(eff_native.input_mean[0]),
+                    float(eff_native.input_mean[1]),
+                    float(eff_native.input_mean[2]),
+                )
+                std_t = (
+                    float(eff_native.input_std[0]),
+                    float(eff_native.input_std[1]),
+                    float(eff_native.input_std[2]),
+                )
+                pt = pre_ws.run_fused_to_torch_tensor(
+                    nhwc_u8,
+                    gpu_in_view,
+                    mean=mean_t,
+                    std=std_t,
+                    block_size=eff_native.block_size,
+                    use_pinned_staging=True,
+                    sync_transfers=False,
+                )
+                dev_tensor = gpu_in_view
+                h2d_ms = pt.stage_ms + pt.h2d_ms
+                preprocess_ms = elapsed_ms(h2d_start)
+            else:
+                prep_start = now_ns()
+                np_in_dtype = np.float32 if payload.dtype is TensorDType.FLOAT32 else np.float16
+                arr = np.frombuffer(payload.data, dtype=np_in_dtype).reshape(payload.shape).copy()
+                host_tensor = torch.from_numpy(arr)
+                prep_ms = elapsed_ms(prep_start)
+
+                h2d_start = now_ns()
+                dev_tensor = host_tensor.to(device=self._device, dtype=self._dtype)
+                if self._norm_mean is not None and self._norm_std is not None:
+                    dev_tensor = (dev_tensor - self._norm_mean) / self._norm_std
+                if is_cuda:
+                    torch.cuda.synchronize(self._device)
+                h2d_ms = elapsed_ms(h2d_start)
 
             # 3. Model forward execution
             if is_cuda:
@@ -457,22 +617,99 @@ class PyTorchBackend(InferenceBackend):
                     dev_out = self._model(dev_tensor)
                 exec_ms = elapsed_ms(exec_start)
 
-            # 4. Device-to-host transfer
-            d2h_start = now_ns()
-            out_cpu = dev_out.detach().to(device="cpu", dtype=torch.float32) if is_cuda else dev_out
-            d2h_ms = elapsed_ms(d2h_start)
+            # 4 & 5. Output postprocessing + D2H transfer
+            compact_out: CompactTopKOutput | None = None
+            if use_post and eff_native is not None:
+                from engine.native.postprocess import validate_topk_outputs
 
-            # 5. Output serialization (tensor -> neutral contiguous bytes)
-            out_prep_start = now_ns()
-            out_np = np.ascontiguousarray(out_cpu.detach().numpy(), dtype=np.float32)
-            out_payload = TensorPayload(
-                name=self._spec.output_spec.name,
-                shape=tuple(int(d) for d in out_np.shape),
-                dtype=TensorDType.FLOAT32,
-                data=out_np.tobytes(),
-            )
-            validate_output_payload(self._spec.output_spec, payload.shape[0], out_payload)
-            out_prep_ms = elapsed_ms(out_prep_start)
+                post_start = now_ns()
+                logits_gpu = dev_out.detach().contiguous()
+                if logits_gpu.ndim != 2:
+                    raise EngineError(
+                        EngineErrorCode.INVALID_SHAPE,
+                        f"Native classification postprocessing expects 2D [B, C] logits, "
+                        f"got {tuple(logits_gpu.shape)}.",
+                    )
+                batch_sz, num_cls = int(logits_gpu.shape[0]), int(logits_gpu.shape[1])
+                top_k = int(eff_native.top_k or 0)
+                if top_k < 1 or top_k > num_cls:
+                    raise EngineError(
+                        EngineErrorCode.INVALID_INPUT,
+                        f"Requested top_k={top_k} invalid for {num_cls} output classes.",
+                    )
+
+                # Fail-closed check across the COMPLETE logit row (including unselected -Inf!).
+                if eff_native.fail_closed_nonfinite and not bool(
+                    torch.isfinite(logits_gpu).all().item()
+                ):
+                    raise EngineError(
+                        EngineErrorCode.BACKEND_ERROR,
+                        "Non-finite logit (NaN/Inf) detected across model output row.",
+                    )
+
+                post_ws, post_reused = self._ensure_native_post_workspace(batch_sz, num_cls, top_k)
+                workspace_reused = (workspace_reused and post_reused) if use_pre else post_reused
+                post_ws.copy_logits_from_torch_tensor(logits_gpu)
+                pt_post = post_ws.run_fused_resident(
+                    batch_sz,
+                    num_cls,
+                    top_k,
+                    compute_probs=True,
+                    block_size=eff_native.block_size,
+                )
+                d2h_start = now_ns()
+                vals_np, idx_np = post_ws.download_topk(
+                    batch_sz,
+                    top_k,
+                    expected_generation=pt_post.output_generation,
+                )
+                d2h_ms = elapsed_ms(d2h_start)
+
+                validate_topk_outputs(
+                    vals_np,
+                    idx_np,
+                    batch=batch_sz,
+                    k=top_k,
+                    classes=num_cls,
+                    are_probabilities=True,
+                    fail_closed_nonfinite=eff_native.fail_closed_nonfinite,
+                )
+                probs_bytes = np.ascontiguousarray(vals_np, dtype=np.float32).tobytes()
+                idx_bytes = np.ascontiguousarray(idx_np, dtype=np.int64).tobytes()
+                compact_out = CompactTopKOutput(
+                    batch_size=batch_sz,
+                    k=top_k,
+                    full_classes=num_cls,
+                    probabilities_data=probs_bytes,
+                    indices_data=idx_bytes,
+                )
+                out_payload = TensorPayload(
+                    name=f"{self._spec.output_spec.name}_topk_probs",
+                    shape=(batch_sz, top_k),
+                    dtype=TensorDType.FLOAT32,
+                    data=probs_bytes,
+                )
+                postprocess_ms = elapsed_ms(post_start)
+                out_prep_ms = max(0.0, postprocess_ms - d2h_ms - pt_post.kernel_ms)
+                output_bytes = compact_out.total_bytes
+            else:
+                d2h_start = now_ns()
+                out_cpu = (
+                    dev_out.detach().to(device="cpu", dtype=torch.float32) if is_cuda else dev_out
+                )
+                d2h_ms = elapsed_ms(d2h_start)
+
+                out_prep_start = now_ns()
+                out_np = np.ascontiguousarray(out_cpu.detach().numpy(), dtype=np.float32)
+                out_payload = TensorPayload(
+                    name=self._spec.output_spec.name,
+                    shape=tuple(int(d) for d in out_np.shape),
+                    dtype=TensorDType.FLOAT32,
+                    data=out_np.tobytes(),
+                )
+                validate_output_payload(self._spec.output_spec, payload.shape[0], out_payload)
+                out_prep_ms = elapsed_ms(out_prep_start)
+                output_bytes = out_payload.byte_size
 
             worker_total_ms = elapsed_ms(worker_start)
             timing = InferenceTiming(
@@ -483,8 +720,14 @@ class PyTorchBackend(InferenceBackend):
                 d2h_transfer_ms=round(d2h_ms, 4),
                 output_prep_ms=round(out_prep_ms, 4),
                 worker_total_ms=round(worker_total_ms, 4),
+                preprocess_ms=round(preprocess_ms, 4),
+                postprocess_ms=round(postprocess_ms, 4),
+                input_bytes=payload.byte_size,
+                output_bytes=output_bytes,
+                native_mode=native_mode,
+                workspace_reused=workspace_reused,
             )
-            return out_payload, timing
+            return out_payload, timing, compact_out
 
         except EngineError:
             raise
@@ -550,6 +793,12 @@ class PyTorchBackend(InferenceBackend):
         self._norm_std = None
         self._device = None
         self._dtype = None
+        self._native_pre_ws = None
+        self._native_pre_cap = 0
+        self._native_in_buf = None
+        self._native_in_shape = None
+        self._native_post_ws = None
+        self._native_post_cap = None
         self._loaded = False
         gc.collect()
         if was_cuda:

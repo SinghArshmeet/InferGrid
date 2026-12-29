@@ -6,6 +6,7 @@ import math
 import struct
 
 from engine.contracts.configuration import ModelSpec, TensorDType, TensorSpec
+from engine.contracts.native_exec import NativeExecutionConfig
 from engine.contracts.requests import TensorPayload
 from engine.runtime.exceptions import EngineError, EngineErrorCode
 
@@ -41,6 +42,9 @@ def _shapes_compatible(
 
 def _check_finite_bytes(payload: TensorPayload) -> None:
     """Scan raw IEEE-754 bytes for NaN or Inf before dispatching to GPU."""
+    if payload.dtype is TensorDType.UINT8:
+        # All uint8 byte values [0, 255] are inherently finite integers.
+        return
     # Fast path using NumPy when installed; pure-Python struct fallback for CPU CI.
     try:
         import numpy as np
@@ -65,7 +69,12 @@ def _check_finite_bytes(payload: TensorPayload) -> None:
             )
 
 
-def validate_input_payload(spec: ModelSpec, payload: TensorPayload) -> None:
+def validate_input_payload(
+    spec: ModelSpec,
+    payload: TensorPayload,
+    *,
+    native_exec: NativeExecutionConfig | None = None,
+) -> None:
     """Validate payload size, dtype, shape, batch bounds, and finiteness."""
     if payload.byte_size == 0 or payload.element_count == 0:
         raise EngineError(
@@ -79,6 +88,32 @@ def validate_input_payload(spec: ModelSpec, payload: TensorPayload) -> None:
             f"Input tensor '{payload.name}' size ({payload.byte_size} bytes) exceeds "
             f"limit ({spec.max_input_bytes} bytes).",
         )
+
+    eff_native = native_exec if native_exec is not None else spec.native_exec
+    if eff_native is not None and eff_native.uses_native_preprocess:
+        if payload.dtype is not TensorDType.UINT8:
+            raise EngineError(
+                EngineErrorCode.UNSUPPORTED_DTYPE,
+                "Native preprocessing requires contiguous RGB uint8 NHWC input "
+                f"(got dtype='{payload.dtype.value}'). Refusing to normalize non-uint8 input.",
+            )
+        if len(spec.input_spec.shape) != 4 or spec.input_spec.shape[1] != 3:
+            raise EngineError(
+                EngineErrorCode.INVALID_SHAPE,
+                f"Native RGB preprocessing requires 4D NCHW model input [B, 3, H, W], "
+                f"got {spec.input_spec.shape}.",
+            )
+        exp_h, exp_w = spec.input_spec.shape[2], spec.input_spec.shape[3]
+        expected_nhwc = (spec.input_spec.shape[0], exp_h, exp_w, 3)
+        ok, reason = _shapes_compatible(
+            expected_nhwc,
+            payload.shape,
+            spec.min_batch_size,
+            spec.max_batch_size,
+        )
+        if not ok:
+            raise EngineError(EngineErrorCode.INVALID_SHAPE, reason)
+        return
 
     if payload.dtype is not spec.input_spec.dtype:
         raise EngineError(

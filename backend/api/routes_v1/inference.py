@@ -32,11 +32,21 @@ from typing import Annotated, Any
 from uuid import UUID, uuid4
 
 from engine.contracts.configuration import DeviceKind, ExecutionMode, PrecisionKind, TensorDType
+from engine.contracts.native_exec import (
+    DEFAULT_PREPROCESSING_ID,
+    MAX_NATIVE_TOP_K,
+    NATIVE_EXEC_CONTRACT_VERSION,
+    InputLayout,
+    NativeAccelerationMode,
+    NativeExecutionConfig,
+    OutputMode,
+)
 from engine.contracts.responses import InferenceResponse
 from engine.runtime.exceptions import EngineError, EngineErrorCode
 from engine.runtime.precision import (
     ArtifactBatchValidationSnapshot,
     enforce_artifact_batch_eligibility,
+    extract_normalization_config,
     format_execution_config_signature,
 )
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
@@ -66,6 +76,7 @@ from backend.api.dependencies import (
     raise_for_registry_error,
 )
 from backend.api.v1_schemas import (
+    InferenceCapabilitiesResponse,
     InferenceHttpRequest,
     InferenceHttpResponse,
     InferenceTimingResponse,
@@ -112,6 +123,8 @@ _ENGINE_ERROR_HTTP_MAP: dict[EngineErrorCode, int] = {
     EngineErrorCode.INVALID_INPUT: status.HTTP_400_BAD_REQUEST,
     EngineErrorCode.INVALID_SHAPE: status.HTTP_422_UNPROCESSABLE_CONTENT,
     EngineErrorCode.UNSUPPORTED_DTYPE: status.HTTP_422_UNPROCESSABLE_CONTENT,
+    EngineErrorCode.UNSUPPORTED_DEVICE: status.HTTP_400_BAD_REQUEST,
+    EngineErrorCode.UNSUPPORTED_BACKEND: status.HTTP_400_BAD_REQUEST,
     EngineErrorCode.UNSUPPORTED_PRECISION: status.HTTP_400_BAD_REQUEST,
     EngineErrorCode.PRECISION_NOT_VALIDATED: status.HTTP_409_CONFLICT,
     EngineErrorCode.QUEUE_FULL: status.HTTP_429_TOO_MANY_REQUESTS,
@@ -123,6 +136,16 @@ _ENGINE_ERROR_HTTP_MAP: dict[EngineErrorCode, int] = {
     EngineErrorCode.OUT_OF_MEMORY: status.HTTP_503_SERVICE_UNAVAILABLE,
     EngineErrorCode.DUPLICATE_REQUEST_ID: status.HTTP_409_CONFLICT,
     EngineErrorCode.BACKEND_ERROR: status.HTTP_500_INTERNAL_SERVER_ERROR,
+}
+
+
+_SAFE_ENGINE_ERROR_MESSAGES: dict[EngineErrorCode, str] = {
+    EngineErrorCode.BACKEND_ERROR: "Inference execution failed.",
+    EngineErrorCode.OUT_OF_MEMORY: "Insufficient GPU memory to execute inference request.",
+    EngineErrorCode.WORKER_UNAVAILABLE: "Inference worker is temporarily unavailable.",
+    EngineErrorCode.SCHEDULER_UNAVAILABLE: "Inference scheduler is temporarily unavailable.",
+    EngineErrorCode.REQUEST_TIMEOUT: "Inference request timed out.",
+    EngineErrorCode.MODEL_NOT_READY: "Model is not currently ready to serve inference.",
 }
 
 
@@ -627,6 +650,9 @@ async def _resolve_orm_context_fallback(
                     in_dtype = str(version.input_schema.get("dtype", "float32"))
                     base_sig = f"({','.join(str(d) for d in in_shape)}):{in_dtype}"
                     dep_cfg = DeploymentConfig.from_dict(selected_dep.deployment_config)
+                    norm_in, norm_mean, norm_std = extract_normalization_config(
+                        version.model_metadata
+                    )
                     sig = format_execution_config_signature(
                         input_signature=base_sig,
                         backend=selected_dep.backend,
@@ -639,6 +665,9 @@ async def _resolve_orm_context_fallback(
                         trt_profile_id=dep_cfg.trt_profile_id,
                         trt_builder_opt_level=dep_cfg.trt_builder_opt_level,
                         trt_fp16_io=dep_cfg.trt_fp16_io,
+                        normalize_input=norm_in,
+                        input_mean=norm_mean,
+                        input_std=norm_std,
                     )
                     expected_exec_sig = sig
                     expected_backend = selected_dep.backend
@@ -683,6 +712,7 @@ async def _dispatch_inference(
     precision_selector: str | None,
     request_id_selector: str | None,
     timeout_ms: int | None,
+    native_exec: NativeExecutionConfig | None = None,
 ) -> tuple[InferenceResponse, LoadedModelProvenance | None, str, UUID | None]:
     """Validate runtime provenance, precision eligibility, lease, and execute."""
     dep_router: DeploymentRouter | None = getattr(request.app.state, "deployment_router", None)
@@ -799,6 +829,7 @@ async def _dispatch_inference(
             timeout_s=timeout_s,
             instance_id=resolved_instance_id,
             on_execution_complete=on_exec_done,
+            native_exec=native_exec,
         )
         rt_elapsed_ms = (time.perf_counter() - t_rt0) * 1000.0
         rec = get_active_stage_record()
@@ -831,16 +862,14 @@ async def _dispatch_inference(
             EngineErrorCode.INVALID_INPUT,
             EngineErrorCode.INVALID_SHAPE,
             EngineErrorCode.UNSUPPORTED_DTYPE,
+            EngineErrorCode.UNSUPPORTED_DEVICE,
+            EngineErrorCode.UNSUPPORTED_BACKEND,
             EngineErrorCode.UNSUPPORTED_PRECISION,
             EngineErrorCode.PRECISION_NOT_VALIDATED,
         }:
             submitted_to_runtime = False
         http_status = _ENGINE_ERROR_HTTP_MAP.get(exc.code, status.HTTP_500_INTERNAL_SERVER_ERROR)
-        safe_msg = (
-            "Inference execution failed."
-            if exc.code is EngineErrorCode.BACKEND_ERROR
-            else exc.message
-        )
+        safe_msg = _SAFE_ENGINE_ERROR_MESSAGES.get(exc.code, exc.message)
         raise HTTPException(
             status_code=http_status,
             detail=safe_msg,
@@ -966,7 +995,9 @@ async def _admit_with_fallback(
     override = request.app.dependency_overrides.get(get_current_principal)
     if override is not None:
         principal = await override()
+        api_charged = False
     else:
+        # get_current_principal() charges the `api` policy once before returning.
         principal = await get_current_principal(
             request=request,
             response=response,
@@ -974,17 +1005,36 @@ async def _admit_with_fallback(
             authorization=authorization,
             x_api_key=x_api_key,
         )
+        api_charged = True
     if not principal.has_permission(Permission.INFERENCE_EXECUTE):
+        if not api_charged:
+            with time_stage("rate_limit_api_ms"):
+                await enforce_rate_limits_many(
+                    request,
+                    response,
+                    [("api", _rate_limit_subject(principal))],
+                )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Insufficient permissions for this operation.",
         )
-    with time_stage("rate_limit_inference_ms"):
-        await enforce_rate_limits_many(
-            request,
-            response,
-            [("inference", principal.actor_label)],
-        )
+    if not api_charged:
+        with time_stage("rate_limit_api_ms"):
+            await enforce_rate_limits_many(
+                request,
+                response,
+                [
+                    ("api", _rate_limit_subject(principal)),
+                    ("inference", principal.actor_label),
+                ],
+            )
+    else:
+        with time_stage("rate_limit_inference_ms"):
+            await enforce_rate_limits_many(
+                request,
+                response,
+                [("inference", principal.actor_label)],
+            )
     if post_auth_check is not None:
         post_auth_check()
     return await _resolve_orm_context_fallback(
@@ -1007,13 +1057,35 @@ def _build_json_response(
     version: str,
     deployment_id: UUID | None,
 ) -> InferenceHttpResponse:
-    out_vals = list(
-        struct.unpack(
-            f"<{infer_resp.output.element_count}{infer_resp.output.dtype.struct_format}",
-            infer_resp.output.data,
-        )
-    )
+    compact = infer_resp.classification_output
     t = infer_resp.timing
+    topk_probs_nested: list[list[float]] | None = None
+    topk_idx_nested: list[list[int]] | None = None
+    if compact is not None:
+        flat_probs = list(
+            struct.unpack(f"<{compact.batch_size * compact.k}f", compact.probabilities_data)
+        )
+        flat_idx = list(struct.unpack(f"<{compact.batch_size * compact.k}q", compact.indices_data))
+        topk_probs_nested = [
+            flat_probs[i * compact.k : (i + 1) * compact.k] for i in range(compact.batch_size)
+        ]
+        topk_idx_nested = [
+            flat_idx[i * compact.k : (i + 1) * compact.k] for i in range(compact.batch_size)
+        ]
+        out_vals = flat_probs
+        output_mode_str = OutputMode.TOPK_PROBS_INDICES.value
+        top_k_val: int | None = compact.k
+        full_classes_val: int | None = compact.full_classes
+    else:
+        out_vals = list(
+            struct.unpack(
+                f"<{infer_resp.output.element_count}{infer_resp.output.dtype.struct_format}",
+                infer_resp.output.data,
+            )
+        )
+        output_mode_str = OutputMode.FULL_LOGITS.value
+        top_k_val = None
+        full_classes_val = None
     return InferenceHttpResponse(
         request_id=infer_resp.request_id,
         deployment_id=str(deployment_id) if deployment_id is not None else None,
@@ -1027,6 +1099,12 @@ def _build_json_response(
         output_shape=list(infer_resp.output.shape),
         output_dtype=infer_resp.output.dtype.value,
         output_data=out_vals,
+        native_mode=t.native_mode,
+        output_mode=output_mode_str,
+        top_k=top_k_val,
+        full_classes=full_classes_val,
+        topk_probabilities=topk_probs_nested,
+        topk_indices=topk_idx_nested,
         timing=InferenceTimingResponse(
             queue_wait_ms=t.queue_wait_ms,
             h2d_transfer_ms=t.h2d_transfer_ms,
@@ -1039,7 +1117,39 @@ def _build_json_response(
             batch_queue_wait_ms=infer_resp.batch_queue_wait_ms,
             batch_exec_ms=infer_resp.batch_exec_ms,
             is_batched=infer_resp.is_batched,
+            native_mode=t.native_mode,
+            native_preprocess_ms=t.preprocess_ms,
+            native_postprocess_ms=t.postprocess_ms,
         ),
+    )
+
+
+@router.get(
+    "/capabilities",
+    response_model=InferenceCapabilitiesResponse,
+    summary="Discover supported standard and opt-in native CUDA inference capabilities",
+)
+async def get_inference_capabilities(
+    _principal: Annotated[AuthenticatedPrincipal, Depends(get_current_principal)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> InferenceCapabilitiesResponse:
+    """Return sanitized inference transport and opt-in native execution capabilities."""
+    return InferenceCapabilitiesResponse(
+        native_contract_version=NATIVE_EXEC_CONTRACT_VERSION,
+        default_mode=NativeAccelerationMode.STANDARD.value,
+        supported_native_modes=[m.value for m in NativeAccelerationMode],
+        supported_input_layouts=[lay.value for lay in InputLayout],
+        supported_output_modes=[om.value for om in OutputMode],
+        supported_input_dtypes=[d.value for d in TensorDType],
+        supported_preprocessing_ids=[DEFAULT_PREPROCESSING_ID],
+        eligible_backends=["pytorch", "onnxruntime", "tensorrt"],
+        requires_device="cuda",
+        requires_precision="fp32",
+        requires_allow_tf32=False,
+        top_k_min=1,
+        top_k_max=MAX_NATIVE_TOP_K,
+        max_inference_bytes=settings.max_inference_bytes,
+        compact_binary_format="probs_f32_le_then_indices_i64_le",
     )
 
 
@@ -1189,6 +1299,7 @@ async def run_inference_binary(
         precision_selector=meta.precision,
         request_id_selector=meta.request_id,
         timeout_ms=meta.timeout_ms,
+        native_exec=meta.native_exec,
     )
     with time_stage("response_serialize_ms", accumulate=False):
         if wants_binary_response(request):

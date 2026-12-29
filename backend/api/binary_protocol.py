@@ -15,8 +15,20 @@ from dataclasses import dataclass
 from uuid import UUID
 
 from engine.contracts.configuration import TensorDType
+from engine.contracts.native_exec import (
+    DEFAULT_PREPROCESSING_ID,
+    IMAGENET_DEFAULT_MEAN,
+    IMAGENET_DEFAULT_STD,
+    MAX_NATIVE_TOP_K,
+    NATIVE_EXEC_CONTRACT_VERSION,
+    InputLayout,
+    NativeAccelerationMode,
+    NativeExecutionConfig,
+    OutputMode,
+)
 from engine.contracts.responses import InferenceResponse
 from fastapi import HTTPException, Request, Response, status
+from starlette.requests import ClientDisconnect
 
 from backend.services.inference import LoadedModelProvenance
 
@@ -41,6 +53,15 @@ HDR_ARTIFACT_SHA256 = "x-artifact-sha256"
 HDR_PRECISION = "x-precision"
 HDR_TIMEOUT_MS = "x-timeout-ms"
 HDR_REQUEST_ID = "x-request-id"
+# Optional Phase 11.4.3 native CUDA execution headers (STANDARD remains default)
+HDR_NATIVE_CONTRACT_VERSION = "x-native-contract-version"
+HDR_NATIVE_MODE = "x-native-mode"
+HDR_TENSOR_LAYOUT = "x-tensor-layout"
+HDR_PREPROCESSING_ID = "x-preprocessing-id"
+HDR_OUTPUT_MODE = "x-output-mode"
+HDR_TOP_K = "x-top-k"
+
+_SUPPORTED_PREPROCESSING_IDS = frozenset({DEFAULT_PREPROCESSING_ID})
 
 _ALL_META_HEADERS = (
     HDR_TENSOR_SHAPE,
@@ -53,6 +74,12 @@ _ALL_META_HEADERS = (
     HDR_ARTIFACT_SHA256,
     HDR_PRECISION,
     HDR_TIMEOUT_MS,
+    HDR_NATIVE_CONTRACT_VERSION,
+    HDR_NATIVE_MODE,
+    HDR_TENSOR_LAYOUT,
+    HDR_PREPROCESSING_ID,
+    HDR_OUTPUT_MODE,
+    HDR_TOP_K,
 )
 
 
@@ -72,6 +99,7 @@ class BinaryInferenceMetadata:
     precision: str | None
     timeout_ms: int | None
     request_id: str | None
+    native_exec: NativeExecutionConfig | None = None
 
 
 def _single_header(request: Request, name: str, *, required: bool = False) -> str | None:
@@ -161,8 +189,133 @@ def parse_binary_metadata(
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=f"Unsupported tensor dtype '{raw_dtype}'. Supported: float32, float16.",
+            detail=(
+                f"Unsupported tensor dtype '{raw_dtype}'. "
+                "Supported: float32, float16, uint8 (with native preprocessing)."
+            ),
         ) from exc
+
+    # Parse optional Phase 11.4.3 native CUDA execution contract headers.
+    raw_contract_ver = _single_header(request, HDR_NATIVE_CONTRACT_VERSION)
+    if raw_contract_ver is not None and raw_contract_ver != NATIVE_EXEC_CONTRACT_VERSION:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Unsupported '{HDR_NATIVE_CONTRACT_VERSION}' value '{raw_contract_ver}'; "
+                f"expected '{NATIVE_EXEC_CONTRACT_VERSION}'."
+            ),
+        )
+    raw_native_mode = (_single_header(request, HDR_NATIVE_MODE) or "").lower()
+    raw_layout = (_single_header(request, HDR_TENSOR_LAYOUT) or "").lower()
+    raw_preproc_id = _single_header(request, HDR_PREPROCESSING_ID)
+    raw_out_mode = (_single_header(request, HDR_OUTPUT_MODE) or "").lower()
+    raw_top_k = _single_header(request, HDR_TOP_K)
+
+    any_native_hdr = bool(
+        raw_contract_ver
+        or raw_native_mode
+        or raw_layout
+        or raw_preproc_id
+        or raw_out_mode
+        or raw_top_k
+    )
+    native_exec: NativeExecutionConfig | None = None
+    if any_native_hdr:
+        try:
+            mode_enum = (
+                NativeAccelerationMode(raw_native_mode)
+                if raw_native_mode
+                else NativeAccelerationMode.STANDARD
+            )
+            layout_enum = InputLayout(raw_layout) if raw_layout else InputLayout.NCHW_FLOAT
+            out_mode_enum = OutputMode(raw_out_mode) if raw_out_mode else OutputMode.FULL_LOGITS
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Invalid native execution header value: {exc}",
+            ) from exc
+
+        top_k_val: int | None = None
+        if raw_top_k is not None:
+            try:
+                top_k_val = int(raw_top_k)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Invalid integer in '{HDR_TOP_K}'.",
+                ) from exc
+            if not (1 <= top_k_val <= MAX_NATIVE_TOP_K):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=f"Header '{HDR_TOP_K}' must be in [1, {MAX_NATIVE_TOP_K}].",
+                )
+
+        use_pre = mode_enum in (
+            NativeAccelerationMode.PREPROCESS_ONLY,
+            NativeAccelerationMode.COMBINED,
+        )
+        if use_pre:
+            preproc_id = raw_preproc_id or DEFAULT_PREPROCESSING_ID
+            if preproc_id not in _SUPPORTED_PREPROCESSING_IDS:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=(
+                        f"Unsupported preprocessing_id '{preproc_id}'. "
+                        f"Supported: {sorted(_SUPPORTED_PREPROCESSING_IDS)}."
+                    ),
+                )
+            mean_t: tuple[float, ...] = IMAGENET_DEFAULT_MEAN
+            std_t: tuple[float, ...] = IMAGENET_DEFAULT_STD
+        else:
+            if raw_preproc_id is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=(
+                        f"Header '{HDR_PREPROCESSING_ID}' is only valid with "
+                        "preprocess_only or combined native mode."
+                    ),
+                )
+            preproc_id = None
+            mean_t = ()
+            std_t = ()
+
+        try:
+            native_exec = NativeExecutionConfig(
+                contract_version=raw_contract_ver or NATIVE_EXEC_CONTRACT_VERSION,
+                mode=mode_enum,
+                input_layout=layout_enum,
+                preprocessing_id=preproc_id,
+                input_mean=mean_t,
+                input_std=std_t,
+                output_mode=out_mode_enum,
+                top_k=top_k_val,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+
+    # Strictly enforce dtype/layout coupling — never reinterpret FP32 as UINT8 or vice versa.
+    if native_exec is not None and native_exec.uses_native_preprocess:
+        if dtype is not TensorDType.UINT8:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Native preprocessing requires x-tensor-dtype='uint8'.",
+            )
+        if len(shape) != 4 or shape[-1] != 3:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Native RGB NHWC preprocessing requires rank-4 shape [B, H, W, 3].",
+            )
+    elif dtype is TensorDType.UINT8:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                "x-tensor-dtype='uint8' requires x-native-mode='preprocess_only' or "
+                "'combined' with x-tensor-layout='nhwc_uint8_rgb'."
+            ),
+        )
 
     raw_order = (_single_header(request, HDR_TENSOR_BYTE_ORDER) or "little").lower()
     if raw_order not in {"little", "<"}:
@@ -302,6 +455,7 @@ def parse_binary_metadata(
         precision=prec,
         timeout_ms=timeout_ms,
         request_id=req_id,
+        native_exec=native_exec,
     )
 
 
@@ -319,32 +473,38 @@ async def read_exact_binary_body(
     first_chunk: bytes | None = None
     buf: bytearray | None = None
     total_len = 0
-    async for chunk in request.stream():
-        if not chunk:
-            continue
-        new_len = total_len + len(chunk)
-        if new_len > max_inference_bytes:
-            raise HTTPException(
-                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                detail="Request body exceeds maximum allowed size.",
-            )
-        if new_len > expected_bytes:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=(
-                    f"Request body exceeds expected tensor byte length ({expected_bytes} bytes); "
-                    "unexpected trailing bytes."
-                ),
-            )
-        if first_chunk is None and buf is None:
-            first_chunk = chunk
-            total_len = new_len
-        else:
-            if buf is None:
-                buf = bytearray(first_chunk or b"")
-                first_chunk = None
-            buf.extend(chunk)
-            total_len = new_len
+    try:
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            new_len = total_len + len(chunk)
+            if new_len > max_inference_bytes:
+                raise HTTPException(
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    detail="Request body exceeds maximum allowed size.",
+                )
+            if new_len > expected_bytes:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"Request body exceeds expected tensor byte length "
+                        f"({expected_bytes} bytes); unexpected trailing bytes."
+                    ),
+                )
+            if first_chunk is None and buf is None:
+                first_chunk = chunk
+                total_len = new_len
+            else:
+                if buf is None:
+                    buf = bytearray(first_chunk or b"")
+                    first_chunk = None
+                buf.extend(chunk)
+                total_len = new_len
+    except ClientDisconnect as exc:
+        raise HTTPException(
+            status_code=499,
+            detail="Client disconnected before request body completed.",
+        ) from exc
 
     if total_len == 0:
         raise HTTPException(
@@ -364,6 +524,9 @@ async def read_exact_binary_body(
 
 def validate_binary_finite(raw_bytes: bytes, dtype: TensorDType) -> None:
     """Reject NaN/Inf values without converting raw bytes to a Python float list."""
+    if dtype is TensorDType.UINT8:
+        # Unsigned 8-bit integers are inherently finite.
+        return
     if _np is not None:
         np_dtype = _np.dtype("<f4") if dtype is TensorDType.FLOAT32 else _np.dtype("<f2")
         arr = _np.frombuffer(raw_bytes, dtype=np_dtype)
@@ -403,6 +566,7 @@ def build_binary_response(
 ) -> Response:
     """Build a raw little-endian binary response carrying full provenance headers."""
     t = infer_resp.timing
+    compact = infer_resp.classification_output
     headers: dict[str, str] = {
         "X-Request-ID": infer_resp.request_id,
         "X-Model-Id": str(model_id),
@@ -431,8 +595,23 @@ def build_binary_response(
         headers["X-Batch-Queue-Wait-Ms"] = f"{infer_resp.batch_queue_wait_ms:.4f}"
     if infer_resp.batch_exec_ms is not None:
         headers["X-Batch-Exec-Ms"] = f"{infer_resp.batch_exec_ms:.4f}"
+    if compact is not None:
+        headers["X-Native-Contract-Version"] = NATIVE_EXEC_CONTRACT_VERSION
+        headers["X-Output-Mode"] = OutputMode.TOPK_PROBS_INDICES.value
+        headers["X-Output-DType"] = "topk_probs_f32_indices_i64"
+        headers["X-Output-Format"] = "probs_f32_le_then_indices_i64_le"
+        headers["X-Top-K"] = str(compact.k)
+        headers["X-Output-Full-Classes"] = str(compact.full_classes)
+        headers["X-Output-Probs-Bytes"] = str(len(compact.probabilities_data))
+        headers["X-Output-Indices-Bytes"] = str(len(compact.indices_data))
+        headers["X-Normalization-Mode"] = compact.normalization_mode
+        headers["X-Tie-Breaking"] = compact.tie_breaking
+        body = compact.probabilities_data + compact.indices_data
+    else:
+        headers["X-Output-Mode"] = OutputMode.FULL_LOGITS.value
+        body = infer_resp.output.data
     return Response(
-        content=infer_resp.output.data,
+        content=body,
         status_code=status.HTTP_200_OK,
         media_type=BINARY_CONTENT_TYPE,
         headers=headers,

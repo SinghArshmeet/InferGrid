@@ -20,10 +20,12 @@ from engine.contracts.configuration import (
     TensorDType,
 )
 from engine.contracts.metadata import ModelMetadata
+from engine.contracts.native_exec import CompactTopKOutput, NativeExecutionConfig
 from engine.contracts.requests import TensorPayload
 from engine.contracts.responses import InferenceTiming, MemoryUsage
 from engine.onnx.validation import OnnxArtifactInspection, inspect_and_validate_onnx_artifact
 from engine.runtime.exceptions import EngineError, EngineErrorCode
+from engine.runtime.precision import enforce_native_exec_eligibility
 from engine.runtime.validation import validate_input_payload, validate_output_payload
 from engine.telemetry.timing import elapsed_ms, now_ns
 
@@ -163,6 +165,7 @@ class ONNXRuntimeBackend(InferenceBackend):
         self._oom_count: int = 0
         self._session_init_ms: float = 0.0
         self._last_profile_file: str | None = None
+        self._native_holder: Any = None
 
     @property
     def name(self) -> str:
@@ -191,6 +194,12 @@ class ONNXRuntimeBackend(InferenceBackend):
     @property
     def last_profile_file(self) -> str | None:
         return self._last_profile_file
+
+    @property
+    def native_workspace_bytes(self) -> int:
+        if self._native_holder is None:
+            return 0
+        return int(self._native_holder.memory_breakdown().total_native_cuda_bytes)
 
     def load(self, spec: ModelSpec) -> ModelMetadata:
         """Validate ONNX artifact, build InferenceSession, and verify active providers."""
@@ -398,13 +407,19 @@ class ONNXRuntimeBackend(InferenceBackend):
         self._loaded = True
         return metadata
 
-    def validate(self, payload: TensorPayload) -> None:
+    def validate(
+        self,
+        payload: TensorPayload,
+        *,
+        native_exec: NativeExecutionConfig | None = None,
+    ) -> None:
         if not self._loaded or self._spec is None:
             raise EngineError(
                 EngineErrorCode.MODEL_NOT_READY,
                 "Cannot validate input: ONNX Runtime backend has no loaded model.",
             )
-        validate_input_payload(self._spec, payload)
+        eff_native = native_exec if native_exec is not None else self._spec.native_exec
+        validate_input_payload(self._spec, payload, native_exec=eff_native)
 
     def warmup(self, iterations: int) -> float:
         if not self._loaded or self._spec is None or self._session is None:
@@ -508,6 +523,47 @@ class ONNXRuntimeBackend(InferenceBackend):
         payload: TensorPayload,
         admission_timestamp_ns: int,
     ) -> tuple[TensorPayload, InferenceTiming]:
+        out_payload, timing, _compact = self.infer_with_native(
+            payload,
+            admission_timestamp_ns,
+            native_exec=self._spec.native_exec if self._spec is not None else None,
+        )
+        return out_payload, timing
+
+    def _get_native_holder(self) -> Any:
+        if self._native_holder is None:
+            from engine.native.backend_helpers import NativeWorkspaceHolder
+
+            self._native_holder = NativeWorkspaceHolder()
+        return self._native_holder
+
+    def _run_native_io_binding(
+        self,
+        *,
+        in_tensor: Any,
+        out_tensor: Any,
+    ) -> float:
+        """Execute ORT CUDA session using zero-copy DLPack-bound PyTorch GPU tensors."""
+        import onnxruntime as ort
+
+        assert self._session is not None  # noqa: S101
+        ort_in = ort.OrtValue.from_dlpack(in_tensor)
+        ort_out = ort.OrtValue.from_dlpack(out_tensor)
+        binding = self._session.io_binding()
+        binding.bind_ortvalue_input(self._input_name, ort_in)
+        binding.bind_ortvalue_output(self._output_name, ort_out)
+        exec_start = now_ns()
+        self._session.run_with_iobinding(binding)
+        binding.synchronize_outputs()
+        return elapsed_ms(exec_start)
+
+    def infer_with_native(
+        self,
+        payload: TensorPayload,
+        admission_timestamp_ns: int,
+        *,
+        native_exec: NativeExecutionConfig | None = None,
+    ) -> tuple[TensorPayload, InferenceTiming, CompactTopKOutput | None]:
         if not self._loaded or self._spec is None or self._session is None:
             raise EngineError(
                 EngineErrorCode.MODEL_NOT_READY,
@@ -520,42 +576,146 @@ class ONNXRuntimeBackend(InferenceBackend):
                 "reload required.",
             )
 
+        cfg = self._spec.backend_config
+        eff_native = native_exec if native_exec is not None else self._spec.native_exec
+        use_pre = eff_native is not None and eff_native.uses_native_preprocess
+        use_post = eff_native is not None and eff_native.uses_native_postprocess
+        if eff_native is not None and eff_native.is_accelerated:
+            out_shape = self._spec.output_spec.shape
+            out_classes = int(out_shape[-1]) if out_shape and out_shape[-1] > 0 else 0
+            enforce_native_exec_eligibility(
+                spec_backend=cfg.backend.value,
+                device=cfg.device,
+                precision=cfg.precision.requested,
+                allow_tf32=cfg.precision.allow_tf32,
+                normalize_input=self._spec.normalize_input,
+                spec_input_mean=self._spec.input_mean,
+                spec_input_std=self._spec.input_std,
+                spec_output_classes=out_classes,
+                native_exec=eff_native,
+                execution_mode=cfg.precision.execution_mode,
+            )
+
         worker_start = now_ns()
+        native_mode = eff_native.mode.value if eff_native is not None else "standard"
+        preprocess_ms = 0.0
+        postprocess_ms = 0.0
+        workspace_reused = False
+        compact_out: CompactTopKOutput | None = None
+
         try:
             self._verify_runtime_provider()
 
-            # 1. Input prep
-            prep_start = now_ns()
-            np_in_dtype = np.float32 if payload.dtype is TensorDType.FLOAT32 else np.float16
-            arr = np.frombuffer(payload.data, dtype=np_in_dtype).reshape(payload.shape).copy()
-            if self._norm_mean is not None and self._norm_std is not None:
-                arr = (arr - self._norm_mean) / self._norm_std
-            arr = np.ascontiguousarray(arr, dtype=np_in_dtype)
-            prep_ms = elapsed_ms(prep_start)
+            if (use_pre or use_post) and eff_native is not None:
+                import torch
 
-            # 2-4. Execution (standard session.run vs explicit CUDA I/O binding)
-            if self._enable_io_binding:
-                out_np, h2d_ms, exec_ms, d2h_ms = self._run_with_io_binding(arr)
+                dev_idx = cfg.device_index
+                holder = self._get_native_holder()
+                bs = int(payload.shape[0])
+                out_classes = (
+                    int(self._spec.output_spec.shape[-1])
+                    if self._spec.output_spec.shape[-1] > 0
+                    else 1000
+                )
+
+                if use_pre:
+                    gpu_in, prep_ms, h2d_ms, preprocess_ms, pre_reused = holder.run_preprocess(
+                        payload=payload,
+                        native_exec=eff_native,
+                        max_batch_size=self._spec.max_batch_size,
+                        dev_idx=dev_idx,
+                    )
+                    workspace_reused = pre_reused
+                else:
+                    prep_start = now_ns()
+                    np_in_dt = np.float32 if payload.dtype is TensorDType.FLOAT32 else np.float16
+                    arr = np.frombuffer(payload.data, dtype=np_in_dt).reshape(payload.shape).copy()
+                    if self._norm_mean is not None and self._norm_std is not None:
+                        arr = (arr - self._norm_mean) / self._norm_std
+                    host_t = torch.from_numpy(np.ascontiguousarray(arr, dtype=np_in_dt))
+                    prep_ms = elapsed_ms(prep_start)
+                    h2d_start = now_ns()
+                    gpu_in = host_t.to(device=f"cuda:{dev_idx}", dtype=torch.float32).contiguous()
+                    torch.cuda.synchronize(dev_idx)
+                    h2d_ms = elapsed_ms(h2d_start)
+
+                gpu_out = holder.ensure_out_buf(
+                    batch=bs,
+                    classes=out_classes,
+                    max_batch_size=self._spec.max_batch_size,
+                    dev_idx=dev_idx,
+                )
+                exec_ms = self._run_native_io_binding(in_tensor=gpu_in, out_tensor=gpu_out)
+                self._verify_runtime_provider()
+
+                if use_post:
+                    (
+                        out_payload,
+                        compact_out,
+                        d2h_ms,
+                        postprocess_ms,
+                        out_prep_ms,
+                        post_reused,
+                    ) = holder.run_postprocess(
+                        logits_gpu=gpu_out,
+                        native_exec=eff_native,
+                        max_batch_size=self._spec.max_batch_size,
+                        dev_idx=dev_idx,
+                        output_name=self._spec.output_spec.name,
+                    )
+                    workspace_reused = (
+                        (workspace_reused and post_reused) if use_pre else post_reused
+                    )
+                    output_bytes = compact_out.total_bytes
+                else:
+                    d2h_start = now_ns()
+                    out_np = np.ascontiguousarray(
+                        gpu_out.detach().to(device="cpu", dtype=torch.float32).numpy(),
+                        dtype=np.float32,
+                    )
+                    d2h_ms = elapsed_ms(d2h_start)
+                    out_prep_start = now_ns()
+                    out_payload = TensorPayload(
+                        name=self._spec.output_spec.name,
+                        shape=tuple(int(d) for d in out_np.shape),
+                        dtype=TensorDType.FLOAT32,
+                        data=out_np.tobytes(),
+                    )
+                    validate_output_payload(self._spec.output_spec, bs, out_payload)
+                    out_prep_ms = elapsed_ms(out_prep_start)
+                    output_bytes = out_payload.byte_size
             else:
-                h2d_ms = 0.0
-                d2h_ms = 0.0
-                exec_start = now_ns()
-                raw_outs = self._session.run([self._output_name], {self._input_name: arr})
-                exec_ms = elapsed_ms(exec_start)
-                out_np = np.ascontiguousarray(raw_outs[0], dtype=np.float32)
+                # Existing STANDARD execution path (unchanged).
+                prep_start = now_ns()
+                np_in_dtype = np.float32 if payload.dtype is TensorDType.FLOAT32 else np.float16
+                arr = np.frombuffer(payload.data, dtype=np_in_dtype).reshape(payload.shape).copy()
+                if self._norm_mean is not None and self._norm_std is not None:
+                    arr = (arr - self._norm_mean) / self._norm_std
+                arr = np.ascontiguousarray(arr, dtype=np_in_dtype)
+                prep_ms = elapsed_ms(prep_start)
 
-            self._verify_runtime_provider()
+                if self._enable_io_binding:
+                    out_np, h2d_ms, exec_ms, d2h_ms = self._run_with_io_binding(arr)
+                else:
+                    h2d_ms = 0.0
+                    d2h_ms = 0.0
+                    exec_start = now_ns()
+                    raw_outs = self._session.run([self._output_name], {self._input_name: arr})
+                    exec_ms = elapsed_ms(exec_start)
+                    out_np = np.ascontiguousarray(raw_outs[0], dtype=np.float32)
 
-            # 5. Output serialization
-            out_prep_start = now_ns()
-            out_payload = TensorPayload(
-                name=self._spec.output_spec.name,
-                shape=tuple(int(d) for d in out_np.shape),
-                dtype=TensorDType.FLOAT32,
-                data=out_np.tobytes(),
-            )
-            validate_output_payload(self._spec.output_spec, payload.shape[0], out_payload)
-            out_prep_ms = elapsed_ms(out_prep_start)
+                self._verify_runtime_provider()
+
+                out_prep_start = now_ns()
+                out_payload = TensorPayload(
+                    name=self._spec.output_spec.name,
+                    shape=tuple(int(d) for d in out_np.shape),
+                    dtype=TensorDType.FLOAT32,
+                    data=out_np.tobytes(),
+                )
+                validate_output_payload(self._spec.output_spec, payload.shape[0], out_payload)
+                out_prep_ms = elapsed_ms(out_prep_start)
+                output_bytes = out_payload.byte_size
 
             worker_total_ms = elapsed_ms(worker_start)
             timing = InferenceTiming(
@@ -566,8 +726,14 @@ class ONNXRuntimeBackend(InferenceBackend):
                 d2h_transfer_ms=round(d2h_ms, 4),
                 output_prep_ms=round(out_prep_ms, 4),
                 worker_total_ms=round(worker_total_ms, 4),
+                preprocess_ms=round(preprocess_ms, 4),
+                postprocess_ms=round(postprocess_ms, 4),
+                input_bytes=payload.byte_size,
+                output_bytes=output_bytes,
+                native_mode=native_mode,
+                workspace_reused=workspace_reused,
             )
-            return out_payload, timing
+            return out_payload, timing, compact_out
         except EngineError:
             raise
         except Exception as exc:
@@ -613,6 +779,9 @@ class ONNXRuntimeBackend(InferenceBackend):
         return self._loaded and not self._provider_failed and self._session is not None
 
     def unload(self) -> None:
+        if self._native_holder is not None:
+            self._native_holder.release()
+            self._native_holder = None
         self._session = None
         self._spec = None
         self._metadata = None

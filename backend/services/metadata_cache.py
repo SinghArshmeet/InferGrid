@@ -15,7 +15,7 @@ import asyncio
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
 
@@ -34,6 +34,7 @@ class ImmutableArtifactDescriptor:
     artifact_format: str
     sha256_digest: str
     size_bytes: int
+    model_metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -61,7 +62,9 @@ class ImmutableMetadataCache:
         self._ttl_s = ttl_s
         self._clock = clock
         self._entries: OrderedDict[str, _CacheEntry] = OrderedDict()
-        self._inflight: dict[str, asyncio.Future[ImmutableArtifactDescriptor | None]] = {}
+        self._inflight: dict[
+            str, tuple[int, asyncio.Future[ImmutableArtifactDescriptor | None]]
+        ] = {}
         self._generation = 0
 
         # Bounded observability counters
@@ -135,20 +138,23 @@ class ImmutableMetadataCache:
             return cached, True
 
         self._misses += 1
-        existing_fut = self._inflight.get(key)
-        if existing_fut is not None:
+        cur_gen = self._generation
+        existing = self._inflight.get(key)
+        if existing is not None and existing[0] == cur_gen:
             self._coalesced += 1
-            val = await asyncio.shield(existing_fut)
-            return val, True
+            val = await asyncio.shield(existing[1])
+            # Never claim cache_hit=True if an invalidation bumped generation mid-flight.
+            is_still_current = existing[0] == self._generation
+            return val, is_still_current
 
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[ImmutableArtifactDescriptor | None] = loop.create_future()
-        self._inflight[key] = fut
-        start_gen = self._generation
+        entry = (cur_gen, fut)
+        self._inflight[key] = entry
         try:
             loaded = await loader()
             if loaded is not None:
-                self.put(key, loaded, expected_generation=start_gen)
+                self.put(key, loaded, expected_generation=cur_gen)
             if not fut.done():
                 fut.set_result(loaded)
             return loaded, False
@@ -157,7 +163,7 @@ class ImmutableMetadataCache:
                 fut.set_exception(exc)
             raise
         finally:
-            if self._inflight.get(key) is fut:
+            if self._inflight.get(key) is entry:
                 self._inflight.pop(key, None)
 
     def invalidate_key(self, key: str) -> None:

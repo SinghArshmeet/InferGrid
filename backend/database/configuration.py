@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from pydantic import Field, field_validator
+import os
+
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -38,3 +40,10 @@ class DatabaseSettings(BaseSettings):
                 "database_url must use PostgreSQL scheme ('postgresql+asyncpg://' or 'postgresql://')."
             )
         return stripped
+
+    @model_validator(mode="after")
+    def _forbid_echo_in_production(self) -> DatabaseSettings:
+        env_name = os.environ.get("INFERGRID_ENVIRONMENT", "").strip().lower()
+        if env_name == "production" and self.db_echo:
+            raise ValueError("db_echo must be disabled when INFERGRID_ENVIRONMENT is 'production'")
+        return self

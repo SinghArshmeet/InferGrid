@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from uuid import UUID
 
 from engine.contracts.configuration import ModelIdentity, PrecisionKind, TensorDType
+from engine.contracts.native_exec import NativeExecutionConfig
 from engine.contracts.requests import InferenceRequest, TensorPayload
 from engine.contracts.responses import InferenceResponse
 from engine.runtime.exceptions import EngineError, EngineErrorCode
@@ -124,6 +125,7 @@ class InferenceGatewayService:
         timeout_s: float | None = None,
         instance_id: str | None = None,
         on_execution_complete: Callable[[], None] | None = None,
+        native_exec: NativeExecutionConfig | None = None,
     ) -> tuple[InferenceResponse, LoadedModelProvenance | None]:
         """Submit validated request asynchronously via ``RuntimeManager.async_infer``."""
         if self._runtime is None:
@@ -143,6 +145,7 @@ class InferenceGatewayService:
             model=identity,
             tensor=payload,
             precision=precision,
+            native_exec=native_exec,
         )
         response = await self._runtime.async_infer(
             req,
