@@ -11,10 +11,12 @@ import types
 from dataclasses import dataclass
 from typing import Any
 
-import numpy as np
 import pytest
-from engine.contracts.configuration import TensorDType
-from engine.contracts.native_exec import (
+
+np = pytest.importorskip("numpy")
+
+from engine.contracts.configuration import TensorDType  # noqa: E402
+from engine.contracts.native_exec import (  # noqa: E402
     DEFAULT_PREPROCESSING_ID,
     IMAGENET_DEFAULT_MEAN,
     IMAGENET_DEFAULT_STD,
@@ -23,9 +25,9 @@ from engine.contracts.native_exec import (
     NativeExecutionConfig,
     OutputMode,
 )
-from engine.contracts.requests import TensorPayload
-from engine.native.backend_helpers import NativeMemoryBreakdown, NativeWorkspaceHolder
-from engine.runtime.exceptions import EngineError, EngineErrorCode
+from engine.contracts.requests import TensorPayload  # noqa: E402
+from engine.native.backend_helpers import NativeMemoryBreakdown, NativeWorkspaceHolder  # noqa: E402
+from engine.runtime.exceptions import EngineError, EngineErrorCode  # noqa: E402
 
 
 class _FakeTensor:

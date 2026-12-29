@@ -9,10 +9,12 @@ from typing import Any
 from uuid import uuid4
 
 import httpx
-import numpy as np
 import pytest
-from backend.api.app import create_app
-from backend.api.binary_protocol import (
+
+np = pytest.importorskip("numpy")
+
+from backend.api.app import create_app  # noqa: E402
+from backend.api.binary_protocol import (  # noqa: E402
     BINARY_CONTENT_TYPE,
     HDR_NATIVE_CONTRACT_VERSION,
     HDR_NATIVE_MODE,
@@ -25,32 +27,32 @@ from backend.api.binary_protocol import (
     HDR_TOP_K,
     parse_binary_metadata,
 )
-from backend.api.dependencies import get_app_settings, get_current_principal
-from backend.auth.passwords import hash_password
-from backend.auth.permissions import AuthenticatedPrincipal, Permission, Role
-from backend.core.config import AppEnvironment, Settings
-from backend.database.configuration import DatabaseSettings
-from backend.database.models.auth import UserORM
-from backend.database.repositories.registry_repo import SqlAlchemyRegistryRepository
-from backend.database.session import (
+from backend.api.dependencies import get_app_settings, get_current_principal  # noqa: E402
+from backend.auth.passwords import hash_password  # noqa: E402
+from backend.auth.permissions import AuthenticatedPrincipal, Permission, Role  # noqa: E402
+from backend.core.config import AppEnvironment, Settings  # noqa: E402
+from backend.database.configuration import DatabaseSettings  # noqa: E402
+from backend.database.models.auth import UserORM  # noqa: E402
+from backend.database.repositories.registry_repo import SqlAlchemyRegistryRepository  # noqa: E402
+from backend.database.session import (  # noqa: E402
     create_engine_from_settings,
     create_session_factory,
     session_scope,
 )
-from backend.registry.contracts import ArtifactFormat, ValidationOutcome, VersionStatus
-from backend.registry.service import ModelRegistryService
-from backend.storage.local import LocalArtifactStore
-from engine.contracts.configuration import TensorDType
-from engine.contracts.native_exec import (
+from backend.registry.contracts import ArtifactFormat, ValidationOutcome, VersionStatus  # noqa: E402
+from backend.registry.service import ModelRegistryService  # noqa: E402
+from backend.storage.local import LocalArtifactStore  # noqa: E402
+from engine.contracts.configuration import TensorDType  # noqa: E402
+from engine.contracts.native_exec import (  # noqa: E402
     DEFAULT_PREPROCESSING_ID,
     IMAGENET_DEFAULT_MEAN,
     IMAGENET_DEFAULT_STD,
     NativeAccelerationMode,
 )
-from engine.native.availability import load_native_module
-from engine.runtime.manager import RuntimeManager
-from fastapi import HTTPException
-from starlette.requests import Request
+from engine.native.availability import load_native_module  # noqa: E402
+from engine.runtime.manager import RuntimeManager  # noqa: E402
+from fastapi import HTTPException  # noqa: E402
+from starlette.requests import Request  # noqa: E402
 
 
 def _make_principal() -> AuthenticatedPrincipal:

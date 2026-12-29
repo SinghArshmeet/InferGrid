@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 from unittest.mock import patch
 
-import numpy as np
 import pytest
-from engine.batching.contracts import BatchCompatibilityKey, BatchingConfig
-from engine.contracts.configuration import (
+
+np = pytest.importorskip("numpy")
+
+from engine.batching.contracts import BatchCompatibilityKey, BatchingConfig  # noqa: E402
+from engine.contracts.configuration import (  # noqa: E402
     BackendConfig,
     BackendType,
     DeviceKind,
@@ -20,7 +22,7 @@ from engine.contracts.configuration import (
     TensorDType,
     TensorSpec,
 )
-from engine.contracts.native_exec import (
+from engine.contracts.native_exec import (  # noqa: E402
     DEFAULT_PREPROCESSING_ID,
     IMAGENET_DEFAULT_MEAN,
     IMAGENET_DEFAULT_STD,
@@ -31,14 +33,14 @@ from engine.contracts.native_exec import (
     OutputMode,
     estimate_native_workspace_bytes,
 )
-from engine.contracts.requests import InferenceRequest, TensorPayload
-from engine.contracts.responses import InferenceTiming
-from engine.native.availability import load_native_module
-from engine.runtime.exceptions import EngineError, EngineErrorCode
-from engine.runtime.manager import RuntimeManager
-from engine.runtime.precision import enforce_native_exec_eligibility
-from engine.runtime.validation import validate_input_payload
-from engine.workers.protocol import (
+from engine.contracts.requests import InferenceRequest, TensorPayload  # noqa: E402
+from engine.contracts.responses import InferenceTiming  # noqa: E402
+from engine.native.availability import load_native_module  # noqa: E402
+from engine.runtime.exceptions import EngineError, EngineErrorCode  # noqa: E402
+from engine.runtime.manager import RuntimeManager  # noqa: E402
+from engine.runtime.precision import enforce_native_exec_eligibility  # noqa: E402
+from engine.runtime.validation import validate_input_payload  # noqa: E402
+from engine.workers.protocol import (  # noqa: E402
     model_spec_from_dict,
     model_spec_to_dict,
     timing_from_dict,

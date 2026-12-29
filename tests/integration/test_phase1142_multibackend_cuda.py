@@ -9,10 +9,12 @@ import secrets
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import pytest
-from engine.batching.contracts import BatchCompatibilityKey, BatchingConfig
-from engine.contracts.configuration import (
+
+np = pytest.importorskip("numpy")
+
+from engine.batching.contracts import BatchCompatibilityKey, BatchingConfig  # noqa: E402
+from engine.contracts.configuration import (  # noqa: E402
     BackendConfig,
     BackendType,
     DeviceKind,
@@ -24,7 +26,7 @@ from engine.contracts.configuration import (
     TensorDType,
     TensorSpec,
 )
-from engine.contracts.native_exec import (
+from engine.contracts.native_exec import (  # noqa: E402
     DEFAULT_PREPROCESSING_ID,
     IMAGENET_DEFAULT_MEAN,
     IMAGENET_DEFAULT_STD,
@@ -33,17 +35,17 @@ from engine.contracts.native_exec import (
     NativeExecutionConfig,
     OutputMode,
 )
-from engine.contracts.requests import InferenceRequest, TensorPayload
-from engine.native.availability import load_native_module
-from engine.native.backend_helpers import NativeMemoryBreakdown, NativeWorkspaceHolder
-from engine.runtime.exceptions import EngineError, EngineErrorCode
-from engine.runtime.manager import RuntimeManager
-from engine.runtime.precision import (
+from engine.contracts.requests import InferenceRequest, TensorPayload  # noqa: E402
+from engine.native.availability import load_native_module  # noqa: E402
+from engine.native.backend_helpers import NativeMemoryBreakdown, NativeWorkspaceHolder  # noqa: E402
+from engine.runtime.exceptions import EngineError, EngineErrorCode  # noqa: E402
+from engine.runtime.manager import RuntimeManager  # noqa: E402
+from engine.runtime.precision import (  # noqa: E402
     ArtifactBatchValidationSnapshot,
     enforce_native_exec_eligibility,
     format_execution_config_signature,
 )
-from engine.tensorrt.contracts import (
+from engine.tensorrt.contracts import (  # noqa: E402
     MANIFEST_SCHEMA_VERSION,
     TRUSTED_BUILDER_ID,
     TensorRTEngineManifest,

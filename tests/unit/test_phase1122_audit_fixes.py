@@ -9,19 +9,21 @@ import struct
 import threading
 from uuid import uuid4
 
-import numpy as np
 import pytest
-from backend.api.app import create_app
-from backend.api.routes_v1.inference import _SAFE_ENGINE_ERROR_MESSAGES
-from backend.core.config import AppEnvironment, LogFormat, LogLevel, Settings
-from backend.core.logging import REDACTED, configure_logging, get_logger
-from backend.services.metadata_cache import (
+
+np = pytest.importorskip("numpy")
+
+from backend.api.app import create_app  # noqa: E402
+from backend.api.routes_v1.inference import _SAFE_ENGINE_ERROR_MESSAGES  # noqa: E402
+from backend.core.config import AppEnvironment, LogFormat, LogLevel, Settings  # noqa: E402
+from backend.core.logging import REDACTED, configure_logging, get_logger  # noqa: E402
+from backend.services.metadata_cache import (  # noqa: E402
     ImmutableArtifactDescriptor,
     ImmutableMetadataCache,
 )
-from engine.batching.contracts import BatchingConfig
-from engine.batching.scheduler import DynamicBatchScheduler
-from engine.contracts.configuration import (
+from engine.batching.contracts import BatchingConfig  # noqa: E402
+from engine.batching.scheduler import DynamicBatchScheduler  # noqa: E402
+from engine.contracts.configuration import (  # noqa: E402
     BackendConfig,
     BackendType,
     DeviceKind,
@@ -32,11 +34,11 @@ from engine.contracts.configuration import (
     TensorDType,
     TensorSpec,
 )
-from engine.contracts.requests import InferenceRequest, TensorPayload
-from engine.contracts.responses import InferenceResponse
-from engine.native.availability import load_native_module
-from engine.runtime.exceptions import EngineError, EngineErrorCode
-from fastapi.testclient import TestClient
+from engine.contracts.requests import InferenceRequest, TensorPayload  # noqa: E402
+from engine.contracts.responses import InferenceResponse  # noqa: E402
+from engine.native.availability import load_native_module  # noqa: E402
+from engine.runtime.exceptions import EngineError, EngineErrorCode  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
 
 
 def _make_desc() -> ImmutableArtifactDescriptor:

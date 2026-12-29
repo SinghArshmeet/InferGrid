@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-import numpy as np
 import pytest
-from engine.native import gemm as gemm_mod
-from engine.native import postprocess as post_mod
-from engine.native import reduce as reduce_mod
-from engine.native.availability import load_native_module
-from engine.runtime.exceptions import EngineError, EngineErrorCode
+
+np = pytest.importorskip("numpy")
+
+from engine.native import gemm as gemm_mod  # noqa: E402
+from engine.native import postprocess as post_mod  # noqa: E402
+from engine.native import reduce as reduce_mod  # noqa: E402
+from engine.native.availability import load_native_module  # noqa: E402
+from engine.runtime.exceptions import EngineError, EngineErrorCode  # noqa: E402
 
 
 def _has_phase113_cuda() -> bool:

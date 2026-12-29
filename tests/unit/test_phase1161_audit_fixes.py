@@ -51,7 +51,6 @@ from engine.contracts.native_exec import (
     estimate_native_workspace_bytes,
 )
 from engine.contracts.requests import InferenceRequest, TensorPayload
-from engine.native.availability import load_native_module
 from engine.runtime.exceptions import EngineError, EngineErrorCode
 from engine.runtime.manager import MemoryManagementConfig, RuntimeManager
 from engine.runtime.precision import (
@@ -339,12 +338,13 @@ async def test_read_exact_binary_body_client_disconnect_returns_499() -> None:
 
 
 def _has_cuda_ext() -> bool:
-    mod = load_native_module()
-    if mod is None or not hasattr(mod, "preprocess_fused_cuda"):
-        return False
     try:
         import torch
+        from engine.native.availability import load_native_module
 
+        mod = load_native_module()
+        if mod is None or not hasattr(mod, "preprocess_fused_cuda"):
+            return False
         return bool(torch.cuda.is_available())
     except ImportError:
         return False
